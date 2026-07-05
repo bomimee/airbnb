@@ -8,6 +8,8 @@ export const mergeVillaConfigs = (stored, defaults) => {
       ...(stored[villaId] || {}),
       amenities: stored[villaId]?.amenities ?? defaults[villaId].amenities,
       gallery: stored[villaId]?.gallery ?? defaults[villaId].gallery ?? [],
+      spaceSections:
+        stored[villaId]?.spaceSections ?? defaults[villaId].spaceSections ?? [],
     };
   }
   return merged;
@@ -23,7 +25,7 @@ export const getVillaImage = (villaConfig, fallbackHue = 140) => {
       </linearGradient>
     </defs>
     <rect width="800" height="600" fill="url(#g)"/>
-    <text x="400" y="300" text-anchor="middle" fill="rgba(255,255,255,0.6)" font-family="Georgia,serif" font-size="28">${villaConfig?.name || 'Villa'}</text>
+    <text x="400" y="300" text-anchor="middle" fill="rgba(255,255,255,0.6)" font-family="Georgia,serif" font-size="28">${villaConfig?.name || "Villa"}</text>
   </svg>`;
   return `data:image/svg+xml,${encodeURIComponent(svg)}`;
 };
@@ -32,4 +34,12 @@ export const getGalleryImages = (villaConfig, fallbackHue = 140) => {
   const main = getVillaImage(villaConfig, fallbackHue);
   const gallery = villaConfig?.gallery?.length ? villaConfig.gallery : [main];
   return gallery;
+};
+
+export const getSpaceSections = (villaConfig) => {
+  const sections = villaConfig?.spaceSections || [];
+  return sections.filter(Boolean).map((section) => ({
+    ...section,
+    photos: Array.isArray(section.photos) ? section.photos : [],
+  }));
 };

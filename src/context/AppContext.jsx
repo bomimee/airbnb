@@ -1,283 +1,454 @@
-import React, { createContext, useState, useEffect } from 'react';
-import { mergeVillaConfigs } from '../utils/villaHelpers';
+import { useState, useEffect, useCallback } from "react";
+import { AppContext } from "./AppContextStore";
+import { mergeVillaConfigs } from "../utils/villaHelpers";
 
-export const AppContext = createContext();
+const API_BASE_URL =
+  import.meta.env.VITE_API_BASE_URL || "http://localhost:4000";
 
-// Mock Initial Reviews
+const clearLegacyVillaStorage = () => {
+  localStorage.removeItem("sentilow_villa_configs");
+};
+
 const initialReviews = [
   {
     id: 1,
-    villaId: 'sunrise',
-    guestName: 'Sarah Jenkins',
+    villaId: "sunrise",
+    guestName: "Sarah Jenkins",
     rating: 5,
-    date: '2026-05-12',
-    comment: 'So cozy and peaceful! The sunrise views over the garden pool were magical. The host family made us feel right at home.'
+    date: "2026-05-12",
+    comment:
+      "So cozy and peaceful! The sunrise views over the garden pool were magical. The host family made us feel right at home.",
   },
   {
     id: 2,
-    villaId: 'sunrise',
-    guestName: 'Min-ho Kim',
+    villaId: "sunrise",
+    guestName: "Min-ho Kim",
     rating: 5,
-    date: '2026-06-02',
-    comment: 'Sentilow Sunrise is a wonderful cozy escape. Very comfortable beds, traditional teak wood design, and excellent hospitality.'
+    date: "2026-06-02",
+    comment:
+      "Sentilow Sunrise is a wonderful cozy escape. Very comfortable beds, traditional teak wood design, and excellent hospitality.",
   },
   {
     id: 3,
-    villaId: 'sunset',
-    guestName: 'Emma Watson',
+    villaId: "sunset",
+    guestName: "Emma Watson",
     rating: 5,
-    date: '2026-04-20',
-    comment: 'An incredibly comfortable stay with beautiful ocean views. Watching the sunset from the porch felt like home.'
+    date: "2026-04-20",
+    comment:
+      "An incredibly comfortable stay with beautiful ocean views. Watching the sunset from the porch felt like home.",
   },
   {
     id: 4,
-    villaId: 'sunset',
-    guestName: 'David Miller',
+    villaId: "sunset",
+    guestName: "David Miller",
     rating: 4.8,
-    date: '2026-05-30',
-    comment: 'Warm Balinese hospitality and extremely relaxing rooms. Very cozy open-air living space. Perfect for winding down.'
-  }
+    date: "2026-05-30",
+    comment:
+      "Warm Balinese hospitality and extremely relaxing rooms. Very cozy open-air living space. Perfect for winding down.",
+  },
 ];
 
-// Default Villa Configurations (CMS-managed)
 const defaultVillaConfigs = {
   sunrise: {
-    name: 'Sentilow Sunrise',
+    name: "Sentilow Sunrise",
     price: 299,
-    tagline: 'Traditional Teak & Lush Garden',
-    shortDescription: 'Wake up to beautiful natural light reflecting off green foliage. Features rich teak woodwork, high open ceilings, private garden swimming pool, and custom Balinese bath.',
-    description: 'Nestled amid lush Balinese tropical gardens, Sentilow Sunrise features exquisite traditional teak wood architecture combined with luxury modern design. Awake to beautiful morning light, swim in your private pool, and relax in the open-concept living room that invites the gentle jungle breeze.',
+    tagline: "Traditional Teak & Lush Garden",
+    shortDescription:
+      "Wake up to beautiful natural light reflecting off green foliage. Features rich teak woodwork, high open ceilings, private garden swimming pool, and custom Balinese bath.",
+    description:
+      "Nestled amid lush Balinese tropical gardens, Sentilow Sunrise features exquisite traditional teak wood architecture combined with luxury modern design. Awake to beautiful morning light, swim in your private pool, and relax in the open-concept living room that invites the gentle jungle breeze.",
     image: null,
     gallery: [],
+    spaceSections: [],
     amenities: [
-      'Private Jungle Pool', 'Traditional Teak Bath', 'Fully Equipped Kitchen',
-      'Gourmet Coffee Machine', 'High-speed Wi-Fi', 'Smart TV with Netflix',
-      'Air Conditioning', 'Daily Housekeeping', 'Airport Shuttle Service'
+      "Private Jungle Pool",
+      "Traditional Teak Bath",
+      "Fully Equipped Kitchen",
+      "Gourmet Coffee Machine",
+      "High-speed Wi-Fi",
+      "Smart TV with Netflix",
+      "Air Conditioning",
+      "Daily Housekeeping",
+      "Airport Shuttle Service",
     ],
     capacity: 4,
     bedrooms: 2,
-    baths: '2.5',
-    poolType: 'Private Pool',
-    location: 'Jalan Suluban, Uluwatu, Pecatu, Bali'
+    baths: "2.5",
+    poolType: "Private Pool",
+    location: "Jalan Suluban, Uluwatu, Pecatu, Bali",
   },
   sunset: {
-    name: 'Sentilow Sunset',
+    name: "Sentilow Sunset",
     price: 299,
-    tagline: 'Contemporary Ocean Breeze',
-    shortDescription: 'Indulge in spectacular sunset skies over the ocean. Featuring sleek minimalist tropical styling, open-concept living pavilion, cliffside infinity pool, and custom stargazing deck.',
-    description: 'Perched high on the cliffs of Uluwatu, Sentilow Sunset is a contemporary tropical sanctuary offering spectacular views of the sunset over the Indian Ocean. Its sleek minimalist structure is highlighted by a private infinity-edge plunge pool, an open air dining deck, and premium designer furnishings.',
+    tagline: "Contemporary Ocean Breeze",
+    shortDescription:
+      "Indulge in spectacular sunset skies over the ocean. Featuring sleek minimalist tropical styling, open-concept living pavilion, cliffside infinity pool, and custom stargazing deck.",
+    description:
+      "Perched high on the cliffs of Uluwatu, Sentilow Sunset is a contemporary tropical sanctuary offering spectacular views of the sunset over the Indian Ocean. Its sleek minimalist structure is highlighted by a private infinity-edge plunge pool, an open air dining deck, and premium designer furnishings.",
     image: null,
     gallery: [],
+    spaceSections: [],
     amenities: [
-      'Cliffside Infinity Pool', 'Ocean Sunset View Deck', 'Fully Equipped Kitchen',
-      'Open-air Lounge Area', 'High-speed Wi-Fi', 'Smart TV with Netflix',
-      'Air Conditioning', 'Daily Housekeeping', 'Stargazing Lounge Chairs'
+      "Cliffside Infinity Pool",
+      "Ocean Sunset View Deck",
+      "Fully Equipped Kitchen",
+      "Open-air Lounge Area",
+      "High-speed Wi-Fi",
+      "Smart TV with Netflix",
+      "Air Conditioning",
+      "Daily Housekeeping",
+      "Stargazing Lounge Chairs",
     ],
     capacity: 4,
     bedrooms: 2,
-    baths: '2.5',
-    poolType: 'Infinity Pool',
-    location: 'Jalan Suluban, Uluwatu, Pecatu, Bali'
-  }
+    baths: "2.5",
+    poolType: "Infinity Pool",
+    location: "Jalan Suluban, Uluwatu, Pecatu, Bali",
+  },
 };
 
-// Mock Initial Bookings
-const initialBookings = [
-  {
-    id: 'BK-8492',
-    villaId: 'sunrise',
-    villaName: 'Sentilow Sunrise',
-    checkIn: '2026-07-10',
-    checkOut: '2026-07-15',
-    guests: 2,
-    totalPrice: 986, // (180 * 5) + 50 cleaning + 36 tax
-    userEmail: 'guest@example.com',
-    status: 'Confirmed',
-    createdAt: '2026-06-10'
-  },
-  {
-    id: 'BK-2938',
-    villaId: 'sunset',
-    villaName: 'Sentilow Sunset',
-    checkIn: '2026-07-18',
-    checkOut: '2026-07-22',
-    guests: 3,
-    totalPrice: 806, // (180 * 4) + 50 cleaning + 36 tax
-    userEmail: 'guest@example.com',
-    status: 'Confirmed',
-    createdAt: '2026-06-12'
-  }
-];
-
 export const AppProvider = ({ children }) => {
-  // Navigation State
-  const [currentView, setCurrentView] = useState('home'); // 'home', 'details-sunrise', 'details-sunset', 'booking-sunrise', 'booking-sunset', 'guest-dashboard', 'host-dashboard', 'contact'
+  const [currentView, setCurrentView] = useState("home");
   const [selectedVillaId, setSelectedVillaId] = useState(null);
-
-  // Authentication State
   const [currentUser, setCurrentUser] = useState(null);
-  const [users, setUsers] = useState([]);
+  const [authToken, setAuthToken] = useState(() =>
+    localStorage.getItem("sentilow_auth_token"),
+  );
 
-  // Bookings & Blocks State
-  const [bookings, setBookings] = useState([]);
-  const [blockedDates, setBlockedDates] = useState({
-    sunrise: ['2026-07-10', '2026-07-11', '2026-07-12', '2026-07-13', '2026-07-14'],
-    sunset: ['2026-07-18', '2026-07-19', '2026-07-20', '2026-07-21']
+  const [bookings, setBookings] = useState(() => {
+    const stored = localStorage.getItem("sentilow_bookings");
+    return stored ? JSON.parse(stored) : [];
+  });
+  const [blockedDates, setBlockedDates] = useState(() => {
+    const stored = localStorage.getItem("sentilow_blocked_dates");
+    return stored
+      ? JSON.parse(stored)
+      : {
+          sunrise: [
+            "2026-07-10",
+            "2026-07-11",
+            "2026-07-12",
+            "2026-07-13",
+            "2026-07-14",
+          ],
+          sunset: ["2026-07-18", "2026-07-19", "2026-07-20", "2026-07-21"],
+        };
+  });
+  const [blockedDatesLoading, setBlockedDatesLoading] = useState(false);
+  const [blockedDatesError, setBlockedDatesError] = useState(null);
+
+  const [reviews, setReviews] = useState(() => {
+    const stored = localStorage.getItem("sentilow_reviews");
+    return stored ? JSON.parse(stored) : initialReviews;
   });
 
-  // Reviews State
-  const [reviews, setReviews] = useState(initialReviews);
-
-  // Editable Villa Configurations (CMS) & Contact Details
   const [villaConfigs, setVillaConfigs] = useState(defaultVillaConfigs);
-  const [contactEmail, setContactEmail] = useState('contact@sentilowbali.com');
-
-  // Temp Reservation for checkout
+  const [contactEmail, setContactEmail] = useState(
+    () =>
+      localStorage.getItem("sentilow_contact_email") ||
+      "contact@sentilowbali.com",
+  );
   const [currentReservation, setCurrentReservation] = useState(null);
-
-  // Load Initial Data from localStorage
-  useEffect(() => {
-    const storedUsers = localStorage.getItem('sentilow_users');
-    const storedBookings = localStorage.getItem('sentilow_bookings');
-    const storedBlocks = localStorage.getItem('sentilow_blocked_dates');
-    const storedReviews = localStorage.getItem('sentilow_reviews');
-    const storedCurrentUser = localStorage.getItem('sentilow_current_user');
-    const storedVillaConfigs = localStorage.getItem('sentilow_villa_configs');
-    const storedContactEmail = localStorage.getItem('sentilow_contact_email');
-
-    if (storedUsers) setUsers(JSON.parse(storedUsers));
-    else {
-      const defaultUsers = [
-        { name: 'John Doe', email: 'guest@example.com', password: 'password123', role: 'guest' },
-        { name: 'Sentilow Host', email: 'host@sentilow.com', password: 'hostpassword', role: 'host' }
-      ];
-      setUsers(defaultUsers);
-      localStorage.setItem('sentilow_users', JSON.stringify(defaultUsers));
-    }
-
-    if (storedBookings) setBookings(JSON.parse(storedBookings));
-    else {
-      setBookings(initialBookings);
-      localStorage.setItem('sentilow_bookings', JSON.stringify(initialBookings));
-    }
-
-    if (storedBlocks) setBlockedDates(JSON.parse(storedBlocks));
-    else {
-      localStorage.setItem('sentilow_blocked_dates', JSON.stringify(blockedDates));
-    }
-
-    if (storedReviews) setReviews(JSON.parse(storedReviews));
-    else {
-      localStorage.setItem('sentilow_reviews', JSON.stringify(initialReviews));
-    }
-
-    if (storedVillaConfigs) {
-      setVillaConfigs(mergeVillaConfigs(JSON.parse(storedVillaConfigs), defaultVillaConfigs));
-    } else {
-      localStorage.setItem('sentilow_villa_configs', JSON.stringify(defaultVillaConfigs));
-    }
-
-    if (storedContactEmail) setContactEmail(storedContactEmail);
-    else {
-      localStorage.setItem('sentilow_contact_email', contactEmail);
-    }
-
-    if (storedCurrentUser) setCurrentUser(JSON.parse(storedCurrentUser));
-  }, []);
-
-  // Save changes to localStorage helpers
-  const saveUsers = (newUsers) => {
-    setUsers(newUsers);
-    localStorage.setItem('sentilow_users', JSON.stringify(newUsers));
-  };
 
   const saveBookings = (newBookings) => {
     setBookings(newBookings);
-    localStorage.setItem('sentilow_bookings', JSON.stringify(newBookings));
+    localStorage.setItem("sentilow_bookings", JSON.stringify(newBookings));
   };
 
   const saveBlockedDates = (newBlocks) => {
     setBlockedDates(newBlocks);
-    localStorage.setItem('sentilow_blocked_dates', JSON.stringify(newBlocks));
+    localStorage.setItem("sentilow_blocked_dates", JSON.stringify(newBlocks));
   };
 
   const saveReviews = (newReviews) => {
     setReviews(newReviews);
-    localStorage.setItem('sentilow_reviews', JSON.stringify(newReviews));
+    localStorage.setItem("sentilow_reviews", JSON.stringify(newReviews));
   };
 
-  // CMS Savers
-  const saveVillaConfigs = (newConfigs) => {
-    setVillaConfigs(newConfigs);
-    localStorage.setItem('sentilow_villa_configs', JSON.stringify(newConfigs));
+  const setToken = (token) => {
+    setAuthToken(token);
+    localStorage.setItem("sentilow_auth_token", token);
+  };
+
+  const clearAuthToken = useCallback(() => {
+    setAuthToken(null);
+    localStorage.removeItem("sentilow_auth_token");
+    setCurrentUser(null);
+  }, []);
+
+  const fetchBookings = useCallback(
+    async (user, token, userEmail) => {
+      if (!token || !user) return;
+
+      try {
+        const endpoint =
+          user.role === "host" || user.role === "admin"
+            ? `${API_BASE_URL}/api/bookings`
+            : `${API_BASE_URL}/api/bookings/me`;
+
+        const response = await fetch(endpoint, {
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        });
+
+        if (!response.ok) throw new Error("Failed to load bookings");
+        const payload = await response.json();
+        const nextBookings = (payload.bookings || []).map((booking) => ({
+          id: booking.id,
+          bookingNumber: booking.booking_number,
+          villaId: booking.villa_id,
+          villaName: villaConfigs[booking.villa_id]?.name || booking.villa_id,
+          checkIn: booking.check_in_date,
+          checkOut: booking.check_out_date,
+          guests: booking.guests,
+          totalPrice: Number(booking.total_amount),
+          userEmail: userEmail || booking.guest_email || "",
+          status:
+            booking.booking_status === "confirmed"
+              ? "Confirmed"
+              : booking.booking_status,
+          createdAt: booking.created_at,
+        }));
+        saveBookings(nextBookings);
+      } catch (error) {
+        console.warn("Booking sync failed:", error);
+      }
+    },
+    [villaConfigs],
+  );
+
+  useEffect(() => {
+    let isMounted = true;
+
+    const loadVillaConfigs = async () => {
+      try {
+        const response = await fetch(`${API_BASE_URL}/api/villa-configs`);
+        if (!response.ok) throw new Error("Failed to load configs");
+        const apiConfigs = await response.json();
+        const nextConfigs = mergeVillaConfigs(apiConfigs, defaultVillaConfigs);
+        if (isMounted) {
+          setVillaConfigs(nextConfigs);
+          clearLegacyVillaStorage();
+        }
+      } catch (error) {
+        console.warn("Villa config API unavailable, using defaults.", error);
+        if (isMounted) {
+          setVillaConfigs(defaultVillaConfigs);
+          clearLegacyVillaStorage();
+        }
+      }
+    };
+
+    void loadVillaConfigs();
+
+    return () => {
+      isMounted = false;
+    };
+  }, []);
+
+  const fetchBlockedDates = useCallback(async (token) => {
+    setBlockedDatesLoading(true);
+    setBlockedDatesError(null);
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/blocked-dates`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      if (!response.ok) throw new Error("Failed to load blocked dates");
+      const payload = await response.json();
+      if (payload.blockedDates) {
+        saveBlockedDates(payload.blockedDates);
+      }
+    } catch (error) {
+      setBlockedDatesError(error.message);
+      console.warn("Blocked dates sync failed:", error);
+    } finally {
+      setBlockedDatesLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!authToken) return;
+
+    const syncAuthState = async () => {
+      try {
+        const authResponse = await fetch(`${API_BASE_URL}/api/auth/me`, {
+          headers: {
+            Authorization: `Bearer ${authToken}`,
+          },
+        });
+
+        if (!authResponse.ok) {
+          clearAuthToken();
+          return;
+        }
+
+        const { user } = await authResponse.json();
+        setCurrentUser(user);
+        await fetchBookings(user, authToken, user.email);
+        if (user.role === "host" || user.role === "admin") {
+          await fetchBlockedDates(authToken);
+        }
+      } catch (error) {
+        console.warn("Failed to sync auth state:", error);
+        clearAuthToken();
+      }
+    };
+
+    syncAuthState();
+  }, [authToken, clearAuthToken, fetchBookings, fetchBlockedDates]);
+
+  // Handle token provided via redirect (e.g., /?token=... after OAuth)
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const tokenParam = params.get("token");
+      if (tokenParam) {
+        setToken(tokenParam);
+        // remove token from URL
+        params.delete("token");
+        const base =
+          window.location.pathname +
+          (params.toString() ? `?${params.toString()}` : "");
+        window.history.replaceState({}, document.title, base);
+      }
+    } catch (e) {
+      // ignore
+    }
+  }, []);
+
+  const saveVillaConfigs = async (newConfigs) => {
+    const optimisticConfigs = mergeVillaConfigs(
+      newConfigs,
+      defaultVillaConfigs,
+    );
+    setVillaConfigs(optimisticConfigs);
+    clearLegacyVillaStorage();
+
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/villa-configs`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ configs: newConfigs }),
+      });
+      if (!response.ok) {
+        return false;
+      }
+
+      const refreshedResponse = await fetch(
+        `${API_BASE_URL}/api/villa-configs`,
+      );
+      if (!refreshedResponse.ok) throw new Error("Failed to refresh configs");
+      const apiConfigs = await refreshedResponse.json();
+      const nextConfigs = mergeVillaConfigs(apiConfigs, defaultVillaConfigs);
+      setVillaConfigs(nextConfigs);
+      clearLegacyVillaStorage();
+      return true;
+    } catch (error) {
+      console.error("[saveVillaConfigs] failed", error);
+      setVillaConfigs(mergeVillaConfigs(newConfigs, defaultVillaConfigs));
+      clearLegacyVillaStorage();
+      return false;
+    }
   };
 
   const saveContactEmail = (newEmail) => {
     setContactEmail(newEmail);
-    localStorage.setItem('sentilow_contact_email', newEmail);
+    localStorage.setItem("sentilow_contact_email", newEmail);
   };
 
   const updateVillaConfig = (villaId, updates) => {
-    const newConfigs = {
-      ...villaConfigs,
-      [villaId]: { ...villaConfigs[villaId], ...updates }
-    };
-    saveVillaConfigs(newConfigs);
+    let nextConfigs;
+    setVillaConfigs((prevConfigs) => {
+      nextConfigs = {
+        ...prevConfigs,
+        [villaId]: { ...(prevConfigs[villaId] || {}), ...updates },
+      };
+      clearLegacyVillaStorage();
+      return nextConfigs;
+    });
+    return nextConfigs;
   };
 
-  // Auth Operations
-  const login = (email, password) => {
-    const foundUser = users.find(u => u.email === email && u.password === password);
-    if (foundUser) {
-      setCurrentUser(foundUser);
-      localStorage.setItem('sentilow_current_user', JSON.stringify(foundUser));
-      return { success: true, user: foundUser };
+  const login = async (email, password) => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, password }),
+      });
+      const payload = await response.json();
+      if (!response.ok) {
+        return { success: false, message: payload.error || "Login failed" };
+      }
+      setToken(payload.token);
+      setCurrentUser(payload.user);
+      await fetchBookings(payload.user, payload.token, payload.user.email);
+      return { success: true, user: payload.user };
+    } catch (error) {
+      console.error("Login failed:", error);
+      return { success: false, message: "Login failed" };
     }
-    return { success: false, message: 'Invalid email or password' };
   };
 
-  const register = (name, email, password) => {
-    if (users.some(u => u.email === email)) {
-      return { success: false, message: 'Email already registered' };
+  const register = async (name, email, password) => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, email, password }),
+      });
+      const payload = await response.json();
+      if (!response.ok) {
+        return {
+          success: false,
+          message: payload.error || "Registration failed",
+        };
+      }
+      setToken(payload.token);
+      setCurrentUser(payload.user);
+      await fetchBookings(payload.user, payload.token, payload.user.email);
+      return { success: true, user: payload.user };
+    } catch (error) {
+      console.error("Registration failed:", error);
+      return { success: false, message: "Registration failed" };
     }
-    const newUser = { name, email, password, role: 'guest' };
-    const updatedUsers = [...users, newUser];
-    saveUsers(updatedUsers);
-    setCurrentUser(newUser);
-    localStorage.setItem('sentilow_current_user', JSON.stringify(newUser));
-    return { success: true, user: newUser };
   };
 
   const logout = () => {
-    setCurrentUser(null);
-    localStorage.removeItem('sentilow_current_user');
-    setCurrentView('home');
+    clearAuthToken();
+    setCurrentView("home");
   };
 
-  // Booking Checks
-  const isDateRangeAvailable = (villaId, checkIn, checkOut, excludeBookingId = null) => {
+  const isDateRangeAvailable = (
+    villaId,
+    checkIn,
+    checkOut,
+    excludeBookingId = null,
+  ) => {
     if (!checkIn || !checkOut) return false;
     const start = new Date(checkIn);
     const end = new Date(checkOut);
 
     if (start >= end) return false;
 
-    // Get list of blocked dates (both manual and booking blocks)
     const dates = getDatesInRange(start, end);
     const villaBlocks = blockedDates[villaId] || [];
-
-    // Check if any date in the range is manually blocked
-    const hasBlockedDate = dates.some(d => villaBlocks.includes(d));
+    const hasBlockedDate = dates.some((d) => villaBlocks.includes(d));
     if (hasBlockedDate) return false;
 
-    // Check if any date conflicts with active bookings
-    const activeBookings = bookings.filter(b => b.villaId === villaId && b.status === 'Confirmed' && b.id !== excludeBookingId);
-    
+    const activeBookings = bookings.filter(
+      (b) =>
+        b.villaId === villaId &&
+        b.status === "Confirmed" &&
+        b.id !== excludeBookingId,
+    );
+
     for (const booking of activeBookings) {
       const bStart = new Date(booking.checkIn);
       const bEnd = new Date(booking.checkOut);
-
-      // Overlap condition: start < bEnd && end > bStart
       if (start < bEnd && end > bStart) {
         return false;
       }
@@ -286,47 +457,127 @@ export const AppProvider = ({ children }) => {
     return true;
   };
 
-  // Helper: Get array of YYYY-MM-DD strings between range
   const getDatesInRange = (startDate, endDate) => {
     const date = new Date(startDate.getTime());
     const dates = [];
     while (date < endDate) {
-      dates.push(date.toISOString().split('T')[0]);
+      dates.push(date.toISOString().split("T")[0]);
       date.setDate(date.getDate() + 1);
     }
     return dates;
   };
 
-  // Booking Actions
-  const createBooking = (bookingData) => {
-    const newBooking = {
-      id: 'BK-' + Math.floor(1000 + Math.random() * 9000),
-      status: 'Confirmed',
-      createdAt: new Date().toISOString().split('T')[0],
-      ...bookingData
-    };
+  const createBooking = async (bookingData) => {
+    if (!authToken || !currentUser) return null;
 
-    const updatedBookings = [newBooking, ...bookings];
-    saveBookings(updatedBookings);
-    return newBooking;
-  };
-
-  const cancelBooking = (bookingId) => {
-    const updatedBookings = bookings.map(b => {
-      if (b.id === bookingId) {
-        return { ...b, status: 'Cancelled' };
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/bookings`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          villaId: bookingData.villaId,
+          checkInDate: bookingData.checkIn,
+          checkOutDate: bookingData.checkOut,
+          guests: bookingData.guests,
+          pricePerNight:
+            bookingData.accommodationTotal / Math.max(1, bookingData.nights),
+          totalAmount: bookingData.grandTotal,
+        }),
+      });
+      const payload = await response.json();
+      if (!response.ok) {
+        throw new Error(payload.error || "Failed to create booking");
       }
-      return b;
-    });
-    saveBookings(updatedBookings);
+
+      const booking = payload.booking;
+      const nextBooking = {
+        id: booking.id,
+        bookingNumber: booking.booking_number,
+        villaId: booking.villa_id,
+        villaName: villaConfigs[booking.villa_id]?.name || booking.villa_id,
+        checkIn: booking.check_in_date,
+        checkOut: booking.check_out_date,
+        guests: booking.guests,
+        totalPrice: Number(booking.total_amount),
+        userEmail: bookingData.userEmail || currentUser?.email || "",
+        status:
+          booking.booking_status === "confirmed"
+            ? "Confirmed"
+            : booking.booking_status,
+        createdAt: booking.created_at,
+      };
+      const updatedBookings = [nextBooking, ...bookings];
+      saveBookings(updatedBookings);
+      await fetchBookings(currentUser, authToken, currentUser.email);
+      return nextBooking;
+    } catch (error) {
+      console.error("Failed to create booking:", error);
+      return null;
+    }
   };
 
-  // Host Blocks
-  const toggleDateBlock = (villaId, dateString) => {
+  const cancelBooking = async (bookingId) => {
+    if (!authToken || !currentUser) return;
+
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/api/bookings/${bookingId}/cancel`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${authToken}`,
+          },
+        },
+      );
+      const payload = await response.json();
+      if (!response.ok) {
+        console.warn(payload.error || "Failed to cancel booking");
+        return;
+      }
+
+      const updatedBookings = bookings.map((booking) => {
+        if (booking.id === bookingId) {
+          return { ...booking, status: "Cancelled" };
+        }
+        return booking;
+      });
+      saveBookings(updatedBookings);
+      await fetchBookings(currentUser, authToken, currentUser.email);
+    } catch (error) {
+      console.error("Failed to cancel booking:", error);
+    }
+  };
+
+  const toggleDateBlock = async (villaId, dateString) => {
+    if (currentUser && ["host", "admin"].includes(currentUser.role)) {
+      try {
+        const response = await fetch(`${API_BASE_URL}/api/blocked-dates`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({ villaId, date: dateString }),
+        });
+        if (response.ok) {
+          const payload = await response.json();
+          if (payload.blockedDates) {
+            saveBlockedDates(payload.blockedDates);
+            return;
+          }
+        }
+      } catch (error) {
+        console.warn("Failed to toggle blocked date on server:", error);
+      }
+    }
+
     const villaBlocks = blockedDates[villaId] || [];
     let updatedBlocks;
     if (villaBlocks.includes(dateString)) {
-      updatedBlocks = villaBlocks.filter(d => d !== dateString);
+      updatedBlocks = villaBlocks.filter((d) => d !== dateString);
     } else {
       updatedBlocks = [...villaBlocks, dateString].sort();
     }
@@ -334,47 +585,51 @@ export const AppProvider = ({ children }) => {
     saveBlockedDates(newBlocks);
   };
 
-  // Review Actions
   const addReview = (villaId, guestName, rating, comment) => {
     const newReview = {
       id: Date.now(),
       villaId,
       guestName,
       rating,
-      date: new Date().toISOString().split('T')[0],
-      comment
+      date: new Date().toISOString().split("T")[0],
+      comment,
     };
     const updatedReviews = [newReview, ...reviews];
     saveReviews(updatedReviews);
   };
 
   return (
-    <AppContext.Provider value={{
-      currentView,
-      setCurrentView,
-      selectedVillaId,
-      setSelectedVillaId,
-      currentUser,
-      setCurrentUser,
-      login,
-      register,
-      logout,
-      bookings,
-      blockedDates,
-      toggleDateBlock,
-      isDateRangeAvailable,
-      createBooking,
-      cancelBooking,
-      reviews,
-      addReview,
-      currentReservation,
-      setCurrentReservation,
-      villaConfigs,
-      saveVillaConfigs,
-      updateVillaConfig,
-      contactEmail,
-      saveContactEmail
-    }}>
+    <AppContext.Provider
+      value={{
+        currentView,
+        setCurrentView,
+        selectedVillaId,
+        setSelectedVillaId,
+        currentUser,
+        setCurrentUser,
+        authToken,
+        login,
+        register,
+        logout,
+        bookings,
+        blockedDates,
+        blockedDatesLoading,
+        blockedDatesError,
+        toggleDateBlock,
+        isDateRangeAvailable,
+        createBooking,
+        cancelBooking,
+        reviews,
+        addReview,
+        currentReservation,
+        setCurrentReservation,
+        villaConfigs,
+        saveVillaConfigs,
+        updateVillaConfig,
+        contactEmail,
+        saveContactEmail,
+      }}
+    >
       {children}
     </AppContext.Provider>
   );

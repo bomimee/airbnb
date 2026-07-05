@@ -1,14 +1,15 @@
-import React, { useState, useContext } from 'react';
-import { AppProvider, AppContext } from './context/AppContext';
-import Navbar from './components/Navbar';
-import Footer from './components/Footer';
-import AuthModal from './components/AuthModal';
-import Home from './views/Home';
-import VillaDetails from './views/VillaDetails';
-import BookingEngine from './views/BookingEngine';
-import PaymentGateway from './views/PaymentGateway';
-import GuestDashboard from './views/GuestDashboard';
-import HostDashboard from './views/HostDashboard';
+import React, { useState, useContext } from "react";
+import { AppProvider } from "./context/AppContext";
+import { AppContext } from "./context/AppContextStore";
+import Navbar from "./components/Navbar";
+import Footer from "./components/Footer";
+import AuthModal from "./components/AuthModal";
+import Home from "./views/Home";
+import VillaDetails from "./views/VillaDetails";
+import BookingEngine from "./views/BookingEngine";
+import PaymentGateway from "./views/PaymentGateway";
+import GuestDashboard from "./views/GuestDashboard";
+import HostDashboard from "./views/HostDashboard";
 
 function AppContent() {
   const { currentView } = useContext(AppContext);
@@ -16,20 +17,20 @@ function AppContent() {
 
   const renderView = () => {
     switch (currentView) {
-      case 'home':
+      case "home":
         return <Home onOpenAuth={() => setAuthOpen(true)} />;
-      case 'details-sunrise':
-      case 'details-sunset':
+      case "details-sunrise":
+      case "details-sunset":
         return <VillaDetails />;
-      case 'booking-sunrise':
-      case 'booking-sunset':
+      case "booking-sunrise":
+      case "booking-sunset":
         return <BookingEngine onOpenAuth={() => setAuthOpen(true)} />;
-      case 'checkout-sunrise':
-      case 'checkout-sunset':
+      case "checkout-sunrise":
+      case "checkout-sunset":
         return <PaymentGateway />;
-      case 'guest-dashboard':
+      case "guest-dashboard":
         return <GuestDashboard />;
-      case 'host-dashboard':
+      case "host-dashboard":
         return <HostDashboard />;
       default:
         return <Home onOpenAuth={() => setAuthOpen(true)} />;
@@ -37,11 +38,16 @@ function AppContent() {
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', minHeight: '100vh', backgroundColor: 'var(--neutral-light)' }}>
+    <div
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        minHeight: "100vh",
+        backgroundColor: "var(--neutral-light)",
+      }}
+    >
       <Navbar onOpenAuth={() => setAuthOpen(true)} />
-      <main style={{ flex: 1 }}>
-        {renderView()}
-      </main>
+      <main style={{ flex: 1 }}>{renderView()}</main>
       <Footer />
       <AuthModal isOpen={authOpen} onClose={() => setAuthOpen(false)} />
     </div>

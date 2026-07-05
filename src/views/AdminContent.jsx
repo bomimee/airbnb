@@ -1,38 +1,144 @@
-import React, { useContext, useState, useRef } from 'react';
-import { AppContext } from '../context/AppContext';
-import { getVillaImage } from '../utils/villaHelpers';
+import React, { useContext, useState, useEffect, useRef } from "react";
+import { AppContext } from "../context/AppContextStore";
+import { getVillaImage } from "../utils/villaHelpers";
 import {
-  Save, Upload, Trash2, Image, DollarSign, FileText, Tag,
-  MapPin, Users, Bed, Bath, CheckCircle, Plus, X, Mail
-} from 'lucide-react';
+  Save,
+  Upload,
+  Trash2,
+  Image,
+  DollarSign,
+  FileText,
+  Tag,
+  MapPin,
+  Users,
+  Bed,
+  Bath,
+  CheckCircle,
+  Plus,
+  X,
+  Mail,
+  ArrowUp,
+  ArrowDown,
+} from "lucide-react";
 
-const VILLA_IDS = ['sunrise', 'sunset'];
-const VILLA_LABELS = { sunrise: 'Sunrise Villa', sunset: 'Sunset Villa' };
+const VILLA_IDS = ["sunrise", "sunset"];
+const VILLA_LABELS = { sunrise: "Sunrise Villa", sunset: "Sunset Villa" };
+const SPACE_OPTIONS = [
+  { id: "living-room", label: "거실" },
+  { id: "entry", label: "현관" },
+  { id: "kitchen", label: "부엌" },
+  { id: "dining", label: "식사공간" },
+  { id: "bedroom", label: "침실" },
+  { id: "bathroom", label: "화장실" },
+  { id: "pool", label: "수영장" },
+  { id: "terrace", label: "테라스" },
+  { id: "balcony", label: "발코니" },
+  { id: "garden", label: "정원" },
+  { id: "office", label: "작업공간" },
+  { id: "laundry", label: "세탁실" },
+];
 
 export default function AdminContent() {
-  const { villaConfigs, updateVillaConfig, contactEmail, saveContactEmail } = useContext(AppContext);
-  const [activeVilla, setActiveVilla] = useState('sunrise');
+  const {
+    villaConfigs,
+    updateVillaConfig,
+    contactEmail,
+    saveContactEmail,
+    saveVillaConfigs,
+  } = useContext(AppContext);
+  const [activeVilla, setActiveVilla] = useState("sunrise");
   const [saved, setSaved] = useState(false);
-  const [newAmenity, setNewAmenity] = useState('');
+  const [saveError, setSaveError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [statusMessage, setStatusMessage] = useState("");
+  const [newAmenity, setNewAmenity] = useState("");
+  const [customSpaceName, setCustomSpaceName] = useState("");
   const [contactDraft, setContactDraft] = useState(contactEmail);
+  const [selectedGallery, setSelectedGallery] = useState(new Set());
   const coverInputRef = useRef(null);
   const galleryInputRef = useRef(null);
+  const spaceInputRefs = useRef({});
+  const latestConfigsRef = useRef(villaConfigs);
 
   const config = villaConfigs[activeVilla];
-  const fallbackHue = activeVilla === 'sunrise' ? 140 : 200;
+  const fallbackHue = activeVilla === "sunrise" ? 140 : 200;
 
   const showSaved = () => {
+    setSaveError("");
     setSaved(true);
-    setTimeout(() => setSaved(false), 2500);
+    setStatusMessage("DB에 변경사항이 정상적으로 반영되었습니다.");
+    setTimeout(() => {
+      setSaved(false);
+      setStatusMessage("");
+    }, 3000);
   };
+
+  const showSaveError = (message) => {
+    setSaved(false);
+    setSaveError(message);
+    setStatusMessage(message);
+    setTimeout(() => {
+      setSaveError("");
+      setStatusMessage("");
+    }, 4000);
+  };
+
+  useEffect(() => {
+    latestConfigsRef.current = villaConfigs;
+  }, [villaConfigs]);
+
+  useEffect(() => {
+    setSelectedGallery(new Set());
+  }, [activeVilla, config?.gallery?.length]);
+
+  useEffect(() => {
+    setContactDraft(contactEmail);
+  }, [contactEmail]);
 
   const handleFieldChange = (field, value) => {
     updateVillaConfig(activeVilla, { [field]: value });
   };
 
-  const handleSaveAll = () => {
-    saveContactEmail(contactDraft);
-    showSaved();
+  const toggleGallerySelection = (index) => {
+    setSelectedGallery((current) => {
+      const next = new Set(current);
+      if (next.has(index)) next.delete(index);
+      else next.add(index);
+      return next;
+    });
+  };
+
+  const clearGallerySelection = () => setSelectedGallery(new Set());
+
+  const deleteSelectedGalleryImages = () => {
+    const gallery = (config.gallery || []).filter(
+      (_, index) => !selectedGallery.has(index),
+    );
+    updateVillaConfig(activeVilla, { gallery });
+    clearGallerySelection();
+  };
+
+  const handleSaveAll = async () => {
+    setSaving(true);
+    setSaveError("");
+    setSaved(false);
+    setStatusMessage("저장 중...");
+    try {
+      const success = await saveVillaConfigs(latestConfigsRef.current);
+      if (success) {
+        saveContactEmail(contactDraft);
+        showSaved();
+      } else {
+        showSaveError(
+          "DB 저장에 실패했습니다. 네트워크 또는 서버를 확인하세요.",
+        );
+      }
+    } catch (error) {
+      console.error(error);
+      showSaveError("DB 저장 중 오류가 발생했습니다.");
+    } finally {
+      setSaving(false);
+    }
   };
 
   const readFileAsBase64 = (file) =>
@@ -44,28 +150,108 @@ export default function AdminContent() {
     });
 
   const handleCoverUpload = async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (file.size > 2 * 1024 * 1024) {
-      alert('이미지는 2MB 이하로 업로드해 주세요.');
-      return;
+    const files = Array.from(e.target.files || []);
+    if (!files.length) return;
+
+    const [coverFile, ...galleryFiles] = files;
+    const coverBase64 = await readFileAsBase64(coverFile);
+    updateVillaConfig(activeVilla, { image: coverBase64 });
+
+    if (galleryFiles.length > 0) {
+      const galleryImages = await Promise.all(
+        galleryFiles.map(readFileAsBase64),
+      );
+      const gallery = [...(config.gallery || []), ...galleryImages];
+      updateVillaConfig(activeVilla, { gallery });
     }
-    const base64 = await readFileAsBase64(file);
-    updateVillaConfig(activeVilla, { image: base64 });
-    e.target.value = '';
+
+    e.target.value = "";
   };
 
   const handleGalleryUpload = async (e) => {
     const files = Array.from(e.target.files || []);
     if (!files.length) return;
-    const newImages = [];
-    for (const file of files) {
-      if (file.size > 2 * 1024 * 1024) continue;
-      newImages.push(await readFileAsBase64(file));
-    }
+
+    const newImages = await Promise.all(files.map(readFileAsBase64));
     const gallery = [...(config.gallery || []), ...newImages];
     updateVillaConfig(activeVilla, { gallery });
-    e.target.value = '';
+    e.target.value = "";
+  };
+
+  const handleSpaceToggle = (spaceOption) => {
+    const currentSections = [...(config.spaceSections || [])];
+    const exists = currentSections.find(
+      (section) => section.id === spaceOption.id,
+    );
+
+    const updatedSections = exists
+      ? currentSections.filter((section) => section.id !== spaceOption.id)
+      : [
+          ...currentSections,
+          { id: spaceOption.id, label: spaceOption.label, photos: [] },
+        ];
+
+    updateVillaConfig(activeVilla, { spaceSections: updatedSections });
+  };
+
+  const addCustomSpaceSection = () => {
+    const trimmedName = customSpaceName.trim();
+    if (!trimmedName) return;
+
+    const currentSections = [...(config.spaceSections || [])];
+    const exists = currentSections.some(
+      (section) => section.label === trimmedName,
+    );
+    if (exists) {
+      setCustomSpaceName("");
+      return;
+    }
+
+    const updatedSections = [
+      ...currentSections,
+      { id: `custom-${Date.now()}`, label: trimmedName, photos: [] },
+    ];
+
+    updateVillaConfig(activeVilla, { spaceSections: updatedSections });
+    setCustomSpaceName("");
+  };
+
+  const moveSpaceSection = (index, direction) => {
+    const currentSections = [...(config.spaceSections || [])];
+    const targetIndex = index + direction;
+    if (targetIndex < 0 || targetIndex >= currentSections.length) return;
+
+    const [moved] = currentSections.splice(index, 1);
+    currentSections.splice(targetIndex, 0, moved);
+    updateVillaConfig(activeVilla, { spaceSections: currentSections });
+  };
+
+  const handleSpaceImageUpload = async (sectionId, e) => {
+    const files = Array.from(e.target.files || []);
+    if (!files.length) return;
+
+    const newImages = await Promise.all(files.map(readFileAsBase64));
+    const updatedSections = (config.spaceSections || []).map((section) => {
+      if (section.id !== sectionId) return section;
+      return { ...section, photos: [...(section.photos || []), ...newImages] };
+    });
+
+    updateVillaConfig(activeVilla, { spaceSections: updatedSections });
+    e.target.value = "";
+  };
+
+  const removeSpacePhoto = (sectionId, photoIndex) => {
+    const updatedSections = (config.spaceSections || []).map((section) => {
+      if (section.id !== sectionId) return section;
+      return {
+        ...section,
+        photos: (section.photos || []).filter(
+          (_, index) => index !== photoIndex,
+        ),
+      };
+    });
+
+    updateVillaConfig(activeVilla, { spaceSections: updatedSections });
   };
 
   const removeGalleryImage = (index) => {
@@ -82,7 +268,7 @@ export default function AdminContent() {
     if (!trimmed) return;
     const amenities = [...(config.amenities || []), trimmed];
     updateVillaConfig(activeVilla, { amenities });
-    setNewAmenity('');
+    setNewAmenity("");
   };
 
   const removeAmenity = (index) => {
@@ -95,26 +281,34 @@ export default function AdminContent() {
   return (
     <div className="animate-fade-in">
       {/* Success Banner */}
-      {saved && (
-        <div style={{
-          backgroundColor: 'rgba(19, 46, 39, 0.1)',
-          borderLeft: '4px solid var(--primary)',
-          color: 'var(--primary)',
-          padding: '12px 16px',
-          borderRadius: 'var(--border-radius-sm)',
-          fontSize: '14px',
-          marginBottom: '24px',
-          display: 'flex',
-          alignItems: 'center',
-          gap: '8px',
-          fontWeight: '600'
-        }}>
-          <CheckCircle size={18} /> 변경사항이 저장되었습니다. 사용자 화면에 즉시 반영됩니다.
+      {(saved || saveError || statusMessage) && (
+        <div
+          style={{
+            backgroundColor: saved
+              ? "rgba(19, 46, 39, 0.1)"
+              : "rgba(231, 76, 60, 0.1)",
+            borderLeft: `4px solid ${saved ? "var(--primary)" : "var(--danger)"}`,
+            color: saved ? "var(--primary)" : "var(--danger)",
+            padding: "12px 16px",
+            borderRadius: "var(--border-radius-sm)",
+            fontSize: "14px",
+            marginBottom: "24px",
+            display: "flex",
+            alignItems: "center",
+            gap: "8px",
+            fontWeight: "600",
+          }}
+        >
+          <CheckCircle size={18} />
+          {statusMessage ||
+            (saved
+              ? "DB에 변경사항이 커밋되었습니다. 사용자 화면에 즉시 반영됩니다."
+              : saveError)}
         </div>
       )}
 
       {/* Villa Selector */}
-      <div className="flex gap-2" style={{ marginBottom: '28px' }}>
+      <div className="flex gap-2" style={{ marginBottom: "28px" }}>
         {VILLA_IDS.map((id) => (
           <button
             key={id}
@@ -122,12 +316,13 @@ export default function AdminContent() {
             onClick={() => setActiveVilla(id)}
             style={{
               flex: 1,
-              maxWidth: '220px',
-              padding: '12px 20px',
-              fontSize: '14px',
-              backgroundColor: activeVilla === id ? 'var(--primary)' : 'transparent',
-              color: activeVilla === id ? '#fff' : 'var(--primary)',
-              borderColor: 'var(--primary)'
+              maxWidth: "220px",
+              padding: "12px 20px",
+              fontSize: "14px",
+              backgroundColor:
+                activeVilla === id ? "var(--primary)" : "transparent",
+              color: activeVilla === id ? "#fff" : "var(--primary)",
+              borderColor: "var(--primary)",
             }}
           >
             {VILLA_LABELS[id]}
@@ -135,15 +330,24 @@ export default function AdminContent() {
         ))}
       </div>
 
-      <div className="grid grid-cols-2 gap-4" style={{ alignItems: 'start' }}>
-
+      <div className="grid grid-cols-2 gap-4" style={{ alignItems: "start" }}>
         {/* Left: Basic Info & Pricing */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-
+        <div style={{ display: "flex", flexDirection: "column", gap: "20px" }}>
           {/* Basic Info Card */}
-          <div className="card" style={{ padding: '28px' }}>
-            <h3 style={{ fontSize: '18px', marginBottom: '20px', display: 'flex', alignItems: 'center', gap: '8px', borderBottom: '1px solid var(--gray-200)', paddingBottom: '12px' }}>
-              <FileText size={18} style={{ color: 'var(--secondary)' }} /> 기본 정보
+          <div className="card" style={{ padding: "28px" }}>
+            <h3
+              style={{
+                fontSize: "18px",
+                marginBottom: "20px",
+                display: "flex",
+                alignItems: "center",
+                gap: "8px",
+                borderBottom: "1px solid var(--gray-200)",
+                paddingBottom: "12px",
+              }}
+            >
+              <FileText size={18} style={{ color: "var(--secondary)" }} /> 기본
+              정보
             </h3>
 
             <div className="form-group">
@@ -152,25 +356,29 @@ export default function AdminContent() {
                 type="text"
                 className="form-control"
                 value={config.name}
-                onChange={(e) => handleFieldChange('name', e.target.value)}
+                onChange={(e) => handleFieldChange("name", e.target.value)}
               />
             </div>
 
             <div className="form-group">
-              <label style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <label
+                style={{ display: "flex", alignItems: "center", gap: "6px" }}
+              >
                 <Tag size={14} /> 태그라인 (카드 배지)
               </label>
               <input
                 type="text"
                 className="form-control"
                 value={config.tagline}
-                onChange={(e) => handleFieldChange('tagline', e.target.value)}
+                onChange={(e) => handleFieldChange("tagline", e.target.value)}
                 placeholder="예: Traditional Teak & Lush Garden"
               />
             </div>
 
             <div className="form-group">
-              <label style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <label
+                style={{ display: "flex", alignItems: "center", gap: "6px" }}
+              >
                 <DollarSign size={14} /> 1박 요금 (USD)
               </label>
               <input
@@ -178,55 +386,106 @@ export default function AdminContent() {
                 className="form-control"
                 min="1"
                 value={config.price}
-                onChange={(e) => handleFieldChange('price', parseInt(e.target.value) || 0)}
+                onChange={(e) =>
+                  handleFieldChange("price", parseInt(e.target.value) || 0)
+                }
               />
             </div>
 
             <div className="form-group">
-              <label style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <label
+                style={{ display: "flex", alignItems: "center", gap: "6px" }}
+              >
                 <MapPin size={14} /> 위치
               </label>
               <input
                 type="text"
                 className="form-control"
                 value={config.location}
-                onChange={(e) => handleFieldChange('location', e.target.value)}
+                onChange={(e) => handleFieldChange("location", e.target.value)}
               />
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '12px' }}>
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "1fr 1fr 1fr",
+                gap: "12px",
+              }}
+            >
               <div className="form-group" style={{ marginBottom: 0 }}>
-                <label style={{ display: 'flex', alignItems: 'center', gap: '4px' }}><Users size={13} /> 최대 인원</label>
-                <input type="number" className="form-control" min="1" max="20"
+                <label
+                  style={{ display: "flex", alignItems: "center", gap: "4px" }}
+                >
+                  <Users size={13} /> 최대 인원
+                </label>
+                <input
+                  type="number"
+                  className="form-control"
+                  min="1"
+                  max="20"
                   value={config.capacity}
-                  onChange={(e) => handleFieldChange('capacity', parseInt(e.target.value) || 1)} />
+                  onChange={(e) =>
+                    handleFieldChange("capacity", parseInt(e.target.value) || 1)
+                  }
+                />
               </div>
               <div className="form-group" style={{ marginBottom: 0 }}>
-                <label style={{ display: 'flex', alignItems: 'center', gap: '4px' }}><Bed size={13} /> 침실</label>
-                <input type="number" className="form-control" min="1"
+                <label
+                  style={{ display: "flex", alignItems: "center", gap: "4px" }}
+                >
+                  <Bed size={13} /> 방 개수
+                </label>
+                <input
+                  type="number"
+                  className="form-control"
+                  min="1"
                   value={config.bedrooms}
-                  onChange={(e) => handleFieldChange('bedrooms', parseInt(e.target.value) || 1)} />
+                  onChange={(e) =>
+                    handleFieldChange("bedrooms", parseInt(e.target.value) || 1)
+                  }
+                />
               </div>
               <div className="form-group" style={{ marginBottom: 0 }}>
-                <label style={{ display: 'flex', alignItems: 'center', gap: '4px' }}><Bath size={13} /> 욕실</label>
-                <input type="text" className="form-control"
+                <label
+                  style={{ display: "flex", alignItems: "center", gap: "4px" }}
+                >
+                  <Bath size={13} /> 화장실 개수
+                </label>
+                <input
+                  type="text"
+                  className="form-control"
                   value={config.baths}
-                  onChange={(e) => handleFieldChange('baths', e.target.value)} />
+                  onChange={(e) => handleFieldChange("baths", e.target.value)}
+                />
               </div>
             </div>
 
-            <div className="form-group" style={{ marginTop: '12px', marginBottom: 0 }}>
+            <div
+              className="form-group"
+              style={{ marginTop: "12px", marginBottom: 0 }}
+            >
               <label>수영장 유형</label>
-              <input type="text" className="form-control"
+              <input
+                type="text"
+                className="form-control"
                 value={config.poolType}
-                onChange={(e) => handleFieldChange('poolType', e.target.value)}
-                placeholder="예: Private Pool" />
+                onChange={(e) => handleFieldChange("poolType", e.target.value)}
+                placeholder="예: Private Pool"
+              />
             </div>
           </div>
 
           {/* Descriptions Card */}
-          <div className="card" style={{ padding: '28px' }}>
-            <h3 style={{ fontSize: '18px', marginBottom: '20px', borderBottom: '1px solid var(--gray-200)', paddingBottom: '12px' }}>
+          <div className="card" style={{ padding: "28px" }}>
+            <h3
+              style={{
+                fontSize: "18px",
+                marginBottom: "20px",
+                borderBottom: "1px solid var(--gray-200)",
+                paddingBottom: "12px",
+              }}
+            >
               숙소 설명
             </h3>
 
@@ -236,7 +495,9 @@ export default function AdminContent() {
                 className="form-control"
                 rows={3}
                 value={config.shortDescription}
-                onChange={(e) => handleFieldChange('shortDescription', e.target.value)}
+                onChange={(e) =>
+                  handleFieldChange("shortDescription", e.target.value)
+                }
               />
             </div>
 
@@ -246,26 +507,53 @@ export default function AdminContent() {
                 className="form-control"
                 rows={6}
                 value={config.description}
-                onChange={(e) => handleFieldChange('description', e.target.value)}
+                onChange={(e) =>
+                  handleFieldChange("description", e.target.value)
+                }
               />
             </div>
           </div>
 
           {/* Amenities Card */}
-          <div className="card" style={{ padding: '28px' }}>
-            <h3 style={{ fontSize: '18px', marginBottom: '20px', borderBottom: '1px solid var(--gray-200)', paddingBottom: '12px' }}>
+          <div className="card" style={{ padding: "28px" }}>
+            <h3
+              style={{
+                fontSize: "18px",
+                marginBottom: "20px",
+                borderBottom: "1px solid var(--gray-200)",
+                paddingBottom: "12px",
+              }}
+            >
               편의시설
             </h3>
 
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginBottom: '16px' }}>
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                gap: "8px",
+                marginBottom: "16px",
+              }}
+            >
               {(config.amenities || []).map((amenity, i) => (
-                <span key={i} style={{
-                  display: 'inline-flex', alignItems: 'center', gap: '6px',
-                  padding: '6px 12px', backgroundColor: 'var(--gray-100)',
-                  borderRadius: '20px', fontSize: '13px', color: 'var(--primary)'
-                }}>
+                <span
+                  key={i}
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "6px",
+                    padding: "6px 12px",
+                    backgroundColor: "var(--gray-100)",
+                    borderRadius: "20px",
+                    fontSize: "13px",
+                    color: "var(--primary)",
+                  }}
+                >
                   {amenity}
-                  <button onClick={() => removeAmenity(i)} style={{ color: 'var(--accent)', display: 'flex' }}>
+                  <button
+                    onClick={() => removeAmenity(i)}
+                    style={{ color: "var(--accent)", display: "flex" }}
+                  >
                     <X size={14} />
                   </button>
                 </span>
@@ -278,11 +566,17 @@ export default function AdminContent() {
                 className="form-control"
                 value={newAmenity}
                 onChange={(e) => setNewAmenity(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && (e.preventDefault(), addAmenity())}
+                onKeyDown={(e) =>
+                  e.key === "Enter" && (e.preventDefault(), addAmenity())
+                }
                 placeholder="편의시설 추가..."
                 style={{ flex: 1 }}
               />
-              <button className="btn btn-secondary" onClick={addAmenity} style={{ padding: '0 16px' }}>
+              <button
+                className="btn btn-secondary"
+                onClick={addAmenity}
+                style={{ padding: "0 16px" }}
+              >
                 <Plus size={16} />
               </button>
             </div>
@@ -290,78 +584,527 @@ export default function AdminContent() {
         </div>
 
         {/* Right: Photos & Contact */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-
-          {/* Cover Photo */}
-          <div className="card" style={{ padding: '28px' }}>
-            <h3 style={{ fontSize: '18px', marginBottom: '20px', display: 'flex', alignItems: 'center', gap: '8px', borderBottom: '1px solid var(--gray-200)', paddingBottom: '12px' }}>
-              <Image size={18} style={{ color: 'var(--secondary)' }} /> 대표 사진
+        <div style={{ display: "flex", flexDirection: "column", gap: "20px" }}>
+          {/* Villa Specs & Spaces */}
+          <div className="card" style={{ padding: "28px" }}>
+            <h3
+              style={{
+                fontSize: "18px",
+                marginBottom: "12px",
+                display: "flex",
+                alignItems: "center",
+                gap: "8px",
+                borderBottom: "1px solid var(--gray-200)",
+                paddingBottom: "12px",
+              }}
+            >
+              <Image size={18} style={{ color: "var(--secondary)" }} /> 빌라
+              스펙 확인
             </h3>
+            <p
+              style={{
+                fontSize: "13px",
+                color: "var(--gray-500)",
+                marginBottom: "16px",
+              }}
+            >
+              먼저 빌라의 공간을 선택해 주세요. 선택한 공간별로 사진을 업로드할
+              수 있습니다.
+            </p>
 
-            <div style={{
-              height: '220px', borderRadius: 'var(--border-radius-md)',
-              overflow: 'hidden', marginBottom: '16px', position: 'relative',
-              border: '2px dashed var(--gray-300)'
-            }}>
-              <img src={coverSrc} alt="Cover" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                gap: "8px",
+                marginBottom: "12px",
+              }}
+            >
+              {SPACE_OPTIONS.map((spaceOption) => {
+                const selected = (config.spaceSections || []).some(
+                  (section) => section.id === spaceOption.id,
+                );
+                return (
+                  <button
+                    key={spaceOption.id}
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => handleSpaceToggle(spaceOption)}
+                    style={{
+                      padding: "8px 12px",
+                      fontSize: "13px",
+                      backgroundColor: selected
+                        ? "var(--primary)"
+                        : "transparent",
+                      color: selected ? "#fff" : "var(--primary)",
+                      borderColor: "var(--primary)",
+                    }}
+                  >
+                    {spaceOption.label}
+                  </button>
+                );
+              })}
             </div>
 
-            <input ref={coverInputRef} type="file" accept="image/*" onChange={handleCoverUpload} style={{ display: 'none' }} />
-
-            <div className="flex gap-2">
-              <button className="btn btn-primary" onClick={() => coverInputRef.current?.click()} style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}>
-                <Upload size={16} /> 사진 업로드
+            <div className="flex gap-2" style={{ marginBottom: "16px" }}>
+              <input
+                type="text"
+                className="form-control"
+                value={customSpaceName}
+                onChange={(e) => setCustomSpaceName(e.target.value)}
+                onKeyDown={(e) =>
+                  e.key === "Enter" &&
+                  (e.preventDefault(), addCustomSpaceSection())
+                }
+                placeholder="기타 공간 이름 입력"
+                style={{ flex: 1 }}
+              />
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={addCustomSpaceSection}
+                style={{ padding: "0 16px" }}
+              >
+                <Plus size={16} />
               </button>
-              {config.image && (
-                <button className="btn btn-danger" onClick={removeCoverImage} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                  <Trash2 size={16} /> 삭제
-                </button>
-              )}
             </div>
-            <p style={{ fontSize: '12px', color: 'var(--gray-500)', marginTop: '10px' }}>JPG, PNG · 최대 2MB</p>
-          </div>
 
-          {/* Gallery */}
-          <div className="card" style={{ padding: '28px' }}>
-            <h3 style={{ fontSize: '18px', marginBottom: '20px', borderBottom: '1px solid var(--gray-200)', paddingBottom: '12px' }}>
-              갤러리 사진 ({(config.gallery || []).length}장)
-            </h3>
-
-            {(config.gallery || []).length > 0 ? (
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '10px', marginBottom: '16px' }}>
-                {(config.gallery || []).map((img, i) => (
-                  <div key={i} style={{ position: 'relative', height: '90px', borderRadius: 'var(--border-radius-sm)', overflow: 'hidden' }}>
-                    <img src={img} alt={`Gallery ${i + 1}`} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-                    <button
-                      onClick={() => removeGalleryImage(i)}
+            {(config.spaceSections || []).length > 0 ? (
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "12px",
+                }}
+              >
+                {(config.spaceSections || []).map((section, index) => (
+                  <div
+                    key={section.id}
+                    style={{
+                      border: "1px solid var(--gray-200)",
+                      borderRadius: "var(--border-radius-sm)",
+                      padding: "12px",
+                    }}
+                  >
+                    <div
                       style={{
-                        position: 'absolute', top: '4px', right: '4px',
-                        backgroundColor: 'rgba(231, 111, 81, 0.9)', color: '#fff',
-                        borderRadius: '50%', width: '24px', height: '24px',
-                        display: 'flex', alignItems: 'center', justifyContent: 'center'
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: "8px",
+                        marginBottom: "10px",
                       }}
                     >
-                      <X size={12} />
-                    </button>
+                      <strong style={{ fontSize: "14px" }}>
+                        {section.label}
+                      </strong>
+                      <div style={{ display: "flex", gap: "6px" }}>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          onClick={() => moveSpaceSection(index, -1)}
+                          style={{ padding: "4px 8px" }}
+                        >
+                          <ArrowUp size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          onClick={() => moveSpaceSection(index, 1)}
+                          style={{ padding: "4px 8px" }}
+                        >
+                          <ArrowDown size={14} />
+                        </button>
+                      </div>
+                    </div>
+
+                    <input
+                      ref={(el) => {
+                        spaceInputRefs.current[section.id] = el;
+                      }}
+                      type="file"
+                      accept="image/*"
+                      multiple
+                      onChange={(e) => handleSpaceImageUpload(section.id, e)}
+                      style={{ display: "none" }}
+                    />
+
+                    <div
+                      style={{
+                        display: "flex",
+                        gap: "8px",
+                        marginBottom: "10px",
+                      }}
+                    >
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        onClick={() =>
+                          spaceInputRefs.current[section.id]?.click()
+                        }
+                        style={{
+                          flex: 1,
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          gap: "6px",
+                        }}
+                      >
+                        <Upload size={14} /> 사진 추가
+                      </button>
+                    </div>
+
+                    {(section.photos || []).length > 0 ? (
+                      <div
+                        style={{
+                          display: "grid",
+                          gridTemplateColumns: "1fr 1fr",
+                          gap: "8px",
+                        }}
+                      >
+                        {(section.photos || []).map((photo, photoIndex) => (
+                          <div
+                            key={photoIndex}
+                            style={{
+                              position: "relative",
+                              height: "90px",
+                              borderRadius: "var(--border-radius-sm)",
+                              overflow: "hidden",
+                            }}
+                          >
+                            <img
+                              src={photo}
+                              alt={`${section.label} ${photoIndex + 1}`}
+                              style={{
+                                width: "100%",
+                                height: "100%",
+                                objectFit: "cover",
+                              }}
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                removeSpacePhoto(section.id, photoIndex)
+                              }
+                              style={{
+                                position: "absolute",
+                                top: "4px",
+                                right: "4px",
+                                backgroundColor: "rgba(231, 111, 81, 0.9)",
+                                color: "#fff",
+                                borderRadius: "50%",
+                                width: "24px",
+                                height: "24px",
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "center",
+                              }}
+                            >
+                              <X size={12} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p
+                        style={{
+                          fontSize: "12px",
+                          color: "var(--gray-500)",
+                          margin: 0,
+                        }}
+                      >
+                        이 공간에 업로드된 사진이 없습니다.
+                      </p>
+                    )}
                   </div>
                 ))}
               </div>
             ) : (
-              <p style={{ fontSize: '13px', color: 'var(--gray-500)', marginBottom: '16px', textAlign: 'center', padding: '20px', backgroundColor: 'var(--gray-100)', borderRadius: 'var(--border-radius-sm)' }}>
+              <p
+                style={{
+                  fontSize: "13px",
+                  color: "var(--gray-500)",
+                  margin: 0,
+                  padding: "12px 0",
+                }}
+              >
+                아직 선택된 공간이 없습니다. 위에서 공간을 선택해 주세요.
+              </p>
+            )}
+          </div>
+
+          {/* Cover Photo */}
+          <div className="card" style={{ padding: "28px" }}>
+            <h3
+              style={{
+                fontSize: "18px",
+                marginBottom: "20px",
+                display: "flex",
+                alignItems: "center",
+                gap: "8px",
+                borderBottom: "1px solid var(--gray-200)",
+                paddingBottom: "12px",
+              }}
+            >
+              <Image size={18} style={{ color: "var(--secondary)" }} /> 대표
+              사진
+            </h3>
+
+            <div
+              style={{
+                height: "220px",
+                borderRadius: "var(--border-radius-md)",
+                overflow: "hidden",
+                marginBottom: "16px",
+                position: "relative",
+                border: "2px dashed var(--gray-300)",
+              }}
+            >
+              <img
+                src={coverSrc}
+                alt="Cover"
+                style={{ width: "100%", height: "100%", objectFit: "cover" }}
+              />
+            </div>
+
+            <input
+              ref={coverInputRef}
+              type="file"
+              accept="image/*"
+              multiple
+              onChange={handleCoverUpload}
+              style={{ display: "none" }}
+            />
+
+            <div className="flex gap-2">
+              <button
+                className="btn btn-primary"
+                onClick={() => coverInputRef.current?.click()}
+                style={{
+                  flex: 1,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: "6px",
+                }}
+              >
+                <Upload size={16} /> 사진 업로드
+              </button>
+              {config.image && (
+                <button
+                  className="btn btn-danger"
+                  onClick={removeCoverImage}
+                  style={{ display: "flex", alignItems: "center", gap: "6px" }}
+                >
+                  <Trash2 size={16} /> 삭제
+                </button>
+              )}
+            </div>
+            <p
+              style={{
+                fontSize: "12px",
+                color: "var(--gray-500)",
+                marginTop: "10px",
+              }}
+            >
+              JPG, PNG · 용량 제한 없음 · 여러 장 선택 가능
+            </p>
+          </div>
+
+          {/* Gallery */}
+          <div className="card" style={{ padding: "28px" }}>
+            <h3
+              style={{
+                fontSize: "18px",
+                marginBottom: "20px",
+                borderBottom: "1px solid var(--gray-200)",
+                paddingBottom: "12px",
+              }}
+            >
+              갤러리 사진 ({(config.gallery || []).length}장)
+            </h3>
+
+            {(config.gallery || []).length > 0 ? (
+              <>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "10px",
+                    marginBottom: "14px",
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div
+                    style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}
+                  >
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={deleteSelectedGalleryImages}
+                      disabled={selectedGallery.size === 0}
+                      style={{ padding: "8px 12px" }}
+                    >
+                      <Trash2 size={14} /> 선택 삭제
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={clearGallerySelection}
+                      disabled={selectedGallery.size === 0}
+                      style={{ padding: "8px 12px" }}
+                    >
+                      선택 해제
+                    </button>
+                  </div>
+                  <div
+                    style={{
+                      fontSize: "13px",
+                      color: "var(--gray-600)",
+                      minWidth: "120px",
+                    }}
+                  >
+                    {selectedGallery.size}개 선택됨
+                  </div>
+                </div>
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "1fr 1fr 1fr",
+                    gap: "10px",
+                    marginBottom: "16px",
+                  }}
+                >
+                  {(config.gallery || []).map((img, i) => (
+                    <div
+                      key={i}
+                      style={{
+                        position: "relative",
+                        height: "90px",
+                        borderRadius: "var(--border-radius-sm)",
+                        overflow: "hidden",
+                        cursor: "pointer",
+                      }}
+                      onClick={() => toggleGallerySelection(i)}
+                    >
+                      <img
+                        src={img}
+                        alt={`Gallery ${i + 1}`}
+                        style={{
+                          width: "100%",
+                          height: "100%",
+                          objectFit: "cover",
+                          opacity: selectedGallery.has(i) ? 0.7 : 1,
+                        }}
+                      />
+                      <div
+                        style={{
+                          position: "absolute",
+                          top: "6px",
+                          left: "6px",
+                          width: "20px",
+                          height: "20px",
+                          borderRadius: "4px",
+                          backgroundColor: "rgba(255,255,255,0.9)",
+                          border: selectedGallery.has(i)
+                            ? "2px solid var(--primary)"
+                            : "2px solid rgba(0,0,0,0.2)",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                        }}
+                      >
+                        {selectedGallery.has(i) ? (
+                          <span
+                            style={{
+                              width: "12px",
+                              height: "12px",
+                              borderRadius: "2px",
+                              backgroundColor: "var(--primary)",
+                            }}
+                          />
+                        ) : null}
+                      </div>
+                      <button
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          removeGalleryImage(i);
+                        }}
+                        style={{
+                          position: "absolute",
+                          top: "4px",
+                          right: "4px",
+                          backgroundColor: "rgba(231, 111, 81, 0.9)",
+                          color: "#fff",
+                          borderRadius: "50%",
+                          width: "24px",
+                          height: "24px",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                        }}
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <p
+                style={{
+                  fontSize: "13px",
+                  color: "var(--gray-500)",
+                  marginBottom: "16px",
+                  textAlign: "center",
+                  padding: "20px",
+                  backgroundColor: "var(--gray-100)",
+                  borderRadius: "var(--border-radius-sm)",
+                }}
+              >
                 갤러리 사진이 없습니다. 대표 사진이 갤러리에 표시됩니다.
               </p>
             )}
 
-            <input ref={galleryInputRef} type="file" accept="image/*" multiple onChange={handleGalleryUpload} style={{ display: 'none' }} />
-            <button className="btn btn-secondary" onClick={() => galleryInputRef.current?.click()} style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}>
-              <Upload size={16} /> 갤러리 사진 추가
+            <input
+              ref={galleryInputRef}
+              type="file"
+              accept="image/*"
+              multiple
+              onChange={handleGalleryUpload}
+              style={{ display: "none" }}
+            />
+            <button
+              className="btn btn-secondary"
+              onClick={() => galleryInputRef.current?.click()}
+              style={{
+                width: "100%",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: "6px",
+              }}
+            >
+              <Upload size={16} /> 갤러리 사진 추가 (여러 장)
             </button>
           </div>
 
           {/* Contact Settings */}
-          <div className="card" style={{ padding: '28px' }}>
-            <h3 style={{ fontSize: '18px', marginBottom: '20px', display: 'flex', alignItems: 'center', gap: '8px', borderBottom: '1px solid var(--gray-200)', paddingBottom: '12px' }}>
-              <Mail size={18} style={{ color: 'var(--secondary)' }} /> 연락처 설정
+          <div className="card" style={{ padding: "28px" }}>
+            <h3
+              style={{
+                fontSize: "18px",
+                marginBottom: "20px",
+                display: "flex",
+                alignItems: "center",
+                gap: "8px",
+                borderBottom: "1px solid var(--gray-200)",
+                paddingBottom: "12px",
+              }}
+            >
+              <Mail size={18} style={{ color: "var(--secondary)" }} /> 연락처
+              설정
             </h3>
             <div className="form-group" style={{ marginBottom: 0 }}>
               <label>문의 이메일 (푸터에 표시)</label>
@@ -378,9 +1121,19 @@ export default function AdminContent() {
           <button
             className="btn btn-primary"
             onClick={handleSaveAll}
-            style={{ width: '100%', padding: '16px', fontSize: '16px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}
+            disabled={saving}
+            style={{
+              width: "100%",
+              padding: "16px",
+              fontSize: "16px",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: "8px",
+              opacity: saving ? 0.7 : 1,
+            }}
           >
-            <Save size={18} /> 변경사항 저장
+            <Save size={18} /> {saving ? "저장 중..." : "변경사항 저장"}
           </button>
         </div>
       </div>

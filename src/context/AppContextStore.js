@@ -1,0 +1,28 @@
+import { createContext } from "react";
+
+export const AppContext = createContext({
+  currentView: "home",
+  setCurrentView: () => {},
+  selectedVillaId: null,
+  setSelectedVillaId: () => {},
+  currentUser: null,
+  setCurrentUser: () => {},
+  login: async () => ({ success: false, message: "" }),
+  register: async () => ({ success: false, message: "" }),
+  logout: () => {},
+  bookings: [],
+  blockedDates: {},
+  toggleDateBlock: () => {},
+  isDateRangeAvailable: () => false,
+  createBooking: async () => null,
+  cancelBooking: async () => {},
+  reviews: [],
+  addReview: () => {},
+  currentReservation: null,
+  setCurrentReservation: () => {},
+  villaConfigs: {},
+  saveVillaConfigs: async () => false,
+  updateVillaConfig: () => {},
+  contactEmail: "",
+  saveContactEmail: () => {},
+});
