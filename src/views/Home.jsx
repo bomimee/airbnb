@@ -1,6 +1,6 @@
 import React, { useContext, useState } from "react";
 import { AppContext } from "../context/AppContextStore";
-import { getVillaImage } from "../utils/villaHelpers";
+import { getCoverFromPhotos } from "../utils/villaHelpers";
 import {
   Calendar,
   Users,
@@ -21,6 +21,7 @@ export default function Home({ onOpenAuth }) {
     isDateRangeAvailable,
     villaConfigs,
     reviews,
+    propertyPhotos,
   } = useContext(AppContext);
 
   // Search Widget State
@@ -80,7 +81,7 @@ export default function Home({ onOpenAuth }) {
     }
   };
 
-  const heroImg = getVillaImage(villaConfigs.sunrise, 130);
+  const heroImg = getCoverFromPhotos(propertyPhotos.sunrise || [], FALLBACK_HUES.sunrise, villaConfigs.sunrise);
 
   const getReviewStats = (villaId) => {
     const villaReviews = reviews.filter((r) => r.villaId === villaId);
@@ -148,7 +149,7 @@ export default function Home({ onOpenAuth }) {
                 color: "var(--secondary-light)",
               }}
             >
-              Luxury Twin Sanctuary
+              Twin Sanctuary
             </span>
           </div>
 
@@ -173,9 +174,9 @@ export default function Home({ onOpenAuth }) {
               margin: "0 auto",
             }}
           >
-            Escape to Sentilow—two gorgeous twin villas in Uluwatu, Bali. Enjoy
-            private pools, curated Balinese hospitality, and breathtaking
-            cliffside views.
+            Escape to Sentilow—two Balinese twin villas in center of Seminyak
+            area. Enjoy private pools, curated Balinese hospitality, and
+            breathtaking cliffside views.
           </p>
 
           {/* Quick Search Widget */}
@@ -357,13 +358,13 @@ export default function Home({ onOpenAuth }) {
             The Twin Experience
           </span>
           <h2 style={{ fontSize: "36px", lineHeight: "1.2" }}>
-            Sentilow Luxury Twin Villas
+            Sentilow Twin Villas
           </h2>
           <p style={{ color: "var(--gray-800)", fontSize: "16px" }}>
-            Built side-by-side in Uluwatu, our matching twin villas combine
-            modern comfort with deep respect for Balinese architecture. They can
-            be rented individually for romantic getaways and small families, or
-            booked together to host up to 8 guests.
+            Built side-by-side in the center of Seminyak, our matching twin
+            villas combine comfort with deep respect for Balinese architecture.
+            They can be rented individually for romantic getaways and small
+            families, or booked together to host up to 8 guests.
           </p>
           <div
             style={{
@@ -377,10 +378,10 @@ export default function Home({ onOpenAuth }) {
               <Compass style={{ color: "var(--secondary)" }} />
               <div>
                 <strong style={{ display: "block", fontSize: "14px" }}>
-                  Uluwatu Location
+                  Prime Seminyak Location
                 </strong>
                 <span style={{ fontSize: "12px", color: "var(--gray-500)" }}>
-                  Near iconic beaches
+                  Walkable to trendy cafes & shops
                 </span>
               </div>
             </div>
@@ -388,10 +389,10 @@ export default function Home({ onOpenAuth }) {
               <Wind style={{ color: "var(--secondary)" }} />
               <div>
                 <strong style={{ display: "block", fontSize: "14px" }}>
-                  Sea Breeze
+                  Effortless Exploring
                 </strong>
                 <span style={{ fontSize: "12px", color: "var(--gray-500)" }}>
-                  Cliffside elevation
+                  Scooter rentals right next door
                 </span>
               </div>
             </div>
@@ -429,11 +430,11 @@ export default function Home({ onOpenAuth }) {
                 marginBottom: "4px",
               }}
             >
-              Uluwatu, Bali
+              Seminyak, Bali
             </h4>
             <p style={{ fontSize: "13px", color: "var(--gray-800)" }}>
-              Located just 5 minutes away from Suluban Beach and the magnificent
-              Uluwatu Cliff Temple.
+              Located in the heart of Seminyak, just minutes away from trendy
+              cafes, boutique shops, and the vibrant Seminyak Beach.
             </p>
           </div>
         </div>
@@ -450,7 +451,7 @@ export default function Home({ onOpenAuth }) {
           {VILLA_IDS.map((villaId) => {
             const config = villaConfigs[villaId];
             const stats = getReviewStats(villaId);
-            const img = getVillaImage(config, FALLBACK_HUES[villaId]);
+            const img = getCoverFromPhotos(propertyPhotos[villaId] || [], FALLBACK_HUES[villaId], config);
 
             return (
               <div
@@ -625,7 +626,8 @@ export default function Home({ onOpenAuth }) {
         <div className="container">
           <h2 className="section-title">The Sentilow Standard</h2>
           <p className="section-subtitle">
-            Every booking includes world-class amenities and services
+            Every booking includes thoughtful amenities and personalized
+            services for your comfort.
           </p>
 
           <div className="grid grid-cols-3 gap-3" style={{ marginTop: "40px" }}>
@@ -651,8 +653,9 @@ export default function Home({ onOpenAuth }) {
               </div>
               <h4 style={{ fontSize: "20px" }}>Personal Host</h4>
               <p style={{ fontSize: "14px", color: "var(--gray-800)" }}>
-                Dedicated local manager to arrange transport, tours, dining, and
-                spa services.
+                our dedicated host is always available to help arrange private
+                day tours, hassle-free airport transfers, and anything you need
+                for a smooth holiday.
               </p>
             </div>
 
@@ -676,10 +679,10 @@ export default function Home({ onOpenAuth }) {
               >
                 <Shield size={28} />
               </div>
-              <h4 style={{ fontSize: "20px" }}>24/7 Security</h4>
+              <h4 style={{ fontSize: "20px" }}>Safe & Private</h4>
               <p style={{ fontSize: "14px", color: "var(--gray-800)" }}>
-                Secure private gated estate with CCTV, security guard, and smart
-                locks.
+                Enjoy complete privacy and peace of mind with secure locks,
+                private gated entry, and a quiet, safe neighborhood.
               </p>
             </div>
 
@@ -703,10 +706,11 @@ export default function Home({ onOpenAuth }) {
               >
                 <Sparkles size={28} />
               </div>
-              <h4 style={{ fontSize: "20px" }}>Daily Housekeeping</h4>
+              <h4 style={{ fontSize: "20px" }}> Housekeeping</h4>
               <p style={{ fontSize: "14px", color: "var(--gray-800)" }}>
-                Complimentary cleaning and turndown service to keep your oasis
-                perfect.
+                We provide professional cleaning and fresh linens for stays of 3
+                nights or more, ensuring your private oasis stays perfectly
+                fresh.
               </p>
             </div>
           </div>

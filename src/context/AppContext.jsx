@@ -143,6 +143,8 @@ export const AppProvider = ({ children }) => {
   });
 
   const [villaConfigs, setVillaConfigs] = useState(defaultVillaConfigs);
+  const [propertyPhotos, setPropertyPhotos] = useState({});
+  const [propertySections, setPropertySections] = useState({});
   const [contactEmail, setContactEmail] = useState(
     () =>
       localStorage.getItem("sentilow_contact_email") ||
@@ -241,6 +243,7 @@ export const AppProvider = ({ children }) => {
     };
 
     void loadVillaConfigs();
+    void fetchAllPropertyPhotos();
 
     return () => {
       isMounted = false;
@@ -328,20 +331,48 @@ export const AppProvider = ({ children }) => {
     clearLegacyVillaStorage();
 
     try {
+      const requestBody = JSON.stringify({ configs: newConfigs });
+      console.log(`[saveVillaConfigs] sending ${(requestBody.length / 1024 / 1024).toFixed(2)}MB`);
+
+      for (const [villaId, config] of Object.entries(newConfigs)) {
+        const configSize = JSON.stringify(config).length;
+        console.log(
+          `[saveVillaConfigs] villaId=${villaId} ` +
+          `hasImage=${!!config.image} gallery=${(config.gallery || []).length} ` +
+          `configSize=${(configSize / 1024 / 1024).toFixed(2)}MB`
+        );
+      }
+
       const response = await fetch(`${API_BASE_URL}/api/villa-configs`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ configs: newConfigs }),
+        body: requestBody,
       });
-      if (!response.ok) {
-        return false;
+      if (response.status === 413) {
+        throw new Error("파일 크기가 너무 큽니다. 이미지 수를 줄이거나 페이지를 새로고침 후 다시 시도하세요.");
       }
+      if (!response.ok) {
+        const errorText = await response.text().catch(() => "");
+        throw new Error(`서버 응답 오류 (${response.status}): ${errorText}`);
+      }
+
+      console.log("[saveVillaConfigs] PUT succeeded, re-fetching...");
 
       const refreshedResponse = await fetch(
         `${API_BASE_URL}/api/villa-configs`,
       );
       if (!refreshedResponse.ok) throw new Error("Failed to refresh configs");
       const apiConfigs = await refreshedResponse.json();
+
+      for (const [villaId, config] of Object.entries(apiConfigs)) {
+        const configSize = JSON.stringify(config).length;
+        console.log(
+          `[saveVillaConfigs re-fetch] villaId=${villaId} ` +
+          `hasImage=${!!config.image} gallery=${(config.gallery || []).length} ` +
+          `configSize=${(configSize / 1024 / 1024).toFixed(2)}MB`
+        );
+      }
+
       const nextConfigs = mergeVillaConfigs(apiConfigs, defaultVillaConfigs);
       setVillaConfigs(nextConfigs);
       clearLegacyVillaStorage();
@@ -371,6 +402,157 @@ export const AppProvider = ({ children }) => {
     });
     return nextConfigs;
   };
+
+  const fetchPropertyPhotos = useCallback(async (villaId) => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/properties/${villaId}/photos`);
+      if (!response.ok) throw new Error("Failed to fetch photos");
+      const photos = await response.json();
+      setPropertyPhotos((prev) => ({ ...prev, [villaId]: photos }));
+      return photos;
+    } catch (error) {
+      console.warn(`[fetchPropertyPhotos] ${villaId} failed:`, error);
+      return [];
+    }
+  }, []);
+
+  const fetchAllPropertyPhotos = useCallback(async () => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/properties`);
+      if (!response.ok) throw new Error("Failed to fetch properties");
+      const data = await response.json();
+      const photosMap = {};
+      const sectionsMap = {};
+      for (const villaId of Object.keys(data)) {
+        photosMap[villaId] = data[villaId].photos || [];
+      }
+      setPropertyPhotos(photosMap);
+      for (const villaId of Object.keys(data)) {
+        try {
+          const secRes = await fetch(`${API_BASE_URL}/api/properties/${villaId}/sections`);
+          if (secRes.ok) {
+            sectionsMap[villaId] = await secRes.json();
+          }
+        } catch {
+          sectionsMap[villaId] = [];
+        }
+      }
+      setPropertySections(sectionsMap);
+    } catch (error) {
+      console.warn("[fetchAllPropertyPhotos] failed:", error);
+    }
+  }, []);
+
+  const addPropertyPhoto = useCallback(async (villaId, imageUrl, isCover = false) => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/properties/${villaId}/photos`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ image_url: imageUrl, is_cover: isCover }),
+      });
+      if (!response.ok) throw new Error("Failed to add photo");
+      const photo = await response.json();
+      await fetchPropertyPhotos(villaId);
+      return photo;
+    } catch (error) {
+      console.error("[addPropertyPhoto] failed:", error);
+      return null;
+    }
+  }, [fetchPropertyPhotos]);
+
+  const removePropertyPhoto = useCallback(async (villaId, photoId) => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/properties/${villaId}/photos/${photoId}`, {
+        method: "DELETE",
+      });
+      if (!response.ok) throw new Error("Failed to delete photo");
+      await fetchPropertyPhotos(villaId);
+      return true;
+    } catch (error) {
+      console.error("[removePropertyPhoto] failed:", error);
+      return false;
+    }
+  }, [fetchPropertyPhotos]);
+
+  const addSectionPhoto = useCallback(async (villaId, sectionId, imageUrl) => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/properties/${villaId}/sections/${sectionId}/photos`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ image_url: imageUrl }),
+      });
+      if (!response.ok) throw new Error("Failed to add section photo");
+      const photo = await response.json();
+      const secRes = await fetch(`${API_BASE_URL}/api/properties/${villaId}/sections`);
+      if (secRes.ok) {
+        const sections = await secRes.json();
+        setPropertySections((prev) => ({ ...prev, [villaId]: sections }));
+      }
+      return photo;
+    } catch (error) {
+      console.error("[addSectionPhoto] failed:", error);
+      return null;
+    }
+  }, []);
+
+  const removeSectionPhoto = useCallback(async (villaId, sectionId, photoId) => {
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/api/properties/${villaId}/sections/${sectionId}/photos/${photoId}`,
+        { method: "DELETE" },
+      );
+      if (!response.ok) throw new Error("Failed to delete section photo");
+      const secRes = await fetch(`${API_BASE_URL}/api/properties/${villaId}/sections`);
+      if (secRes.ok) {
+        const sections = await secRes.json();
+        setPropertySections((prev) => ({ ...prev, [villaId]: sections }));
+      }
+      return true;
+    } catch (error) {
+      console.error("[removeSectionPhoto] failed:", error);
+      return false;
+    }
+  }, []);
+
+  const createPropertySection = useCallback(async (villaId, sectionKey, sectionName) => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/properties/${villaId}/sections`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ section_key: sectionKey, section_name: sectionName }),
+      });
+      if (!response.ok) throw new Error("Failed to create section");
+      const section = await response.json();
+      const secRes = await fetch(`${API_BASE_URL}/api/properties/${villaId}/sections`);
+      if (secRes.ok) {
+        const sections = await secRes.json();
+        setPropertySections((prev) => ({ ...prev, [villaId]: sections }));
+      }
+      return section;
+    } catch (error) {
+      console.error("[createPropertySection] failed:", error);
+      return null;
+    }
+  }, []);
+
+  const removePropertySection = useCallback(async (villaId, sectionId) => {
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/api/properties/${villaId}/sections/${sectionId}`,
+        { method: "DELETE" },
+      );
+      if (!response.ok) throw new Error("Failed to delete section");
+      const secRes = await fetch(`${API_BASE_URL}/api/properties/${villaId}/sections`);
+      if (secRes.ok) {
+        const sections = await secRes.json();
+        setPropertySections((prev) => ({ ...prev, [villaId]: sections }));
+      }
+      return true;
+    } catch (error) {
+      console.error("[removePropertySection] failed:", error);
+      return false;
+    }
+  }, []);
 
   const login = async (email, password) => {
     try {
@@ -628,6 +810,15 @@ export const AppProvider = ({ children }) => {
         updateVillaConfig,
         contactEmail,
         saveContactEmail,
+        propertyPhotos,
+        propertySections,
+        fetchPropertyPhotos,
+        addPropertyPhoto,
+        removePropertyPhoto,
+        addSectionPhoto,
+        removeSectionPhoto,
+        createPropertySection,
+        removePropertySection,
       }}
     >
       {children}

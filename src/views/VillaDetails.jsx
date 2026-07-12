@@ -1,9 +1,9 @@
 import React, { useContext, useState } from "react";
 import { AppContext } from "../context/AppContextStore";
 import {
-  getVillaImage,
-  getGalleryImages,
-  getSpaceSections,
+  getCoverFromPhotos,
+  getGalleryFromPhotos,
+  getSpaceSectionsFromPhotos,
 } from "../utils/villaHelpers";
 import {
   Star,
@@ -12,6 +12,7 @@ import {
   ChevronLeft,
   ArrowRight,
   AlertCircle,
+  X,
 } from "lucide-react";
 
 const FALLBACK_HUES = { sunrise: 140, sunset: 200 };
@@ -24,6 +25,8 @@ export default function VillaDetails() {
     addReview,
     currentUser,
     villaConfigs,
+    propertyPhotos,
+    propertySections,
   } = useContext(AppContext);
 
   // Form State for Review
@@ -31,13 +34,17 @@ export default function VillaDetails() {
   const [rating, setRating] = useState(5);
   const [comment, setComment] = useState("");
   const [reviewSuccess, setReviewSuccess] = useState(false);
+  const [showPhotoModal, setShowPhotoModal] = useState(false);
 
   const config = villaConfigs[selectedVillaId] || villaConfigs.sunrise;
   const fallbackHue = FALLBACK_HUES[selectedVillaId] || 140;
   const villaName = config.name;
-  const gallery = getGalleryImages(config, fallbackHue);
+  const photos = propertyPhotos[selectedVillaId] || [];
+  const gallery = getGalleryFromPhotos(photos, fallbackHue, config);
+  const coverImg = getCoverFromPhotos(photos, fallbackHue, config);
   const amenities = config.amenities || [];
-  const spaceSections = getSpaceSections(config);
+  const rawSections = propertySections[selectedVillaId] || [];
+  const spaceSections = getSpaceSectionsFromPhotos(rawSections);
   const villaReviews = reviews.filter((r) => r.villaId === selectedVillaId);
   const avgRating = villaReviews.length
     ? (
@@ -58,6 +65,15 @@ export default function VillaDetails() {
       setReviewSuccess(false);
     }, 3000);
   };
+
+  const openPhotoModal = () => setShowPhotoModal(true);
+  const closePhotoModal = () => setShowPhotoModal(false);
+
+  // 큰 사진 1장 + 작은 사진 2장씩 묶어서 Airbnb 스타일 그리드 그룹 생성
+  const photoGroups = [];
+  for (let i = 0; i < gallery.length; i += 3) {
+    photoGroups.push(gallery.slice(i, i + 3));
+  }
 
   return (
     <div
@@ -80,274 +96,226 @@ export default function VillaDetails() {
         <ChevronLeft size={20} /> Back to Villas
       </button>
 
-      {/* Hero Layout */}
-      <div
-        className="grid grid-cols-2 gap-4"
-        style={{ marginBottom: "60px", alignItems: "start" }}
-      >
-        {/* Gallery */}
-        <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
-          <div
-            style={{
-              height: "480px",
-              borderRadius: "var(--border-radius-lg)",
-              overflow: "hidden",
-              boxShadow: "var(--shadow-md)",
-            }}
-          >
-            <img
-              src={gallery[0]}
-              alt={villaName}
-              style={{ width: "100%", height: "100%", objectFit: "cover" }}
-            />
-          </div>
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "1fr 1fr 1fr",
-              gap: "12px",
-            }}
-          >
-            {gallery.slice(1, 4).map((img, i) => (
-              <div
-                key={i}
-                style={{
-                  height: "100px",
-                  borderRadius: "var(--border-radius-md)",
-                  overflow: "hidden",
-                  border: i === 0 ? "2px solid var(--secondary)" : "none",
-                  opacity: i === 2 && gallery.length > 4 ? 0.7 : 1,
-                  position: "relative",
-                }}
-              >
-                <img
-                  src={img}
-                  alt={`Gallery ${i + 2}`}
-                  style={{ width: "100%", height: "100%", objectFit: "cover" }}
-                />
-                {i === 2 && gallery.length > 4 && (
-                  <div
-                    style={{
-                      position: "absolute",
-                      top: 0,
-                      left: 0,
-                      width: "100%",
-                      height: "100%",
-                      backgroundColor: "rgba(19, 46, 39, 0.5)",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      color: "#fff",
-                      fontWeight: "700",
-                      fontSize: "14px",
-                    }}
-                  >
-                    +{gallery.length - 4} Photos
-                  </div>
-                )}
-              </div>
-            ))}
-            {gallery.length < 4 &&
-              gallery.slice(1).length < 3 &&
-              Array.from({ length: Math.max(0, 3 - (gallery.length - 1)) }).map(
-                (_, i) => (
-                  <div
-                    key={`pad-${i}`}
-                    style={{
-                      height: "100px",
-                      borderRadius: "var(--border-radius-md)",
-                      overflow: "hidden",
-                      opacity: 0.5,
-                    }}
-                  >
-                    <img
-                      src={gallery[0]}
-                      alt="Gallery"
-                      style={{
-                        width: "100%",
-                        height: "100%",
-                        objectFit: "cover",
-                      }}
-                    />
-                  </div>
-                ),
-              )}
-          </div>
-        </div>
-
-        {/* Content Panel */}
-        <div
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            gap: "30px",
-            paddingLeft: "20px",
-          }}
+      {/* Hero Gallery */}
+      <div className="villa-gallery-shell">
+        <button
+          type="button"
+          className="villa-gallery-main"
+          onClick={() => openPhotoModal(0)}
+          aria-label={`Open ${villaName} photos`}
         >
-          <div>
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: "12px",
-                marginBottom: "8px",
-              }}
-            >
-              <span
-                style={{
-                  color: "var(--secondary)",
-                  fontWeight: "700",
-                  textTransform: "uppercase",
-                  letterSpacing: "2px",
-                  fontSize: "12px",
-                }}
+          <img src={gallery[0]} alt={villaName} />
+          <span className="villa-photo-show-all">Show all photos</span>
+        </button>
+
+        <div className="villa-gallery-side">
+          {gallery.slice(1, 5).map((img, index) => {
+            const thumbIndex = index + 1;
+            const remaining = gallery.length - 5;
+            const isLast = index === 3 && remaining > 0;
+
+            return (
+              <button
+                key={`${thumbIndex}-${img}`}
+                type="button"
+                className="villa-gallery-thumb"
+                onClick={() => openPhotoModal(thumbIndex)}
+                aria-label={`View photo ${thumbIndex + 1}`}
               >
-                {config.tagline}
+                <img src={img} alt={`Gallery ${thumbIndex + 1}`} />
+                {isLast && (
+                  <span className="villa-gallery-thumb-overlay">
+                    +{remaining} photos
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="villa-detail-summary-layout">
+        <div className="villa-detail-main">
+          <div className="villa-detail-meta-row">
+            <span className="villa-detail-tagline">{config.tagline}</span>
+            <div className="flex align-center gap-1">
+              <Star
+                size={14}
+                fill="var(--secondary)"
+                style={{ color: "var(--secondary)" }}
+              />
+              <span className="villa-detail-rating">
+                {avgRating} ({villaReviews.length} Reviews)
               </span>
-              <div className="flex align-center gap-1">
-                <Star
-                  size={14}
-                  fill="var(--secondary)"
-                  style={{ color: "var(--secondary)" }}
-                />
-                <span style={{ fontSize: "13px", fontWeight: "700" }}>
-                  {avgRating} ({villaReviews.length} Reviews)
-                </span>
-              </div>
             </div>
-            <h2 style={{ fontSize: "42px", marginBottom: "16px" }}>
-              {villaName}
-            </h2>
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: "6px",
-                color: "var(--gray-800)",
-                fontSize: "15px",
-              }}
-            >
-              <MapPin size={16} style={{ color: "var(--secondary)" }} />
-              <span>{config.location}</span>
-            </div>
+          </div>
+
+          <h2 className="villa-detail-title">{villaName}</h2>
+          <div className="villa-detail-location">
+            <MapPin size={16} style={{ color: "var(--secondary)" }} />
+            <span>{config.location}</span>
           </div>
 
           <p
-            style={{
-              color: "var(--gray-800)",
-              fontSize: "16px",
-              lineHeight: "1.8",
-            }}
+            className="villa-detail-description"
+            style={{ whiteSpace: "pre-line" }}
           >
             {config.description}
           </p>
 
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(3, 1fr)",
-              gap: "16px",
-              backgroundColor: "var(--gray-100)",
-              padding: "20px",
-              borderRadius: "var(--border-radius-md)",
-            }}
-          >
+          <div className="villa-detail-stats">
             <div>
-              <span
-                style={{
-                  display: "block",
-                  fontSize: "12px",
-                  textTransform: "uppercase",
-                  color: "var(--gray-500)",
-                }}
-              >
-                Capacity
-              </span>
-              <strong style={{ fontSize: "16px", color: "var(--primary)" }}>
-                {config.capacity} Guests
-              </strong>
+              <span>Capacity</span>
+              <strong>{config.capacity} Guests</strong>
             </div>
             <div>
-              <span
-                style={{
-                  display: "block",
-                  fontSize: "12px",
-                  textTransform: "uppercase",
-                  color: "var(--gray-500)",
-                }}
-              >
-                Beds
-              </span>
-              <strong style={{ fontSize: "16px", color: "var(--primary)" }}>
-                {config.bedrooms} King Beds
-              </strong>
+              <span>Beds</span>
+              <strong>{config.bedrooms} Queen Beds</strong>
             </div>
             <div>
-              <span
-                style={{
-                  display: "block",
-                  fontSize: "12px",
-                  textTransform: "uppercase",
-                  color: "var(--gray-500)",
-                }}
-              >
-                Bathrooms
-              </span>
-              <strong style={{ fontSize: "16px", color: "var(--primary)" }}>
-                {config.baths} Baths
-              </strong>
+              <span>Bathrooms</span>
+              <strong>{config.baths} Baths</strong>
             </div>
-          </div>
-
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "between",
-              borderTop: "1px solid var(--gray-200)",
-              paddingTop: "24px",
-            }}
-          >
-            <div>
-              <span
-                style={{
-                  display: "block",
-                  fontSize: "14px",
-                  color: "var(--gray-500)",
-                }}
-              >
-                Rate per Night
-              </span>
-              <span
-                style={{
-                  fontSize: "32px",
-                  fontWeight: "800",
-                  color: "var(--primary)",
-                }}
-              >
-                ${config.price}
-              </span>
-              <span style={{ fontSize: "16px", color: "var(--gray-500)" }}>
-                {" "}
-                / night
-              </span>
-            </div>
-
-            <button
-              className="btn btn-primary"
-              onClick={() => setCurrentView(`booking-${selectedVillaId}`)}
-              style={{
-                padding: "16px 40px",
-                fontSize: "16px",
-                display: "flex",
-                gap: "8px",
-              }}
-            >
-              Configure Reservation <ArrowRight size={18} />
-            </button>
           </div>
         </div>
+
+        <aside className="villa-reservation-card">
+          <div className="villa-price-block">
+            <div>
+              <span className="villa-price-label">Rate per night</span>
+              <div className="villa-price-row">
+                <span className="villa-price-value">${config.price}</span>
+                <span className="villa-price-unit">/ night</span>
+              </div>
+            </div>
+            <div className="villa-price-badge">Instant booking</div>
+          </div>
+          <button
+            className="btn btn-primary villa-booking-button"
+            onClick={() => setCurrentView(`booking-${selectedVillaId}`)}
+          >
+            Configure Reservation <ArrowRight size={18} />
+          </button>
+          <p className="villa-card-note">
+            Flexible check-in, concierge support, and a calm arrival experience.
+          </p>
+        </aside>
       </div>
+      {showPhotoModal && (
+        <div
+          className="villa-photo-modal"
+          role="dialog"
+          aria-modal="true"
+          onClick={closePhotoModal}
+        >
+          <div
+            className="villa-photo-modal-panel"
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              maxWidth: "880px",
+              width: "92vw",
+              maxHeight: "88vh",
+              display: "flex",
+              flexDirection: "column",
+              overflow: "hidden",
+            }}
+          >
+            <div className="villa-photo-modal-header">
+              <div>
+                <p className="villa-photo-modal-eyebrow">Photos</p>
+                <strong>{gallery.length} photos</strong>
+              </div>
+              <button
+                type="button"
+                className="villa-photo-modal-close"
+                onClick={closePhotoModal}
+                aria-label="Close photo viewer"
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <div
+              style={{
+                overflowY: "auto",
+                padding: "16px 16px 32px",
+                display: "flex",
+                flexDirection: "column",
+                gap: "16px",
+              }}
+            >
+              {photoGroups.map((group, groupIndex) => (
+                <div
+                  key={groupIndex}
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "16px",
+                  }}
+                >
+                  {group[0] && (
+                    <div style={{ borderRadius: "12px", overflow: "hidden" }}>
+                      <img
+                        src={group[0]}
+                        alt={`${villaName} photo ${groupIndex * 3 + 1}`}
+                        style={{
+                          width: "100%",
+                          height: "420px",
+                          objectFit: "cover",
+                          display: "block",
+                        }}
+                      />
+                    </div>
+                  )}
+
+                  {(group[1] || group[2]) && (
+                    <div
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns: group[2] ? "1fr 1fr" : "1fr",
+                        gap: "16px",
+                      }}
+                    >
+                      {group[1] && (
+                        <div
+                          style={{ borderRadius: "12px", overflow: "hidden" }}
+                        >
+                          <img
+                            src={group[1]}
+                            alt={`${villaName} photo ${groupIndex * 3 + 2}`}
+                            style={{
+                              width: "100%",
+                              height: "300px",
+                              objectFit: "cover",
+                              display: "block",
+                            }}
+                          />
+                        </div>
+                      )}
+                      {group[2] && (
+                        <div
+                          style={{ borderRadius: "12px", overflow: "hidden" }}
+                        >
+                          <img
+                            src={group[2]}
+                            alt={`${villaName} photo ${groupIndex * 3 + 3}`}
+                            style={{
+                              width: "100%",
+                              height: "300px",
+                              objectFit: "cover",
+                              display: "block",
+                            }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Space Sections */}
       {spaceSections.length > 0 && (

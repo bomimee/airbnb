@@ -18,6 +18,19 @@ import {
   cancelBooking,
   getAllBlockedDates,
   toggleBlockedDate,
+  createPropertyTables,
+  getPropertyByVillaId,
+  upsertProperty,
+  getPropertyPhotos,
+  addPropertyPhoto,
+  deletePropertyPhoto,
+  reorderPropertyPhotos,
+  getPropertySections,
+  createPropertySection,
+  deletePropertySection,
+  addSectionPhoto,
+  deleteSectionPhoto,
+  migrateVillaConfigsToNewTables,
 } from "./db.js";
 import {
   createPayment,
@@ -46,7 +59,7 @@ app.use((req, res, next) => {
   if (req.path === "/webhook") {
     return next();
   }
-  return express.json({ limit: "25mb" })(req, res, next);
+  return express.json({ limit: "100mb" })(req, res, next);
 });
 
 const createToken = (user) => {
@@ -211,9 +224,19 @@ app.get("/api/auth/me", authenticate, async (req, res) => {
 app.get("/api/villa-configs", async (req, res) => {
   try {
     const configs = await getAllVillaConfigs();
+    for (const [villaId, config] of Object.entries(configs)) {
+      const configSize = JSON.stringify(config).length;
+      const hasImage = !!config.image;
+      const galleryCount = (config.gallery || []).length;
+      console.log(
+        `[GET villa-configs] villaId=${villaId} ` +
+        `configSize=${(configSize / 1024 / 1024).toFixed(2)}MB ` +
+        `hasImage=${hasImage} gallery=${galleryCount}`
+      );
+    }
     res.json(configs);
   } catch (error) {
-    console.error("Failed to fetch villa configs:", error);
+    console.error("[GET villa-configs] FAILED:", error.message);
     res.status(500).json({ error: "Failed to fetch villa configs" });
   }
 });
@@ -225,11 +248,202 @@ app.put("/api/villa-configs", async (req, res) => {
   }
 
   try {
+    for (const [villaId, config] of Object.entries(configs)) {
+      const configSize = JSON.stringify(config).length;
+      const hasImage = !!config.image;
+      const galleryCount = (config.gallery || []).length;
+      const spacePhotoCount = (config.spaceSections || []).reduce(
+        (sum, s) => sum + (s.photos || []).length, 0
+      );
+      console.log(
+        `[PUT villa-configs] villaId=${villaId} ` +
+        `configSize=${(configSize / 1024 / 1024).toFixed(2)}MB ` +
+        `hasImage=${hasImage} gallery=${galleryCount} spacePhotos=${spacePhotoCount}`
+      );
+    }
+
     await upsertVillaConfigs(configs);
+    console.log("[PUT villa-configs] SUCCESS");
     res.json({ success: true });
   } catch (error) {
-    console.error("Failed to save villa configs:", error);
+    console.error("[PUT villa-configs] FAILED:", error.message);
     res.status(500).json({ error: "Failed to save villa configs" });
+  }
+});
+
+app.get("/api/properties", async (req, res) => {
+  try {
+    const configs = await getAllVillaConfigs();
+    const properties = {};
+    for (const villaId of Object.keys(configs)) {
+      const property = await getPropertyByVillaId(villaId);
+      if (property) {
+        const photos = await getPropertyPhotos(villaId);
+        properties[villaId] = { ...property, photos };
+      }
+    }
+    res.json(properties);
+  } catch (error) {
+    console.error("[GET /api/properties] FAILED:", error.message);
+    res.status(500).json({ error: "Failed to fetch properties" });
+  }
+});
+
+app.get("/api/properties/:villaId/photos", async (req, res) => {
+  try {
+    const property = await getPropertyByVillaId(req.params.villaId);
+    if (!property) {
+      return res.status(404).json({ error: "Property not found" });
+    }
+    const photos = await getPropertyPhotos(req.params.villaId);
+    res.json(photos);
+  } catch (error) {
+    console.error("[GET /api/properties/:villaId/photos] FAILED:", error.message);
+    res.status(500).json({ error: "Failed to fetch photos" });
+  }
+});
+
+app.post("/api/properties/:villaId/photos", async (req, res) => {
+  try {
+    const property = await getPropertyByVillaId(req.params.villaId);
+    if (!property) {
+      return res.status(404).json({ error: "Property not found" });
+    }
+    const { image_url, is_cover, section_id } = req.body;
+    if (!image_url) {
+      return res.status(400).json({ error: "image_url is required" });
+    }
+    const photo = await addPropertyPhoto({
+      propertyId: property.id,
+      sectionId: section_id || null,
+      imageUrl: image_url,
+      isCover: is_cover || false,
+    });
+    res.status(201).json(photo);
+  } catch (error) {
+    console.error("[POST /api/properties/:villaId/photos] FAILED:", error.message);
+    res.status(500).json({ error: "Failed to add photo" });
+  }
+});
+
+app.delete("/api/properties/:villaId/photos/:photoId", async (req, res) => {
+  try {
+    const photo = await deletePropertyPhoto(parseInt(req.params.photoId));
+    if (!photo) {
+      return res.status(404).json({ error: "Photo not found" });
+    }
+    res.json({ success: true, photo });
+  } catch (error) {
+    console.error("[DELETE /api/properties/:villaId/photos/:photoId] FAILED:", error.message);
+    res.status(500).json({ error: "Failed to delete photo" });
+  }
+});
+
+app.put("/api/properties/:villaId/photos/reorder", async (req, res) => {
+  try {
+    const { photo_ids } = req.body;
+    if (!Array.isArray(photo_ids)) {
+      return res.status(400).json({ error: "photo_ids array is required" });
+    }
+    await reorderPropertyPhotos(photo_ids);
+    res.json({ success: true });
+  } catch (error) {
+    console.error("[PUT /api/properties/:villaId/photos/reorder] FAILED:", error.message);
+    res.status(500).json({ error: "Failed to reorder photos" });
+  }
+});
+
+app.get("/api/properties/:villaId/sections", async (req, res) => {
+  try {
+    const property = await getPropertyByVillaId(req.params.villaId);
+    if (!property) {
+      return res.status(404).json({ error: "Property not found" });
+    }
+    const sections = await getPropertySections(req.params.villaId);
+    res.json(sections);
+  } catch (error) {
+    console.error("[GET /api/properties/:villaId/sections] FAILED:", error.message);
+    res.status(500).json({ error: "Failed to fetch sections" });
+  }
+});
+
+app.post("/api/properties/:villaId/sections", async (req, res) => {
+  try {
+    const property = await getPropertyByVillaId(req.params.villaId);
+    if (!property) {
+      return res.status(404).json({ error: "Property not found" });
+    }
+    const { section_key, section_name } = req.body;
+    if (!section_key || !section_name) {
+      return res.status(400).json({ error: "section_key and section_name are required" });
+    }
+    const section = await createPropertySection({
+      propertyId: property.id,
+      sectionKey: section_key,
+      sectionName: section_name,
+    });
+    res.status(201).json(section);
+  } catch (error) {
+    console.error("[POST /api/properties/:villaId/sections] FAILED:", error.message);
+    res.status(500).json({ error: "Failed to create section" });
+  }
+});
+
+app.delete("/api/properties/:villaId/sections/:sectionId", async (req, res) => {
+  try {
+    const section = await deletePropertySection(parseInt(req.params.sectionId));
+    if (!section) {
+      return res.status(404).json({ error: "Section not found" });
+    }
+    res.json({ success: true, section });
+  } catch (error) {
+    console.error("[DELETE /api/properties/:villaId/sections/:sectionId] FAILED:", error.message);
+    res.status(500).json({ error: "Failed to delete section" });
+  }
+});
+
+app.post("/api/properties/:villaId/sections/:sectionId/photos", async (req, res) => {
+  try {
+    const property = await getPropertyByVillaId(req.params.villaId);
+    if (!property) {
+      return res.status(404).json({ error: "Property not found" });
+    }
+    const { image_url } = req.body;
+    if (!image_url) {
+      return res.status(400).json({ error: "image_url is required" });
+    }
+    const photo = await addSectionPhoto({
+      propertyId: property.id,
+      sectionId: parseInt(req.params.sectionId),
+      imageUrl: image_url,
+    });
+    res.status(201).json(photo);
+  } catch (error) {
+    console.error("[POST /api/properties/:villaId/sections/:sectionId/photos] FAILED:", error.message);
+    res.status(500).json({ error: "Failed to add section photo" });
+  }
+});
+
+app.delete("/api/properties/:villaId/sections/:sectionId/photos/:photoId", async (req, res) => {
+  try {
+    const photo = await deleteSectionPhoto(parseInt(req.params.photoId));
+    if (!photo) {
+      return res.status(404).json({ error: "Photo not found" });
+    }
+    res.json({ success: true, photo });
+  } catch (error) {
+    console.error("[DELETE .../photos/:photoId] FAILED:", error.message);
+    res.status(500).json({ error: "Failed to delete section photo" });
+  }
+});
+
+app.post("/api/admin/migrate", async (req, res) => {
+  try {
+    const result = await migrateVillaConfigsToNewTables();
+    res.json(result);
+  } catch (error) {
+    console.error("[POST /api/admin/migrate] FAILED:", error.message);
+    res.status(500).json({ error: "Migration failed" });
   }
 });
 
@@ -525,6 +739,7 @@ app.get("/api/properties/:villaId/availability", async (req, res) => {
 app.listen(PORT, async () => {
   try {
     await createTables();
+    await createPropertyTables();
     console.log(`Server listening on http://localhost:${PORT}`);
   } catch (error) {
     console.error("Failed to initialize database:", error);

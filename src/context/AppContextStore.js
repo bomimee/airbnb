@@ -25,4 +25,13 @@ export const AppContext = createContext({
   updateVillaConfig: () => {},
   contactEmail: "",
   saveContactEmail: () => {},
+  propertyPhotos: {},
+  propertySections: {},
+  fetchPropertyPhotos: async () => {},
+  addPropertyPhoto: async () => null,
+  deletePropertyPhoto: async () => false,
+  addSectionPhoto: async () => null,
+  deleteSectionPhoto: async () => false,
+  createPropertySection: async () => null,
+  deletePropertySection: async () => false,
 });

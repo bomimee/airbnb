@@ -1,6 +1,10 @@
-import React, { useContext, useState, useEffect, useRef } from "react";
+import React, { useContext, useState, useEffect, useRef, useCallback } from "react";
 import { AppContext } from "../context/AppContextStore";
-import { getVillaImage } from "../utils/villaHelpers";
+import {
+  getCoverFromPhotos,
+  getGalleryFromPhotos,
+  getSpaceSectionsFromPhotos,
+} from "../utils/villaHelpers";
 import {
   Save,
   Upload,
@@ -45,6 +49,15 @@ export default function AdminContent() {
     contactEmail,
     saveContactEmail,
     saveVillaConfigs,
+    propertyPhotos,
+    propertySections,
+    fetchPropertyPhotos,
+    addPropertyPhoto,
+    removePropertyPhoto,
+    addSectionPhoto,
+    removeSectionPhoto,
+    createPropertySection,
+    removePropertySection,
   } = useContext(AppContext);
   const [activeVilla, setActiveVilla] = useState("sunrise");
   const [saved, setSaved] = useState(false);
@@ -58,10 +71,17 @@ export default function AdminContent() {
   const coverInputRef = useRef(null);
   const galleryInputRef = useRef(null);
   const spaceInputRefs = useRef({});
-  const latestConfigsRef = useRef(villaConfigs);
 
   const config = villaConfigs[activeVilla];
   const fallbackHue = activeVilla === "sunrise" ? 140 : 200;
+  const photos = propertyPhotos[activeVilla] || [];
+  const coverPhoto = photos.find((p) => p.is_cover && !p.section_id) || null;
+  const galleryPhotos = photos.filter((p) => !p.is_cover && !p.section_id);
+  const coverSrc = coverPhoto?.image_url || (() => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600" viewBox="0 0 800 600"><defs><linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" style="stop-color:hsl(${fallbackHue},35%,25%)"/><stop offset="100%" style="stop-color:hsl(${fallbackHue + 40},45%,45%)"/></linearGradient></defs><rect width="800" height="600" fill="url(#g)"/><text x="400" y="300" text-anchor="middle" fill="rgba(255,255,255,0.6)" font-family="Georgia,serif" font-size="28">${config?.name || "Villa"}</text></svg>`;
+    return `data:image/svg+xml,${encodeURIComponent(svg)}`;
+  })();
+  const activeSections = propertySections[activeVilla] || [];
 
   const showSaved = () => {
     setSaveError("");
@@ -84,12 +104,12 @@ export default function AdminContent() {
   };
 
   useEffect(() => {
-    latestConfigsRef.current = villaConfigs;
-  }, [villaConfigs]);
+    fetchPropertyPhotos(activeVilla);
+  }, [activeVilla, fetchPropertyPhotos]);
 
   useEffect(() => {
     setSelectedGallery(new Set());
-  }, [activeVilla, config?.gallery?.length]);
+  }, [activeVilla, (propertyPhotos[activeVilla] || []).length]);
 
   useEffect(() => {
     setContactDraft(contactEmail);
@@ -110,11 +130,13 @@ export default function AdminContent() {
 
   const clearGallerySelection = () => setSelectedGallery(new Set());
 
-  const deleteSelectedGalleryImages = () => {
-    const gallery = (config.gallery || []).filter(
-      (_, index) => !selectedGallery.has(index),
-    );
-    updateVillaConfig(activeVilla, { gallery });
+  const deleteSelectedGalleryImages = async () => {
+    const toDelete = [...selectedGallery].map((i) => galleryPhotos[i]);
+    for (const photo of toDelete) {
+      if (photo?.id) {
+        await removePropertyPhoto(activeVilla, photo.id);
+      }
+    }
     clearGallerySelection();
   };
 
@@ -124,7 +146,7 @@ export default function AdminContent() {
     setSaved(false);
     setStatusMessage("저장 중...");
     try {
-      const success = await saveVillaConfigs(latestConfigsRef.current);
+      const success = await saveVillaConfigs(villaConfigs);
       if (success) {
         saveContactEmail(contactDraft);
         showSaved();
@@ -135,7 +157,7 @@ export default function AdminContent() {
       }
     } catch (error) {
       console.error(error);
-      showSaveError("DB 저장 중 오류가 발생했습니다.");
+      showSaveError(error.message || "DB 저장 중 오류가 발생했습니다.");
     } finally {
       setSaving(false);
     }
@@ -149,22 +171,51 @@ export default function AdminContent() {
       reader.readAsDataURL(file);
     });
 
+  const compressImage = async (file, maxWidth = 1920, quality = 0.8) => {
+    return new Promise((resolve) => {
+      const img = new window.Image();
+      const url = URL.createObjectURL(file);
+      img.onload = () => {
+        URL.revokeObjectURL(url);
+        let { width, height } = img;
+        if (width > maxWidth) {
+          height = Math.round((height * maxWidth) / width);
+          width = maxWidth;
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(img, 0, 0, width, height);
+        resolve(canvas.toDataURL("image/jpeg", quality));
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        readFileAsBase64(file).then(resolve);
+      };
+      img.src = url;
+    });
+  };
+
   const handleCoverUpload = async (e) => {
     const files = Array.from(e.target.files || []);
     if (!files.length) return;
 
-    const [coverFile, ...galleryFiles] = files;
-    const coverBase64 = await readFileAsBase64(coverFile);
-    updateVillaConfig(activeVilla, { image: coverBase64 });
+    const [coverFile, ...extraFiles] = files;
+    setStatusMessage("대표 사진 업로드 중...");
+    const coverBase64 = await compressImage(coverFile);
+    await addPropertyPhoto(activeVilla, coverBase64, true);
 
-    if (galleryFiles.length > 0) {
-      const galleryImages = await Promise.all(
-        galleryFiles.map(readFileAsBase64),
-      );
-      const gallery = [...(config.gallery || []), ...galleryImages];
-      updateVillaConfig(activeVilla, { gallery });
+    if (extraFiles.length > 0) {
+      setStatusMessage(`갤러리 사진 ${extraFiles.length}장 업로드 중...`);
+      for (const file of extraFiles) {
+        const base64 = await compressImage(file);
+        await addPropertyPhoto(activeVilla, base64, false);
+      }
     }
 
+    await fetchPropertyPhotos(activeVilla);
+    setStatusMessage("");
     e.target.value = "";
   };
 
@@ -172,95 +223,91 @@ export default function AdminContent() {
     const files = Array.from(e.target.files || []);
     if (!files.length) return;
 
-    const newImages = await Promise.all(files.map(readFileAsBase64));
-    const gallery = [...(config.gallery || []), ...newImages];
-    updateVillaConfig(activeVilla, { gallery });
+    setStatusMessage(`갤러리 사진 ${files.length}장 업로드 중...`);
+    for (const file of files) {
+      const base64 = await compressImage(file);
+      await addPropertyPhoto(activeVilla, base64, false);
+    }
+
+    await fetchPropertyPhotos(activeVilla);
+    setStatusMessage("");
     e.target.value = "";
   };
 
-  const handleSpaceToggle = (spaceOption) => {
-    const currentSections = [...(config.spaceSections || [])];
-    const exists = currentSections.find(
-      (section) => section.id === spaceOption.id,
+  const handleSpaceToggle = async (spaceOption) => {
+    const exists = activeSections.find(
+      (section) => section.section_key === spaceOption.id,
     );
 
-    const updatedSections = exists
-      ? currentSections.filter((section) => section.id !== spaceOption.id)
-      : [
-          ...currentSections,
-          { id: spaceOption.id, label: spaceOption.label, photos: [] },
-        ];
-
-    updateVillaConfig(activeVilla, { spaceSections: updatedSections });
+    if (exists) {
+      await removePropertySection(activeVilla, exists.id);
+    } else {
+      await createPropertySection(activeVilla, spaceOption.id, spaceOption.label);
+    }
   };
 
-  const addCustomSpaceSection = () => {
+  const addCustomSpaceSection = async () => {
     const trimmedName = customSpaceName.trim();
     if (!trimmedName) return;
 
-    const currentSections = [...(config.spaceSections || [])];
-    const exists = currentSections.some(
-      (section) => section.label === trimmedName,
+    const exists = activeSections.some(
+      (section) => section.section_name === trimmedName,
     );
     if (exists) {
       setCustomSpaceName("");
       return;
     }
 
-    const updatedSections = [
-      ...currentSections,
-      { id: `custom-${Date.now()}`, label: trimmedName, photos: [] },
-    ];
-
-    updateVillaConfig(activeVilla, { spaceSections: updatedSections });
+    await createPropertySection(activeVilla, `custom-${Date.now()}`, trimmedName);
     setCustomSpaceName("");
   };
 
-  const moveSpaceSection = (index, direction) => {
-    const currentSections = [...(config.spaceSections || [])];
+  const moveSpaceSection = async (index, direction) => {
     const targetIndex = index + direction;
-    if (targetIndex < 0 || targetIndex >= currentSections.length) return;
+    if (targetIndex < 0 || targetIndex >= activeSections.length) return;
 
-    const [moved] = currentSections.splice(index, 1);
-    currentSections.splice(targetIndex, 0, moved);
-    updateVillaConfig(activeVilla, { spaceSections: currentSections });
+    const reordered = [...activeSections];
+    const [moved] = reordered.splice(index, 1);
+    reordered.splice(targetIndex, 0, moved);
+
+    const sectionIds = reordered.map((s) => s.id);
+    try {
+      const API = import.meta.env.VITE_API_BASE_URL || "http://localhost:4000";
+      await fetch(`${API}/api/properties/${activeVilla}/sections/reorder`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ section_ids: sectionIds }),
+      });
+    } catch {
+    }
   };
 
   const handleSpaceImageUpload = async (sectionId, e) => {
     const files = Array.from(e.target.files || []);
     if (!files.length) return;
 
-    const newImages = await Promise.all(files.map(readFileAsBase64));
-    const updatedSections = (config.spaceSections || []).map((section) => {
-      if (section.id !== sectionId) return section;
-      return { ...section, photos: [...(section.photos || []), ...newImages] };
-    });
+    setStatusMessage(`공간 사진 ${files.length}장 업로드 중...`);
+    for (const file of files) {
+      const base64 = await compressImage(file);
+      await addSectionPhoto(activeVilla, sectionId, base64);
+    }
 
-    updateVillaConfig(activeVilla, { spaceSections: updatedSections });
+    setStatusMessage("");
     e.target.value = "";
   };
 
-  const removeSpacePhoto = (sectionId, photoIndex) => {
-    const updatedSections = (config.spaceSections || []).map((section) => {
-      if (section.id !== sectionId) return section;
-      return {
-        ...section,
-        photos: (section.photos || []).filter(
-          (_, index) => index !== photoIndex,
-        ),
-      };
-    });
-
-    updateVillaConfig(activeVilla, { spaceSections: updatedSections });
+  const removeSpacePhoto = async (sectionId, photoId) => {
+    await removeSectionPhoto(activeVilla, sectionId, photoId);
   };
 
-  const removeGalleryImage = (index) => {
-    const gallery = (config.gallery || []).filter((_, i) => i !== index);
-    updateVillaConfig(activeVilla, { gallery });
+  const removeGalleryImage = async (photoId) => {
+    await removePropertyPhoto(activeVilla, photoId);
   };
 
-  const removeCoverImage = () => {
-    updateVillaConfig(activeVilla, { image: null });
+  const removeCoverImage = async () => {
+    if (coverPhoto) {
+      await removePropertyPhoto(activeVilla, coverPhoto.id);
+    }
   };
 
   const addAmenity = () => {
@@ -275,8 +322,6 @@ export default function AdminContent() {
     const amenities = (config.amenities || []).filter((_, i) => i !== index);
     updateVillaConfig(activeVilla, { amenities });
   };
-
-  const coverSrc = getVillaImage(config, fallbackHue);
 
   return (
     <div className="animate-fade-in">
@@ -621,8 +666,8 @@ export default function AdminContent() {
               }}
             >
               {SPACE_OPTIONS.map((spaceOption) => {
-                const selected = (config.spaceSections || []).some(
-                  (section) => section.id === spaceOption.id,
+                const selected = activeSections.some(
+                  (section) => section.section_key === spaceOption.id,
                 );
                 return (
                   <button
@@ -669,7 +714,7 @@ export default function AdminContent() {
               </button>
             </div>
 
-            {(config.spaceSections || []).length > 0 ? (
+            {activeSections.length > 0 ? (
               <div
                 style={{
                   display: "flex",
@@ -677,7 +722,7 @@ export default function AdminContent() {
                   gap: "12px",
                 }}
               >
-                {(config.spaceSections || []).map((section, index) => (
+                {activeSections.map((section, index) => (
                   <div
                     key={section.id}
                     style={{
@@ -696,7 +741,7 @@ export default function AdminContent() {
                       }}
                     >
                       <strong style={{ fontSize: "14px" }}>
-                        {section.label}
+                        {section.section_name}
                       </strong>
                       <div style={{ display: "flex", gap: "6px" }}>
                         <button
@@ -764,7 +809,7 @@ export default function AdminContent() {
                       >
                         {(section.photos || []).map((photo, photoIndex) => (
                           <div
-                            key={photoIndex}
+                            key={photo.id || photoIndex}
                             style={{
                               position: "relative",
                               height: "90px",
@@ -773,8 +818,8 @@ export default function AdminContent() {
                             }}
                           >
                             <img
-                              src={photo}
-                              alt={`${section.label} ${photoIndex + 1}`}
+                              src={photo.image_url || photo}
+                              alt={`${section.section_name} ${photoIndex + 1}`}
                               style={{
                                 width: "100%",
                                 height: "100%",
@@ -784,7 +829,7 @@ export default function AdminContent() {
                             <button
                               type="button"
                               onClick={() =>
-                                removeSpacePhoto(section.id, photoIndex)
+                                removeSpacePhoto(section.id, photo.id)
                               }
                               style={{
                                 position: "absolute",
@@ -890,7 +935,7 @@ export default function AdminContent() {
               >
                 <Upload size={16} /> 사진 업로드
               </button>
-              {config.image && (
+              {coverPhoto && (
                 <button
                   className="btn btn-danger"
                   onClick={removeCoverImage}
@@ -921,10 +966,10 @@ export default function AdminContent() {
                 paddingBottom: "12px",
               }}
             >
-              갤러리 사진 ({(config.gallery || []).length}장)
+              갤러리 사진 ({galleryPhotos.length}장)
             </h3>
 
-            {(config.gallery || []).length > 0 ? (
+            {galleryPhotos.length > 0 ? (
               <>
                 <div
                   style={{
@@ -976,9 +1021,9 @@ export default function AdminContent() {
                     marginBottom: "16px",
                   }}
                 >
-                  {(config.gallery || []).map((img, i) => (
+                  {galleryPhotos.map((photo, i) => (
                     <div
-                      key={i}
+                      key={photo.id || i}
                       style={{
                         position: "relative",
                         height: "90px",
@@ -989,7 +1034,7 @@ export default function AdminContent() {
                       onClick={() => toggleGallerySelection(i)}
                     >
                       <img
-                        src={img}
+                        src={photo.image_url}
                         alt={`Gallery ${i + 1}`}
                         style={{
                           width: "100%",
@@ -1029,7 +1074,7 @@ export default function AdminContent() {
                       <button
                         onClick={(event) => {
                           event.stopPropagation();
-                          removeGalleryImage(i);
+                          removeGalleryImage(photo.id);
                         }}
                         style={{
                           position: "absolute",
