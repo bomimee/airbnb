@@ -1,167 +1,136 @@
-import React, { useContext, useState } from "react";
+import React, { useContext, useState, useEffect } from "react";
 import { AppContext } from "../context/AppContextStore";
 import {
   ShieldCheck,
   ChevronLeft,
   CreditCard,
   Award,
-  ArrowRight,
   CheckCircle2,
   Ticket,
+  Loader2,
 } from "lucide-react";
+import { loadStripe } from "@stripe/stripe-js";
+import {
+  Elements,
+  CardElement,
+  useStripe,
+  useElements,
+} from "@stripe/react-stripe-js";
 
-export default function PaymentGateway() {
+const stripePromise = loadStripe(
+  import.meta.env.VITE_STRIPE_PUBLISHABLE_KEY || "",
+);
+
+function PaymentForm() {
+  const stripe = useStripe();
+  const elements = useElements();
   const {
     currentReservation,
-    createBooking,
     setCurrentView,
     setCurrentReservation,
+    currentUser,
+    authToken,
+    fetchBookings,
   } = useContext(AppContext);
 
-  // Card Form State
-  const [cardNumber, setCardNumber] = useState("");
-  const [cardHolder, setCardHolder] = useState("");
-  const [cardExpiry, setCardExpiry] = useState("");
-  const [cardCvv, setCardCvv] = useState("");
-  const [zipCode, setZipCode] = useState("");
-
-  // Interface states
-  const [focusedField, setFocusedField] = useState("");
-  const [isFlipped, setIsFlipped] = useState(false);
   const [errors, setErrors] = useState({});
-  const [paymentStatus, setPaymentStatus] = useState("idle"); // 'idle', 'processing', 'success'
+  const [paymentStatus, setPaymentStatus] = useState("idle");
   const [processingMsg, setProcessingMsg] = useState("");
   const [confirmedBookingId, setConfirmedBookingId] = useState("");
 
-  if (!currentReservation) {
-    return (
-      <div
-        className="container"
-        style={{ padding: "80px 0", textAlign: "center" }}
-      >
-        <p>No active booking session found.</p>
-        <button
-          className="btn btn-primary"
-          onClick={() => setCurrentView("home")}
-        >
-          Go Home
-        </button>
-      </div>
-    );
-  }
-
-  // Format Card Number (space every 4 digits)
-  const handleCardNumberChange = (e) => {
-    let value = e.target.value.replace(/\D/g, "");
-    if (value.length > 16) value = value.slice(0, 16);
-    let formattedValue = value.replace(/(\d{4})(?=\d)/g, "$1 ");
-    setCardNumber(formattedValue);
-  };
-
-  // Format Expiry (MM/YY)
-  const handleExpiryChange = (e) => {
-    let value = e.target.value.replace(/\D/g, "");
-    if (value.length > 4) value = value.slice(0, 4);
-    if (value.length > 2) {
-      value = `${value.slice(0, 2)}/${value.slice(2)}`;
-    }
-    setCardExpiry(value);
-  };
-
-  // CVV Input (digits only, max 3)
-  const handleCvvChange = (e) => {
-    let value = e.target.value.replace(/\D/g, "");
-    if (value.length > 3) value = value.slice(0, 3);
-    setCardCvv(value);
-  };
-
-  const handleFocus = (field) => {
-    setFocusedField(field);
-    if (field === "cvv") {
-      setIsFlipped(true);
-    } else {
-      setIsFlipped(false);
-    }
-  };
-
-  const handleBlur = () => {
-    setFocusedField("");
-    setIsFlipped(false);
-  };
-
-  const validateForm = () => {
-    const newErrors = {};
-    const cleanCard = cardNumber.replace(/\s/g, "");
-
-    if (cleanCard.length !== 16) {
-      newErrors.cardNumber = "Card number must be 16 digits.";
-    }
-    if (!cardHolder.trim()) {
-      newErrors.cardHolder = "Cardholder name is required.";
-    }
-    if (!/^\d{2}\/\d{2}$/.test(cardExpiry)) {
-      newErrors.cardExpiry = "Expiry must be in MM/YY format.";
-    } else {
-      const [month, year] = cardExpiry.split("/");
-      if (parseInt(month) < 1 || parseInt(month) > 12) {
-        newErrors.cardExpiry = "Invalid month.";
-      }
-    }
-    if (cardCvv.length !== 3) {
-      newErrors.cardCvv = "CVC must be 3 digits.";
-    }
-    if (!zipCode.trim() || zipCode.length < 5) {
-      newErrors.zipCode = "Valid Zip code required.";
-    }
-
-    setErrors(newErrors);
-    return Object.keys(newErrors).length === 0;
-  };
-
-  const handlePay = (e) => {
+  const handlePay = async (e) => {
     e.preventDefault();
-    if (!validateForm()) return;
+
+    if (!stripe || !elements) {
+      setErrors({ card: "Stripe is not ready. Please try again." });
+      return;
+    }
+
+    const cardElement = elements.getElement(CardElement);
+    if (!cardElement) {
+      setErrors({ card: "Card information is required." });
+      return;
+    }
+
+    setErrors({});
+
+    let paymentMethod;
+    try {
+      const result = await stripe.createPaymentMethod({
+        type: "card",
+        card: cardElement,
+      });
+      if (result.error) {
+        throw new Error(result.error.message);
+      }
+      paymentMethod = result.paymentMethod;
+    } catch (err) {
+      setErrors({ card: err.message });
+      return;
+    }
 
     setPaymentStatus("processing");
-    setProcessingMsg("Redirecting to secure checkout...");
+    setProcessingMsg("Creating secure payment...");
 
-    (async () => {
-      try {
-        const resp = await fetch(
-          `${import.meta.env.VITE_API_BASE_URL || "http://localhost:4000"}/api/payments/create-checkout-session`,
-          {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${localStorage.getItem("sentilow_auth_token")}`,
-            },
-            body: JSON.stringify({
-              villaId: currentReservation.villaId,
-              checkInDate: currentReservation.checkIn,
-              checkOutDate: currentReservation.checkOut,
-              guests: currentReservation.guests,
-              nights: currentReservation.nights || 1,
-              pricePerNight:
-                currentReservation.accommodationTotal /
-                Math.max(1, currentReservation.nights || 1),
-              totalAmount: currentReservation.grandTotal,
-              currency: "USD",
-            }),
+    try {
+      const resp = await fetch(
+        `${import.meta.env.VITE_API_BASE_URL || "http://localhost:4000"}/api/payments/create-payment-intent`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${localStorage.getItem("sentilow_auth_token")}`,
           },
-        );
+          body: JSON.stringify({
+            villaId: currentReservation.villaId,
+            checkInDate: currentReservation.checkIn,
+            checkOutDate: currentReservation.checkOut,
+            guests: currentReservation.guests,
+            nights: currentReservation.nights || 1,
+            pricePerNight:
+              currentReservation.accommodationTotal /
+              Math.max(1, currentReservation.nights || 1),
+            totalAmount: currentReservation.grandTotal,
+            currency: "USD",
+          }),
+        },
+      );
 
-        const payload = await resp.json();
-        if (!resp.ok)
-          throw new Error(payload.error || "Failed to create checkout");
-
-        // redirect to Stripe Checkout
-        window.location.href = payload.url;
-      } catch (err) {
-        console.error("Checkout redirect failed", err);
-        setProcessingMsg("Failed to start checkout. Please try again.");
-        setPaymentStatus("idle");
+      if (!resp.ok) {
+        const text = await resp.text().catch(() => "");
+        let msg = "Payment failed. Please try again.";
+        try {
+          const json = JSON.parse(text);
+          msg = json.error || msg;
+        } catch {}
+        throw new Error(msg);
       }
-    })();
+
+      const payload = await resp.json();
+
+      setProcessingMsg("Confirming payment...");
+
+      const { error, paymentIntent } = await stripe.confirmCardPayment(
+        payload.clientSecret,
+        { payment_method: paymentMethod.id },
+      );
+
+      if (error) {
+        throw new Error(error.message || "Payment failed");
+      }
+
+      if (paymentIntent.status === "succeeded") {
+        setConfirmedBookingId(payload.bookingId);
+        fetchBookings(currentUser, authToken, currentUser.email);
+        setPaymentStatus("success");
+      } else {
+        throw new Error("Payment was not completed. Please try again.");
+      }
+    } catch (err) {
+      console.error("Payment failed:", err);
+      setErrors({ card: err.message || "Payment failed. Please try again." });
+      setPaymentStatus("idle");
+    }
   };
 
   if (paymentStatus === "success") {
@@ -209,7 +178,6 @@ export default function PaymentGateway() {
             </p>
           </div>
 
-          {/* Receipt Box */}
           <div
             className="glass"
             style={{
@@ -279,7 +247,7 @@ export default function PaymentGateway() {
                 color: "var(--primary)",
               }}
             >
-              <span>Total Paid (Stripe)</span>
+              <span>Total Paid</span>
               <span>${currentReservation.grandTotal}</span>
             </div>
           </div>
@@ -328,7 +296,6 @@ export default function PaymentGateway() {
       className="container animate-fade-in"
       style={{ padding: "40px 24px 100px" }}
     >
-      {/* Back Nav */}
       <button
         onClick={() => setCurrentView(`booking-${currentReservation.villaId}`)}
         style={{
@@ -356,10 +323,13 @@ export default function PaymentGateway() {
             gap: "24px",
           }}
         >
-          <div
-            className="loader"
-            style={{ width: "50px", height: "50px", borderWidth: "5px" }}
-          ></div>
+          <Loader2
+            size={50}
+            style={{
+              color: "var(--primary)",
+              animation: "spin 1s linear infinite",
+            }}
+          />
           <div>
             <h3
               style={{
@@ -377,7 +347,6 @@ export default function PaymentGateway() {
         </div>
       ) : (
         <div className="grid grid-cols-2 gap-4" style={{ alignItems: "start" }}>
-          {/* Left: Card Animation & Stripe Form */}
           <div
             style={{
               display: "flex",
@@ -386,390 +355,96 @@ export default function PaymentGateway() {
               alignItems: "center",
             }}
           >
-            {/* 3D Flipping Card Container */}
             <div
-              className="card-container"
+              className="card"
               style={{
-                perspective: "1000px",
+                padding: "32px",
                 width: "100%",
-                maxWidth: "380px",
-                height: "220px",
+                maxWidth: "400px",
               }}
             >
               <div
-                className="card-wrapper"
                 style={{
-                  position: "relative",
-                  width: "100%",
-                  height: "100%",
-                  transformStyle: "preserve-3d",
-                  transition: "transform 0.6s",
-                  transform: isFlipped ? "rotateY(180deg)" : "none",
-                }}
-              >
-                {/* Front Side */}
-                <div
-                  style={{
-                    position: "absolute",
-                    width: "100%",
-                    height: "100%",
-                    backfaceVisibility: "hidden",
-                    borderRadius: "16px",
-                    background:
-                      "linear-gradient(135deg, #132E27 0%, #224C41 100%)",
-                    boxShadow: "var(--shadow-lg)",
-                    padding: "24px",
-                    color: "#fff",
-                    display: "flex",
-                    flexDirection: "column",
-                    justifyContent: "space-between",
-                    border: "1.5px solid var(--secondary)",
-                  }}
-                >
-                  {/* Card top */}
-                  <div className="flex justify-between align-center">
-                    <div
-                      style={{
-                        fontWeight: "800",
-                        letterSpacing: "2px",
-                        fontSize: "16px",
-                        color: "var(--secondary)",
-                      }}
-                    >
-                      SENTILOW
-                    </div>
-                    <div
-                      style={{
-                        width: "40px",
-                        height: "24px",
-                        backgroundColor: "rgba(255, 255, 255, 0.15)",
-                        borderRadius: "4px",
-                        border: "1px solid rgba(255,255,255,0.3)",
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        fontSize: "10px",
-                        fontWeight: "bold",
-                      }}
-                    >
-                      VISA
-                    </div>
-                  </div>
-
-                  {/* Card Chip */}
-                  <div
-                    style={{
-                      width: "38px",
-                      height: "28px",
-                      backgroundColor: "rgba(212, 163, 115, 0.6)",
-                      borderRadius: "4px",
-                      marginRight: "auto",
-                    }}
-                  />
-
-                  {/* Card Number */}
-                  <div
-                    style={{
-                      fontSize: "20px",
-                      letterSpacing: "3px",
-                      textAlign: "center",
-                      fontFamily: "monospace",
-                      padding: "8px 0",
-                      border:
-                        focusedField === "number"
-                          ? "1px dashed var(--secondary)"
-                          : "1px solid transparent",
-                      borderRadius: "4px",
-                      transition: "border var(--transition-fast)",
-                    }}
-                  >
-                    {cardNumber || "•••• •••• •••• ••••"}
-                  </div>
-
-                  {/* Card Bottom */}
-                  <div className="flex justify-between align-center">
-                    <div
-                      style={{
-                        border:
-                          focusedField === "holder"
-                            ? "1px dashed var(--secondary)"
-                            : "1px solid transparent",
-                        borderRadius: "4px",
-                        padding: "2px 4px",
-                        maxWidth: "75%",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      <div
-                        style={{
-                          fontSize: "9px",
-                          textTransform: "uppercase",
-                          opacity: 0.7,
-                        }}
-                      >
-                        Card Holder
-                      </div>
-                      <div style={{ fontSize: "13px", fontWeight: "bold" }}>
-                        {cardHolder.toUpperCase() || "YOUR NAME"}
-                      </div>
-                    </div>
-
-                    <div
-                      style={{
-                        border:
-                          focusedField === "expiry"
-                            ? "1px dashed var(--secondary)"
-                            : "1px solid transparent",
-                        borderRadius: "4px",
-                        padding: "2px 4px",
-                      }}
-                    >
-                      <div
-                        style={{
-                          fontSize: "9px",
-                          textTransform: "uppercase",
-                          opacity: 0.7,
-                        }}
-                      >
-                        Expires
-                      </div>
-                      <div style={{ fontSize: "13px", fontWeight: "bold" }}>
-                        {cardExpiry || "MM/YY"}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Back Side */}
-                <div
-                  style={{
-                    position: "absolute",
-                    width: "100%",
-                    height: "100%",
-                    backfaceVisibility: "hidden",
-                    borderRadius: "16px",
-                    background:
-                      "linear-gradient(135deg, #132E27 0%, #224C41 100%)",
-                    boxShadow: "var(--shadow-lg)",
-                    color: "#fff",
-                    transform: "rotateY(180deg)",
-                    display: "flex",
-                    flexDirection: "column",
-                    justifyContent: "space-between",
-                    padding: "24px 0",
-                    border: "1.5px solid var(--secondary)",
-                  }}
-                >
-                  {/* Magnetic Strip */}
-                  <div
-                    style={{
-                      height: "40px",
-                      backgroundColor: "#0e1d19",
-                      width: "100%",
-                    }}
-                  />
-
-                  {/* CVV Container */}
-                  <div style={{ padding: "0 24px" }}>
-                    <div
-                      style={{
-                        fontSize: "9px",
-                        textTransform: "uppercase",
-                        opacity: 0.7,
-                        textAlign: "right",
-                        marginBottom: "4px",
-                      }}
-                    >
-                      CVC / CVV
-                    </div>
-                    <div
-                      className="flex align-center"
-                      style={{
-                        backgroundColor: "#fff",
-                        height: "36px",
-                        borderRadius: "4px",
-                        padding: "0 10px",
-                        justifyContent: "flex-end",
-                      }}
-                    >
-                      <span
-                        style={{
-                          fontFamily: "monospace",
-                          color: "#000",
-                          letterSpacing: "2px",
-                          fontWeight: "bold",
-                        }}
-                      >
-                        {cardCvv || "•••"}
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* Legal Text */}
-                  <p
-                    style={{
-                      fontSize: "8px",
-                      opacity: 0.6,
-                      padding: "0 24px",
-                      textAlign: "center",
-                    }}
-                  >
-                    This is a simulated transaction security interface
-                    representing Stripe checkout environment. No real funds are
-                    transferred.
-                  </p>
-                </div>
-              </div>
-            </div>
-
-            {/* Form */}
-            <form
-              onSubmit={handlePay}
-              style={{ width: "100%", maxWidth: "400px" }}
-            >
-              <div className="form-group">
-                <label>Card Number</label>
-                <input
-                  type="text"
-                  className="form-control"
-                  value={cardNumber}
-                  onChange={handleCardNumberChange}
-                  onFocus={() => handleFocus("number")}
-                  onBlur={handleBlur}
-                  placeholder="4242 4242 4242 4242"
-                  style={{
-                    borderColor: errors.cardNumber
-                      ? "var(--accent)"
-                      : "var(--gray-300)",
-                  }}
-                  required
-                />
-                {errors.cardNumber && (
-                  <span style={{ color: "var(--accent)", fontSize: "11px" }}>
-                    {errors.cardNumber}
-                  </span>
-                )}
-              </div>
-
-              <div className="form-group">
-                <label>Card Holder Name</label>
-                <input
-                  type="text"
-                  className="form-control"
-                  value={cardHolder}
-                  onChange={(e) => setCardHolder(e.target.value)}
-                  onFocus={() => handleFocus("holder")}
-                  onBlur={handleBlur}
-                  placeholder="JOHN DOE"
-                  style={{
-                    borderColor: errors.cardHolder
-                      ? "var(--accent)"
-                      : "var(--gray-300)",
-                  }}
-                  required
-                />
-                {errors.cardHolder && (
-                  <span style={{ color: "var(--accent)", fontSize: "11px" }}>
-                    {errors.cardHolder}
-                  </span>
-                )}
-              </div>
-
-              <div className="grid grid-cols-2 gap-2">
-                <div className="form-group">
-                  <label>Expiration (MM/YY)</label>
-                  <input
-                    type="text"
-                    className="form-control"
-                    value={cardExpiry}
-                    onChange={handleExpiryChange}
-                    onFocus={() => handleFocus("expiry")}
-                    onBlur={handleBlur}
-                    placeholder="12/28"
-                    style={{
-                      borderColor: errors.cardExpiry
-                        ? "var(--accent)"
-                        : "var(--gray-300)",
-                    }}
-                    required
-                  />
-                  {errors.cardExpiry && (
-                    <span style={{ color: "var(--accent)", fontSize: "11px" }}>
-                      {errors.cardExpiry}
-                    </span>
-                  )}
-                </div>
-
-                <div className="form-group">
-                  <label>CVC (CVV)</label>
-                  <input
-                    type="password"
-                    className="form-control"
-                    value={cardCvv}
-                    onChange={handleCvvChange}
-                    onFocus={() => handleFocus("cvv")}
-                    onBlur={handleBlur}
-                    placeholder="•••"
-                    style={{
-                      borderColor: errors.cardCvv
-                        ? "var(--accent)"
-                        : "var(--gray-300)",
-                    }}
-                    required
-                  />
-                  {errors.cardCvv && (
-                    <span style={{ color: "var(--accent)", fontSize: "11px" }}>
-                      {errors.cardCvv}
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              <div className="form-group">
-                <label>Billing Zip/Postal Code</label>
-                <input
-                  type="text"
-                  className="form-control"
-                  value={zipCode}
-                  onChange={(e) => setZipCode(e.target.value)}
-                  onFocus={() => handleFocus("zip")}
-                  onBlur={handleBlur}
-                  placeholder="80361"
-                  style={{
-                    borderColor: errors.zipCode
-                      ? "var(--accent)"
-                      : "var(--gray-300)",
-                  }}
-                  required
-                />
-                {errors.zipCode && (
-                  <span style={{ color: "var(--accent)", fontSize: "11px" }}>
-                    {errors.zipCode}
-                  </span>
-                )}
-              </div>
-
-              <button
-                type="submit"
-                className="btn btn-primary"
-                style={{
-                  width: "100%",
-                  marginTop: "16px",
-                  padding: "14px 0",
                   display: "flex",
-                  justifyContent: "center",
+                  alignItems: "center",
                   gap: "8px",
+                  marginBottom: "24px",
+                  borderBottom: "1px solid var(--gray-200)",
+                  paddingBottom: "12px",
                 }}
               >
-                <ShieldCheck size={18} /> Pay ${currentReservation.grandTotal}{" "}
-                USD
-              </button>
-            </form>
+                <CreditCard size={20} style={{ color: "var(--secondary)" }} />
+                <h3 style={{ fontSize: "18px", fontWeight: "600" }}>
+                  Payment Details
+                </h3>
+              </div>
+
+              <form onSubmit={handlePay}>
+                <div className="form-group">
+                  <label>Card Information</label>
+                  <div
+                    style={{
+                      padding: "12px",
+                      border: errors.card
+                        ? "1px solid var(--accent)"
+                        : "1px solid var(--gray-300)",
+                      borderRadius: "var(--border-radius-sm)",
+                      backgroundColor: "white",
+                    }}
+                  >
+                    <CardElement
+                      options={{
+                        style: {
+                          base: {
+                            fontSize: "16px",
+                            color: "#424770",
+                            "::placeholder": {
+                              color: "#aab7c4",
+                            },
+                          },
+                          invalid: {
+                            color: "#e76f51",
+                          },
+                        },
+                      }}
+                    />
+                  </div>
+                  {errors.card && (
+                    <span
+                      style={{
+                        color: "var(--accent)",
+                        fontSize: "12px",
+                        marginTop: "6px",
+                        display: "block",
+                      }}
+                    >
+                      {errors.card}
+                    </span>
+                  )}
+                </div>
+
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={!stripe}
+                  style={{
+                    width: "100%",
+                    marginTop: "16px",
+                    padding: "14px 0",
+                    display: "flex",
+                    justifyContent: "center",
+                    gap: "8px",
+                    opacity: !stripe ? 0.6 : 1,
+                    cursor: !stripe ? "not-allowed" : "pointer",
+                  }}
+                >
+                  <ShieldCheck size={18} /> Pay ${currentReservation.grandTotal}{" "}
+                  USD
+                </button>
+              </form>
+            </div>
           </div>
 
-          {/* Right: Booking Summary Invoice */}
           <div className="card">
             <div
               style={{
@@ -782,7 +457,7 @@ export default function PaymentGateway() {
               }}
             >
               <CreditCard size={20} style={{ color: "var(--secondary)" }} />
-              <h3 style={{ fontSize: "20px" }}>Stripe Checkout</h3>
+              <h3 style={{ fontSize: "20px" }}>Booking Summary</h3>
             </div>
 
             <div
@@ -840,7 +515,7 @@ export default function PaymentGateway() {
               </div>
 
               <div className="flex justify-between">
-                <span>Stripe & Local Tax (12%)</span>
+                <span>Tax (12%)</span>
                 <span>${currentReservation.serviceTax}</span>
               </div>
 
@@ -891,14 +566,40 @@ export default function PaymentGateway() {
                 Stripe Transaction
               </div>
               <p>
-                Your payment information is encrypted and transmitted directly
-                to the card network. Under demo mode, enter any details and
-                click Pay.
+                Your payment is processed securely by Stripe. Card details are
+                never stored on our servers.
               </p>
             </div>
           </div>
         </div>
       )}
     </div>
+  );
+}
+
+export default function PaymentGateway() {
+  const { currentReservation, setCurrentView } = useContext(AppContext);
+
+  if (!currentReservation) {
+    return (
+      <div
+        className="container"
+        style={{ padding: "80px 0", textAlign: "center" }}
+      >
+        <p>No active booking session found.</p>
+        <button
+          className="btn btn-primary"
+          onClick={() => setCurrentView("home")}
+        >
+          Go Home
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <Elements stripe={stripePromise}>
+      <PaymentForm />
+    </Elements>
   );
 }

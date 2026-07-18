@@ -635,6 +635,68 @@ app.post(
   },
 );
 
+// Create a Stripe PaymentIntent for in-page payment (requires authentication)
+app.post(
+  "/api/payments/create-payment-intent",
+  authenticate,
+  async (req, res) => {
+    if (!stripe)
+      return res.status(500).json({ error: "Stripe not configured" });
+    const {
+      villaId,
+      checkInDate,
+      checkOutDate,
+      guests,
+      nights,
+      pricePerNight,
+      totalAmount,
+      currency,
+    } = req.body;
+    if (!villaId || !checkInDate || !checkOutDate || !totalAmount) {
+      return res.status(400).json({ error: "Missing booking/payment fields" });
+    }
+
+    try {
+      // Create booking record pending payment
+      const booking = await createBooking({
+        villaId,
+        guestId: req.user.id,
+        checkInDate,
+        checkOutDate,
+        guests,
+        nights: nights || 1,
+        pricePerNight: pricePerNight || totalAmount / Math.max(1, nights || 1),
+        totalAmount,
+      });
+
+      const paymentIntent = await stripe.paymentIntents.create({
+        amount: Math.round(Number(totalAmount) * 100),
+        currency: (currency || "usd").toLowerCase(),
+        automatic_payment_methods: { enabled: true },
+        metadata: { booking_id: String(booking.id) },
+      });
+
+      // create payment record referencing PaymentIntent
+      await createPayment({
+        bookingId: booking.id,
+        provider: "stripe",
+        provider_reference: paymentIntent.id,
+        amount: totalAmount,
+        currency: currency || "USD",
+        status: "pending",
+      });
+
+      res.json({
+        clientSecret: paymentIntent.client_secret,
+        bookingId: booking.id,
+      });
+    } catch (error) {
+      console.error("Failed to create payment intent:", error);
+      res.status(500).json({ error: "Failed to create payment intent" });
+    }
+  },
+);
+
 // Stripe webhook endpoint
 app.post(
   "/webhook",
@@ -659,9 +721,12 @@ app.post(
     }
 
     try {
-      if (event.type === "checkout.session.completed") {
-        const session = event.data.object;
-        const providerRef = session.id;
+      if (
+        event.type === "checkout.session.completed" ||
+        event.type === "payment_intent.succeeded"
+      ) {
+        const obj = event.data.object;
+        const providerRef = obj.id;
         const payment = await getPaymentByProviderReference(providerRef);
 
         if (payment) {
@@ -670,13 +735,13 @@ app.post(
             await markBookingPaid(payment.booking_id);
           }
         } else {
-          const bookingId = session.metadata?.booking_id;
+          const bookingId = obj.metadata?.booking_id;
           if (bookingId) {
             await createPayment({
               bookingId,
               provider: "stripe",
               provider_reference: providerRef,
-              amount: (session.amount_total || 0) / 100,
+              amount: ((obj.amount_total || obj.amount) || 0) / 100,
               status: "succeeded",
             });
             await markBookingPaid(bookingId);
@@ -736,10 +801,16 @@ app.get("/api/properties/:villaId/availability", async (req, res) => {
   }
 });
 
+app.use((err, req, res, _next) => {
+  console.error("Unhandled error:", err);
+  res.status(500).json({ error: err.message || "Internal server error" });
+});
+
 app.listen(PORT, async () => {
   try {
     await createTables();
     await createPropertyTables();
+    await migrateVillaConfigsToNewTables();
     console.log(`Server listening on http://localhost:${PORT}`);
   } catch (error) {
     console.error("Failed to initialize database:", error);

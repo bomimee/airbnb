@@ -19,26 +19,44 @@ export default function BookingEngine({ onOpenAuth }) {
     setCurrentReservation,
     currentUser,
     villaConfigs,
+    searchDates,
+    setSearchDates,
   } = useContext(AppContext);
 
   const config = villaConfigs[selectedVillaId] || villaConfigs.sunrise;
+  if (!config) {
+    return (
+      <div className="container" style={{ padding: "80px 0", textAlign: "center" }}>
+        <p>Loading booking details...</p>
+      </div>
+    );
+  }
   const villaName = config.name;
   const basePrice = config.price;
 
+  const initialCheckIn = searchDates.checkIn || "";
+  const initialCheckOut = searchDates.checkOut || "";
+  const initialGuests = searchDates.guests || 2;
+  const initialInDate = initialCheckIn ? (() => { const d = new Date(initialCheckIn); d.setHours(0, 0, 0, 0); return d; })() : null;
+  const initialOutDate = initialCheckOut ? (() => { const d = new Date(initialCheckOut); d.setHours(0, 0, 0, 0); return d; })() : null;
+  const initialCalendarDate = initialInDate
+    ? new Date(initialInDate.getFullYear(), initialInDate.getMonth(), 1)
+    : new Date(2026, 6, 1);
+
   // Booking Parameters
-  const [checkIn, setCheckIn] = useState("");
-  const [checkOut, setCheckOut] = useState("");
-  const [guests, setGuests] = useState(2);
+  const [checkIn, setCheckIn] = useState(initialCheckIn);
+  const [checkOut, setCheckOut] = useState(initialCheckOut);
+  const [guests, setGuests] = useState(initialGuests);
   const [error, setError] = useState("");
 
   // Calendar UI states
-  const [currentDate, setCurrentDate] = useState(new Date(2026, 6, 1)); // Start at July 2026 for demo consistency
+  const [currentDate, setCurrentDate] = useState(initialCalendarDate);
   const currentMonth = currentDate.getMonth();
   const currentYear = currentDate.getFullYear();
 
   // Selected Date Objects
-  const [selectedInDate, setSelectedInDate] = useState(null);
-  const [selectedOutDate, setSelectedOutDate] = useState(null);
+  const [selectedInDate, setSelectedInDate] = useState(initialInDate);
+  const [selectedOutDate, setSelectedOutDate] = useState(initialOutDate);
 
   // Month names
   const monthNames = [
@@ -69,7 +87,13 @@ export default function BookingEngine({ onOpenAuth }) {
     } else {
       setCheckOut("");
     }
-  }, [selectedInDate, selectedOutDate]);
+
+    setSearchDates({
+      checkIn: selectedInDate ? selectedInDate.toISOString().split("T")[0] : "",
+      checkOut: selectedOutDate ? selectedOutDate.toISOString().split("T")[0] : "",
+      guests,
+    });
+  }, [selectedInDate, selectedOutDate, guests, setSearchDates]);
 
   // Price calculations
   const calculateNights = () => {

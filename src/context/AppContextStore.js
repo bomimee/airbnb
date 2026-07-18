@@ -34,4 +34,6 @@ export const AppContext = createContext({
   deleteSectionPhoto: async () => false,
   createPropertySection: async () => null,
   deletePropertySection: async () => false,
+  searchDates: { checkIn: "", checkOut: "", guests: 2 },
+  setSearchDates: () => {},
 });

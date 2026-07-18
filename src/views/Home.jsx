@@ -22,12 +22,14 @@ export default function Home({ onOpenAuth }) {
     villaConfigs,
     reviews,
     propertyPhotos,
+    searchDates,
+    setSearchDates,
   } = useContext(AppContext);
 
   // Search Widget State
-  const [checkIn, setCheckIn] = useState("");
-  const [checkOut, setCheckOut] = useState("");
-  const [guests, setGuests] = useState(2);
+  const [checkIn, setCheckIn] = useState(searchDates.checkIn || "");
+  const [checkOut, setCheckOut] = useState(searchDates.checkOut || "");
+  const [guests, setGuests] = useState(searchDates.guests || 2);
   const [searchError, setSearchError] = useState("");
 
   const handleExploreVilla = (villaId) => {
@@ -72,7 +74,9 @@ export default function Home({ onOpenAuth }) {
       setSearchError(
         "Sorry, neither villa is available for those dates. Try other dates.",
       );
+      setSearchDates({ checkIn: "", checkOut: "", guests });
     } else {
+      setSearchDates({ checkIn, checkOut, guests });
       // Highlight villas or scroll to section
       const element = document.getElementById("our-villas-section");
       if (element) {
@@ -82,6 +86,12 @@ export default function Home({ onOpenAuth }) {
   };
 
   const heroImg = getCoverFromPhotos(propertyPhotos.sunrise || [], FALLBACK_HUES.sunrise, villaConfigs.sunrise);
+
+  const searchActive = Boolean(searchDates.checkIn && searchDates.checkOut);
+  const availabilityByVilla = {
+    sunrise: searchActive && isDateRangeAvailable("sunrise", searchDates.checkIn, searchDates.checkOut),
+    sunset: searchActive && isDateRangeAvailable("sunset", searchDates.checkIn, searchDates.checkOut),
+  };
 
   const getReviewStats = (villaId) => {
     const villaReviews = reviews.filter((r) => r.villaId === villaId);
@@ -450,6 +460,7 @@ export default function Home({ onOpenAuth }) {
         <div className="grid grid-cols-2 gap-4" style={{ marginTop: "40px" }}>
           {VILLA_IDS.map((villaId) => {
             const config = villaConfigs[villaId];
+            if (!config) return null;
             const stats = getReviewStats(villaId);
             const img = getCoverFromPhotos(propertyPhotos[villaId] || [], FALLBACK_HUES[villaId], config);
 
@@ -526,6 +537,26 @@ export default function Home({ onOpenAuth }) {
                       </span>
                     </div>
                   </div>
+
+                  {searchActive && (
+                    <div
+                      style={{
+                        display: "inline-flex",
+                        alignSelf: "flex-start",
+                        alignItems: "center",
+                        gap: "6px",
+                        padding: "6px 12px",
+                        borderRadius: "24px",
+                        fontSize: "12px",
+                        fontWeight: "600",
+                        backgroundColor: availabilityByVilla[villaId] ? "rgba(34,120,62,0.08)" : "rgba(231,111,81,0.08)",
+                        color: availabilityByVilla[villaId] ? "#22783e" : "var(--accent)",
+                        border: `1px solid ${availabilityByVilla[villaId] ? "rgba(34,120,62,0.25)" : "rgba(231,111,81,0.25)"}`,
+                      }}
+                    >
+                      {availabilityByVilla[villaId] ? "Available for your dates" : "Not available"}
+                    </div>
+                  )}
 
                   <p style={{ color: "var(--gray-800)", fontSize: "14px" }}>
                     {config.shortDescription}
@@ -605,10 +636,16 @@ export default function Home({ onOpenAuth }) {
                       </button>
                       <button
                         className="btn btn-primary"
+                        disabled={searchActive && !availabilityByVilla[villaId]}
                         onClick={() => handleBookVillaDirectly(villaId)}
-                        style={{ padding: "10px 18px", fontSize: "14px" }}
+                        style={{
+                          padding: "10px 18px",
+                          fontSize: "14px",
+                          opacity: searchActive && !availabilityByVilla[villaId] ? 0.6 : 1,
+                          cursor: searchActive && !availabilityByVilla[villaId] ? "not-allowed" : "pointer",
+                        }}
                       >
-                        Book Now
+                        {searchActive && !availabilityByVilla[villaId] ? "Dates Unavailable" : "Book Now"}
                       </button>
                     </div>
                   </div>

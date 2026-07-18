@@ -1,4 +1,8 @@
-export const mergeVillaConfigs = (stored, defaults) => {
+export const mergeVillaConfigs = (stored, defaults = {}) => {
+  if (!defaults || Object.keys(defaults).length === 0) {
+    return stored ? { ...stored } : {};
+  }
+
   const merged = { ...defaults };
   if (!stored) return merged;
 

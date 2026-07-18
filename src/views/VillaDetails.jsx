@@ -27,6 +27,7 @@ export default function VillaDetails() {
     villaConfigs,
     propertyPhotos,
     propertySections,
+    searchDates,
   } = useContext(AppContext);
 
   // Form State for Review
@@ -37,6 +38,16 @@ export default function VillaDetails() {
   const [showPhotoModal, setShowPhotoModal] = useState(false);
 
   const config = villaConfigs[selectedVillaId] || villaConfigs.sunrise;
+  if (!config) {
+    return (
+      <div
+        className="container"
+        style={{ padding: "80px 0", textAlign: "center" }}
+      >
+        <p>Loading villa details...</p>
+      </div>
+    );
+  }
   const fallbackHue = FALLBACK_HUES[selectedVillaId] || 140;
   const villaName = config.name;
   const photos = propertyPhotos[selectedVillaId] || [];
@@ -69,16 +80,20 @@ export default function VillaDetails() {
   const openPhotoModal = () => setShowPhotoModal(true);
   const closePhotoModal = () => setShowPhotoModal(false);
 
-  // 큰 사진 1장 + 작은 사진 2장씩 묶어서 Airbnb 스타일 그리드 그룹 생성
+  const allPhotos = [
+    ...gallery,
+    ...spaceSections.flatMap((s) => s.photos || []),
+  ];
+
   const photoGroups = [];
-  for (let i = 0; i < gallery.length; i += 3) {
-    photoGroups.push(gallery.slice(i, i + 3));
+  for (let i = 0; i < allPhotos.length; i += 3) {
+    photoGroups.push(allPhotos.slice(i, i + 3));
   }
 
   return (
     <div
       className="container animate-fade-in"
-      style={{ padding: "40px 24px 100px" }}
+      style={{ padding: "40px 24px 100px", position: "relative" }}
     >
       {/* Back navigation */}
       <button
@@ -190,6 +205,31 @@ export default function VillaDetails() {
             </div>
             <div className="villa-price-badge">Instant booking</div>
           </div>
+
+          {searchDates.checkIn && searchDates.checkOut && (
+            <div
+              style={{
+                padding: "14px 16px",
+                borderRadius: "var(--border-radius-md)",
+                border: "1px dashed var(--gray-200)",
+                backgroundColor: "var(--gray-100)",
+                fontSize: "13px",
+                color: "var(--gray-800)",
+                display: "flex",
+                flexDirection: "column",
+                gap: "6px",
+                marginBottom: "16px",
+              }}
+            >
+              <div style={{ fontWeight: "700", color: "var(--primary)" }}>
+                Your search dates
+              </div>
+              <div>Check-in: {searchDates.checkIn}</div>
+              <div>Check-out: {searchDates.checkOut}</div>
+              <div>Guests: {searchDates.guests || 2}</div>
+            </div>
+          )}
+
           <button
             className="btn btn-primary villa-booking-button"
             onClick={() => setCurrentView(`booking-${selectedVillaId}`)}
@@ -201,118 +241,156 @@ export default function VillaDetails() {
           </p>
         </aside>
       </div>
+
+      {/* 모달 */}
       {showPhotoModal && (
         <div
           className="villa-photo-modal"
           role="dialog"
           aria-modal="true"
           onClick={closePhotoModal}
+          style={{
+            position: "fixed",
+            top: 0,
+            left: 0,
+            width: "100%",
+            height: "100%",
+            backgroundColor: "#fff",
+            zIndex: 1000,
+            display: "flex",
+            flexDirection: "column",
+            overflow: "hidden", // 사진 영역 스크롤을 위해 차단
+          }}
         >
+          {/* 모달 헤더 */}
           <div
-            className="villa-photo-modal-panel"
-            onClick={(e) => e.stopPropagation()}
+            className="villa-photo-modal-header"
             style={{
-              maxWidth: "880px",
-              width: "92vw",
-              maxHeight: "88vh",
+              padding: "20px 24px",
+              borderBottom: "1px solid var(--gray-200)",
               display: "flex",
-              flexDirection: "column",
-              overflow: "hidden",
+              justifyContent: "space-between",
+              alignItems: "center",
+              position: "sticky",
+              top: 0,
+              backgroundColor: "#fff",
+              zIndex: 1100, // 사진보다 위에 오도록
             }}
           >
-            <div className="villa-photo-modal-header">
-              <div>
-                <p className="villa-photo-modal-eyebrow">Photos</p>
-                <strong>{gallery.length} photos</strong>
-              </div>
-              <button
-                type="button"
-                className="villa-photo-modal-close"
-                onClick={closePhotoModal}
-                aria-label="Close photo viewer"
+            <div style={{ color: "var(--primary)" }}>
+              <p
+                className="villa-photo-modal-eyebrow"
+                style={{
+                  margin: 0,
+                  textTransform: "uppercase",
+                  fontSize: "12px",
+                  color: "var(--gray-500)",
+                }}
               >
-                <X size={20} />
-              </button>
+                Photos
+              </p>
+              <strong style={{ fontSize: "18px" }}>
+                {allPhotos.length} photos
+              </strong>
             </div>
-
-            <div
+            <button
+              type="button"
+              className="villa-photo-modal-close"
+              onClick={closePhotoModal}
+              aria-label="Close photo viewer"
               style={{
-                overflowY: "auto",
-                padding: "16px 16px 32px",
-                display: "flex",
-                flexDirection: "column",
-                gap: "16px",
+                border: "none",
+                background: "none",
+                padding: 0,
+                cursor: "pointer",
+                color: "var(--gray-800)",
               }}
             >
-              {photoGroups.map((group, groupIndex) => (
-                <div
-                  key={groupIndex}
-                  style={{
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: "16px",
-                  }}
-                >
-                  {group[0] && (
-                    <div style={{ borderRadius: "12px", overflow: "hidden" }}>
-                      <img
-                        src={group[0]}
-                        alt={`${villaName} photo ${groupIndex * 3 + 1}`}
-                        style={{
-                          width: "100%",
-                          height: "420px",
-                          objectFit: "cover",
-                          display: "block",
-                        }}
-                      />
-                    </div>
-                  )}
+              <X size={24} />
+            </button>
+          </div>
 
-                  {(group[1] || group[2]) && (
-                    <div
+          {/* 모달 사진 영역 */}
+          <div
+            className="villa-photo-modal-content"
+            style={{
+              flex: 1,
+              overflowY: "auto",
+              padding: "30px 24px 60px", // 아래 여백 추가
+              display: "flex",
+              flexDirection: "column",
+              gap: "24px", // 사진 그룹 간 간격
+              maxWidth: "1200px", // 너무 넓어지지 않게
+              margin: "0 auto", // 중앙 정렬
+              width: "100%",
+              boxSizing: "border-box",
+            }}
+            onClick={(e) => e.stopPropagation()} // 모달 내용 클릭 시 닫히지 않게
+          >
+            {photoGroups.map((group, groupIndex) => (
+              <div
+                key={groupIndex}
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "16px", // 그룹 내 사진 간 간격
+                }}
+              >
+                {group[0] && (
+                  <div style={{ borderRadius: "12px", overflow: "hidden" }}>
+                    <img
+                      src={group[0]}
+                      alt={`${villaName} photo ${groupIndex * 3 + 1}`}
                       style={{
-                        display: "grid",
-                        gridTemplateColumns: group[2] ? "1fr 1fr" : "1fr",
-                        gap: "16px",
+                        width: "100%",
+                        height: "auto",
+                        objectFit: "cover",
+                        display: "block",
                       }}
-                    >
-                      {group[1] && (
-                        <div
-                          style={{ borderRadius: "12px", overflow: "hidden" }}
-                        >
-                          <img
-                            src={group[1]}
-                            alt={`${villaName} photo ${groupIndex * 3 + 2}`}
-                            style={{
-                              width: "100%",
-                              height: "300px",
-                              objectFit: "cover",
-                              display: "block",
-                            }}
-                          />
-                        </div>
-                      )}
-                      {group[2] && (
-                        <div
-                          style={{ borderRadius: "12px", overflow: "hidden" }}
-                        >
-                          <img
-                            src={group[2]}
-                            alt={`${villaName} photo ${groupIndex * 3 + 3}`}
-                            style={{
-                              width: "100%",
-                              height: "300px",
-                              objectFit: "cover",
-                              display: "block",
-                            }}
-                          />
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
+                    />
+                  </div>
+                )}
+
+                {(group[1] || group[2]) && (
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: group[2] ? "1fr 1fr" : "1fr",
+                      gap: "16px",
+                    }}
+                  >
+                    {group[1] && (
+                      <div style={{ borderRadius: "12px", overflow: "hidden" }}>
+                        <img
+                          src={group[1]}
+                          alt={`${villaName} photo ${groupIndex * 3 + 2}`}
+                          style={{
+                            width: "100%",
+                            height: "auto",
+                            objectFit: "cover",
+                            display: "block",
+                          }}
+                        />
+                      </div>
+                    )}
+                    {group[2] && (
+                      <div style={{ borderRadius: "12px", overflow: "hidden" }}>
+                        <img
+                          src={group[2]}
+                          alt={`${villaName} photo ${groupIndex * 3 + 3}`}
+                          style={{
+                            width: "100%",
+                            height: "auto",
+                            objectFit: "cover",
+                            display: "block",
+                          }}
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            ))}
           </div>
         </div>
       )}

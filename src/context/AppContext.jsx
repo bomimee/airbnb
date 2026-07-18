@@ -9,104 +9,6 @@ const clearLegacyVillaStorage = () => {
   localStorage.removeItem("sentilow_villa_configs");
 };
 
-const initialReviews = [
-  {
-    id: 1,
-    villaId: "sunrise",
-    guestName: "Sarah Jenkins",
-    rating: 5,
-    date: "2026-05-12",
-    comment:
-      "So cozy and peaceful! The sunrise views over the garden pool were magical. The host family made us feel right at home.",
-  },
-  {
-    id: 2,
-    villaId: "sunrise",
-    guestName: "Min-ho Kim",
-    rating: 5,
-    date: "2026-06-02",
-    comment:
-      "Sentilow Sunrise is a wonderful cozy escape. Very comfortable beds, traditional teak wood design, and excellent hospitality.",
-  },
-  {
-    id: 3,
-    villaId: "sunset",
-    guestName: "Emma Watson",
-    rating: 5,
-    date: "2026-04-20",
-    comment:
-      "An incredibly comfortable stay with beautiful ocean views. Watching the sunset from the porch felt like home.",
-  },
-  {
-    id: 4,
-    villaId: "sunset",
-    guestName: "David Miller",
-    rating: 4.8,
-    date: "2026-05-30",
-    comment:
-      "Warm Balinese hospitality and extremely relaxing rooms. Very cozy open-air living space. Perfect for winding down.",
-  },
-];
-
-const defaultVillaConfigs = {
-  sunrise: {
-    name: "Sentilow Sunrise",
-    price: 299,
-    tagline: "Traditional Teak & Lush Garden",
-    shortDescription:
-      "Wake up to beautiful natural light reflecting off green foliage. Features rich teak woodwork, high open ceilings, private garden swimming pool, and custom Balinese bath.",
-    description:
-      "Nestled amid lush Balinese tropical gardens, Sentilow Sunrise features exquisite traditional teak wood architecture combined with luxury modern design. Awake to beautiful morning light, swim in your private pool, and relax in the open-concept living room that invites the gentle jungle breeze.",
-    image: null,
-    gallery: [],
-    spaceSections: [],
-    amenities: [
-      "Private Jungle Pool",
-      "Traditional Teak Bath",
-      "Fully Equipped Kitchen",
-      "Gourmet Coffee Machine",
-      "High-speed Wi-Fi",
-      "Smart TV with Netflix",
-      "Air Conditioning",
-      "Daily Housekeeping",
-      "Airport Shuttle Service",
-    ],
-    capacity: 4,
-    bedrooms: 2,
-    baths: "2.5",
-    poolType: "Private Pool",
-    location: "Jalan Suluban, Uluwatu, Pecatu, Bali",
-  },
-  sunset: {
-    name: "Sentilow Sunset",
-    price: 299,
-    tagline: "Contemporary Ocean Breeze",
-    shortDescription:
-      "Indulge in spectacular sunset skies over the ocean. Featuring sleek minimalist tropical styling, open-concept living pavilion, cliffside infinity pool, and custom stargazing deck.",
-    description:
-      "Perched high on the cliffs of Uluwatu, Sentilow Sunset is a contemporary tropical sanctuary offering spectacular views of the sunset over the Indian Ocean. Its sleek minimalist structure is highlighted by a private infinity-edge plunge pool, an open air dining deck, and premium designer furnishings.",
-    image: null,
-    gallery: [],
-    spaceSections: [],
-    amenities: [
-      "Cliffside Infinity Pool",
-      "Ocean Sunset View Deck",
-      "Fully Equipped Kitchen",
-      "Open-air Lounge Area",
-      "High-speed Wi-Fi",
-      "Smart TV with Netflix",
-      "Air Conditioning",
-      "Daily Housekeeping",
-      "Stargazing Lounge Chairs",
-    ],
-    capacity: 4,
-    bedrooms: 2,
-    baths: "2.5",
-    poolType: "Infinity Pool",
-    location: "Jalan Suluban, Uluwatu, Pecatu, Bali",
-  },
-};
-
 export const AppProvider = ({ children }) => {
   const [currentView, setCurrentView] = useState("home");
   const [selectedVillaId, setSelectedVillaId] = useState(null);
@@ -139,10 +41,10 @@ export const AppProvider = ({ children }) => {
 
   const [reviews, setReviews] = useState(() => {
     const stored = localStorage.getItem("sentilow_reviews");
-    return stored ? JSON.parse(stored) : initialReviews;
+    return stored ? JSON.parse(stored) : [];
   });
 
-  const [villaConfigs, setVillaConfigs] = useState(defaultVillaConfigs);
+  const [villaConfigs, setVillaConfigs] = useState({});
   const [propertyPhotos, setPropertyPhotos] = useState({});
   const [propertySections, setPropertySections] = useState({});
   const [contactEmail, setContactEmail] = useState(
@@ -151,6 +53,11 @@ export const AppProvider = ({ children }) => {
       "contact@sentilowbali.com",
   );
   const [currentReservation, setCurrentReservation] = useState(null);
+  const [searchDates, setSearchDates] = useState({
+    checkIn: "",
+    checkOut: "",
+    guests: 2,
+  });
 
   const saveBookings = (newBookings) => {
     setBookings(newBookings);
@@ -228,7 +135,7 @@ export const AppProvider = ({ children }) => {
         const response = await fetch(`${API_BASE_URL}/api/villa-configs`);
         if (!response.ok) throw new Error("Failed to load configs");
         const apiConfigs = await response.json();
-        const nextConfigs = mergeVillaConfigs(apiConfigs, defaultVillaConfigs);
+        const nextConfigs = mergeVillaConfigs(apiConfigs);
         if (isMounted) {
           setVillaConfigs(nextConfigs);
           clearLegacyVillaStorage();
@@ -236,7 +143,7 @@ export const AppProvider = ({ children }) => {
       } catch (error) {
         console.warn("Villa config API unavailable, using defaults.", error);
         if (isMounted) {
-          setVillaConfigs(defaultVillaConfigs);
+          setVillaConfigs({});
           clearLegacyVillaStorage();
         }
       }
@@ -323,23 +230,22 @@ export const AppProvider = ({ children }) => {
   }, []);
 
   const saveVillaConfigs = async (newConfigs) => {
-    const optimisticConfigs = mergeVillaConfigs(
-      newConfigs,
-      defaultVillaConfigs,
-    );
+    const optimisticConfigs = mergeVillaConfigs(newConfigs);
     setVillaConfigs(optimisticConfigs);
     clearLegacyVillaStorage();
 
     try {
       const requestBody = JSON.stringify({ configs: newConfigs });
-      console.log(`[saveVillaConfigs] sending ${(requestBody.length / 1024 / 1024).toFixed(2)}MB`);
+      console.log(
+        `[saveVillaConfigs] sending ${(requestBody.length / 1024 / 1024).toFixed(2)}MB`,
+      );
 
       for (const [villaId, config] of Object.entries(newConfigs)) {
         const configSize = JSON.stringify(config).length;
         console.log(
           `[saveVillaConfigs] villaId=${villaId} ` +
-          `hasImage=${!!config.image} gallery=${(config.gallery || []).length} ` +
-          `configSize=${(configSize / 1024 / 1024).toFixed(2)}MB`
+            `hasImage=${!!config.image} gallery=${(config.gallery || []).length} ` +
+            `configSize=${(configSize / 1024 / 1024).toFixed(2)}MB`,
         );
       }
 
@@ -349,7 +255,9 @@ export const AppProvider = ({ children }) => {
         body: requestBody,
       });
       if (response.status === 413) {
-        throw new Error("파일 크기가 너무 큽니다. 이미지 수를 줄이거나 페이지를 새로고침 후 다시 시도하세요.");
+        throw new Error(
+          "파일 크기가 너무 큽니다. 이미지 수를 줄이거나 페이지를 새로고침 후 다시 시도하세요.",
+        );
       }
       if (!response.ok) {
         const errorText = await response.text().catch(() => "");
@@ -368,18 +276,18 @@ export const AppProvider = ({ children }) => {
         const configSize = JSON.stringify(config).length;
         console.log(
           `[saveVillaConfigs re-fetch] villaId=${villaId} ` +
-          `hasImage=${!!config.image} gallery=${(config.gallery || []).length} ` +
-          `configSize=${(configSize / 1024 / 1024).toFixed(2)}MB`
+            `hasImage=${!!config.image} gallery=${(config.gallery || []).length} ` +
+            `configSize=${(configSize / 1024 / 1024).toFixed(2)}MB`,
         );
       }
 
-      const nextConfigs = mergeVillaConfigs(apiConfigs, defaultVillaConfigs);
+      const nextConfigs = mergeVillaConfigs(apiConfigs);
       setVillaConfigs(nextConfigs);
       clearLegacyVillaStorage();
       return true;
     } catch (error) {
       console.error("[saveVillaConfigs] failed", error);
-      setVillaConfigs(mergeVillaConfigs(newConfigs, defaultVillaConfigs));
+      setVillaConfigs(mergeVillaConfigs(newConfigs));
       clearLegacyVillaStorage();
       return false;
     }
@@ -405,7 +313,9 @@ export const AppProvider = ({ children }) => {
 
   const fetchPropertyPhotos = useCallback(async (villaId) => {
     try {
-      const response = await fetch(`${API_BASE_URL}/api/properties/${villaId}/photos`);
+      const response = await fetch(
+        `${API_BASE_URL}/api/properties/${villaId}/photos`,
+      );
       if (!response.ok) throw new Error("Failed to fetch photos");
       const photos = await response.json();
       setPropertyPhotos((prev) => ({ ...prev, [villaId]: photos }));
@@ -429,7 +339,9 @@ export const AppProvider = ({ children }) => {
       setPropertyPhotos(photosMap);
       for (const villaId of Object.keys(data)) {
         try {
-          const secRes = await fetch(`${API_BASE_URL}/api/properties/${villaId}/sections`);
+          const secRes = await fetch(
+            `${API_BASE_URL}/api/properties/${villaId}/sections`,
+          );
           if (secRes.ok) {
             sectionsMap[villaId] = await secRes.json();
           }
@@ -443,47 +355,64 @@ export const AppProvider = ({ children }) => {
     }
   }, []);
 
-  const addPropertyPhoto = useCallback(async (villaId, imageUrl, isCover = false) => {
-    try {
-      const response = await fetch(`${API_BASE_URL}/api/properties/${villaId}/photos`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ image_url: imageUrl, is_cover: isCover }),
-      });
-      if (!response.ok) throw new Error("Failed to add photo");
-      const photo = await response.json();
-      await fetchPropertyPhotos(villaId);
-      return photo;
-    } catch (error) {
-      console.error("[addPropertyPhoto] failed:", error);
-      return null;
-    }
-  }, [fetchPropertyPhotos]);
+  const addPropertyPhoto = useCallback(
+    async (villaId, imageUrl, isCover = false) => {
+      try {
+        const response = await fetch(
+          `${API_BASE_URL}/api/properties/${villaId}/photos`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ image_url: imageUrl, is_cover: isCover }),
+          },
+        );
+        if (!response.ok) throw new Error("Failed to add photo");
+        const photo = await response.json();
+        await fetchPropertyPhotos(villaId);
+        return photo;
+      } catch (error) {
+        console.error("[addPropertyPhoto] failed:", error);
+        return null;
+      }
+    },
+    [fetchPropertyPhotos],
+  );
 
-  const removePropertyPhoto = useCallback(async (villaId, photoId) => {
-    try {
-      const response = await fetch(`${API_BASE_URL}/api/properties/${villaId}/photos/${photoId}`, {
-        method: "DELETE",
-      });
-      if (!response.ok) throw new Error("Failed to delete photo");
-      await fetchPropertyPhotos(villaId);
-      return true;
-    } catch (error) {
-      console.error("[removePropertyPhoto] failed:", error);
-      return false;
-    }
-  }, [fetchPropertyPhotos]);
+  const removePropertyPhoto = useCallback(
+    async (villaId, photoId) => {
+      try {
+        const response = await fetch(
+          `${API_BASE_URL}/api/properties/${villaId}/photos/${photoId}`,
+          {
+            method: "DELETE",
+          },
+        );
+        if (!response.ok) throw new Error("Failed to delete photo");
+        await fetchPropertyPhotos(villaId);
+        return true;
+      } catch (error) {
+        console.error("[removePropertyPhoto] failed:", error);
+        return false;
+      }
+    },
+    [fetchPropertyPhotos],
+  );
 
   const addSectionPhoto = useCallback(async (villaId, sectionId, imageUrl) => {
     try {
-      const response = await fetch(`${API_BASE_URL}/api/properties/${villaId}/sections/${sectionId}/photos`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ image_url: imageUrl }),
-      });
+      const response = await fetch(
+        `${API_BASE_URL}/api/properties/${villaId}/sections/${sectionId}/photos`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ image_url: imageUrl }),
+        },
+      );
       if (!response.ok) throw new Error("Failed to add section photo");
       const photo = await response.json();
-      const secRes = await fetch(`${API_BASE_URL}/api/properties/${villaId}/sections`);
+      const secRes = await fetch(
+        `${API_BASE_URL}/api/properties/${villaId}/sections`,
+      );
       if (secRes.ok) {
         const sections = await secRes.json();
         setPropertySections((prev) => ({ ...prev, [villaId]: sections }));
@@ -495,45 +424,61 @@ export const AppProvider = ({ children }) => {
     }
   }, []);
 
-  const removeSectionPhoto = useCallback(async (villaId, sectionId, photoId) => {
-    try {
-      const response = await fetch(
-        `${API_BASE_URL}/api/properties/${villaId}/sections/${sectionId}/photos/${photoId}`,
-        { method: "DELETE" },
-      );
-      if (!response.ok) throw new Error("Failed to delete section photo");
-      const secRes = await fetch(`${API_BASE_URL}/api/properties/${villaId}/sections`);
-      if (secRes.ok) {
-        const sections = await secRes.json();
-        setPropertySections((prev) => ({ ...prev, [villaId]: sections }));
+  const removeSectionPhoto = useCallback(
+    async (villaId, sectionId, photoId) => {
+      try {
+        const response = await fetch(
+          `${API_BASE_URL}/api/properties/${villaId}/sections/${sectionId}/photos/${photoId}`,
+          { method: "DELETE" },
+        );
+        if (!response.ok) throw new Error("Failed to delete section photo");
+        const secRes = await fetch(
+          `${API_BASE_URL}/api/properties/${villaId}/sections`,
+        );
+        if (secRes.ok) {
+          const sections = await secRes.json();
+          setPropertySections((prev) => ({ ...prev, [villaId]: sections }));
+        }
+        return true;
+      } catch (error) {
+        console.error("[removeSectionPhoto] failed:", error);
+        return false;
       }
-      return true;
-    } catch (error) {
-      console.error("[removeSectionPhoto] failed:", error);
-      return false;
-    }
-  }, []);
+    },
+    [],
+  );
 
-  const createPropertySection = useCallback(async (villaId, sectionKey, sectionName) => {
-    try {
-      const response = await fetch(`${API_BASE_URL}/api/properties/${villaId}/sections`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ section_key: sectionKey, section_name: sectionName }),
-      });
-      if (!response.ok) throw new Error("Failed to create section");
-      const section = await response.json();
-      const secRes = await fetch(`${API_BASE_URL}/api/properties/${villaId}/sections`);
-      if (secRes.ok) {
-        const sections = await secRes.json();
-        setPropertySections((prev) => ({ ...prev, [villaId]: sections }));
+  const createPropertySection = useCallback(
+    async (villaId, sectionKey, sectionName) => {
+      try {
+        const response = await fetch(
+          `${API_BASE_URL}/api/properties/${villaId}/sections`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              section_key: sectionKey,
+              section_name: sectionName,
+            }),
+          },
+        );
+        if (!response.ok) throw new Error("Failed to create section");
+        const section = await response.json();
+        const secRes = await fetch(
+          `${API_BASE_URL}/api/properties/${villaId}/sections`,
+        );
+        if (secRes.ok) {
+          const sections = await secRes.json();
+          setPropertySections((prev) => ({ ...prev, [villaId]: sections }));
+        }
+        return section;
+      } catch (error) {
+        console.error("[createPropertySection] failed:", error);
+        return null;
       }
-      return section;
-    } catch (error) {
-      console.error("[createPropertySection] failed:", error);
-      return null;
-    }
-  }, []);
+    },
+    [],
+  );
 
   const removePropertySection = useCallback(async (villaId, sectionId) => {
     try {
@@ -542,7 +487,9 @@ export const AppProvider = ({ children }) => {
         { method: "DELETE" },
       );
       if (!response.ok) throw new Error("Failed to delete section");
-      const secRes = await fetch(`${API_BASE_URL}/api/properties/${villaId}/sections`);
+      const secRes = await fetch(
+        `${API_BASE_URL}/api/properties/${villaId}/sections`,
+      );
       if (secRes.ok) {
         const sections = await secRes.json();
         setPropertySections((prev) => ({ ...prev, [villaId]: sections }));
@@ -819,6 +766,9 @@ export const AppProvider = ({ children }) => {
         removeSectionPhoto,
         createPropertySection,
         removePropertySection,
+        fetchBookings,
+        searchDates,
+        setSearchDates,
       }}
     >
       {children}
