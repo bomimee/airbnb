@@ -31,6 +31,10 @@ import {
   addSectionPhoto,
   deleteSectionPhoto,
   migrateVillaConfigsToNewTables,
+  getDatePricingByVillaId,
+  getAllDatePricing,
+  upsertDatePricing,
+  deleteDatePricing,
 } from "./db.js";
 import {
   createPayment,
@@ -502,6 +506,53 @@ app.post("/api/blocked-dates", authenticate, async (req, res) => {
   } catch (error) {
     console.error("Failed to toggle blocked date:", error);
     res.status(500).json({ error: "Failed to update blocked dates" });
+  }
+});
+
+app.get("/api/properties/:villaId/pricing", async (req, res) => {
+  try {
+    const pricing = await getDatePricingByVillaId(req.params.villaId);
+    res.json(pricing);
+  } catch (error) {
+    console.error("Failed to fetch pricing:", error);
+    res.status(500).json({ error: "Failed to fetch pricing" });
+  }
+});
+
+app.post("/api/properties/:villaId/pricing", authenticate, async (req, res) => {
+  if (!["host", "admin"].includes(req.user.role)) {
+    return res.status(403).json({ error: "Host access required" });
+  }
+  const { startDate, endDate, pricePerNight, label } = req.body;
+  if (!startDate || !endDate || !pricePerNight) {
+    return res.status(400).json({ error: "Missing startDate, endDate, or pricePerNight" });
+  }
+  try {
+    const entry = await upsertDatePricing({
+      villaId: req.params.villaId,
+      startDate,
+      endDate,
+      pricePerNight: Number(pricePerNight),
+      label,
+    });
+    res.status(201).json(entry);
+  } catch (error) {
+    console.error("Failed to create pricing:", error);
+    res.status(500).json({ error: "Failed to create pricing" });
+  }
+});
+
+app.delete("/api/properties/:villaId/pricing/:pricingId", authenticate, async (req, res) => {
+  if (!["host", "admin"].includes(req.user.role)) {
+    return res.status(403).json({ error: "Host access required" });
+  }
+  try {
+    const deleted = await deleteDatePricing(parseInt(req.params.pricingId));
+    if (!deleted) return res.status(404).json({ error: "Pricing entry not found" });
+    res.json({ success: true });
+  } catch (error) {
+    console.error("Failed to delete pricing:", error);
+    res.status(500).json({ error: "Failed to delete pricing" });
   }
 });
 

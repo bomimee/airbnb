@@ -23,6 +23,9 @@ import {
   Mail,
   ArrowUp,
   ArrowDown,
+  Calendar,
+  Lock,
+  Unlock,
 } from "lucide-react";
 
 const VILLA_IDS = ["sunrise", "sunset"];
@@ -58,6 +61,12 @@ export default function AdminContent() {
     removeSectionPhoto,
     createPropertySection,
     removePropertySection,
+    blockedDates,
+    toggleDateBlock,
+    datePricing,
+    fetchDatePricing,
+    addDatePricing,
+    removeDatePricing,
   } = useContext(AppContext);
   const [activeVilla, setActiveVilla] = useState("sunrise");
   const [saved, setSaved] = useState(false);
@@ -72,7 +81,20 @@ export default function AdminContent() {
   const galleryInputRef = useRef(null);
   const spaceInputRefs = useRef({});
 
+  const [calendarDate, setCalendarDate] = useState(new Date());
+  const [calendarMode, setCalendarMode] = useState("block");
+  const [pricingRange, setPricingRange] = useState({ start: null, end: null });
+  const [pricingDraft, setPricingDraft] = useState({ price: "", label: "" });
+  const [showPricingModal, setShowPricingModal] = useState(false);
+
   const config = villaConfigs[activeVilla];
+  if (!config) {
+    return (
+      <div style={{ padding: "40px 0", textAlign: "center" }}>
+        <p>숙소 정보를 불러오는 중...</p>
+      </div>
+    );
+  }
   const fallbackHue = activeVilla === "sunrise" ? 140 : 200;
   const photos = propertyPhotos[activeVilla] || [];
   const coverPhoto = photos.find((p) => p.is_cover && !p.section_id) || null;
@@ -105,7 +127,8 @@ export default function AdminContent() {
 
   useEffect(() => {
     fetchPropertyPhotos(activeVilla);
-  }, [activeVilla, fetchPropertyPhotos]);
+    fetchDatePricing(activeVilla);
+  }, [activeVilla, fetchPropertyPhotos, fetchDatePricing]);
 
   useEffect(() => {
     setSelectedGallery(new Set());
@@ -373,6 +396,398 @@ export default function AdminContent() {
             {VILLA_LABELS[id]}
           </button>
         ))}
+      </div>
+
+      {/* Calendar Management Section */}
+      <div className="card" style={{ padding: "28px", marginBottom: "20px" }}>
+        <h3
+          style={{
+            fontSize: "18px",
+            marginBottom: "20px",
+            display: "flex",
+            alignItems: "center",
+            gap: "8px",
+            borderBottom: "1px solid var(--gray-200)",
+            paddingBottom: "12px",
+          }}
+        >
+          <Calendar size={18} style={{ color: "var(--secondary)" }} />
+          캘린더 관리
+        </h3>
+
+        <div className="flex gap-2" style={{ marginBottom: "20px" }}>
+          <button
+            className="btn btn-secondary"
+            onClick={() => { setCalendarMode("block"); setPricingRange({ start: null, end: null }); }}
+            style={{
+              padding: "8px 16px",
+              fontSize: "13px",
+              backgroundColor: calendarMode === "block" ? "var(--primary)" : "transparent",
+              color: calendarMode === "block" ? "#fff" : "var(--primary)",
+              borderColor: "var(--primary)",
+              display: "flex",
+              alignItems: "center",
+              gap: "6px",
+            }}
+          >
+            <Lock size={14} /> 날짜 블록
+          </button>
+          <button
+            className="btn btn-secondary"
+            onClick={() => { setCalendarMode("pricing"); setPricingRange({ start: null, end: null }); }}
+            style={{
+              padding: "8px 16px",
+              fontSize: "13px",
+              backgroundColor: calendarMode === "pricing" ? "var(--secondary)" : "transparent",
+              color: calendarMode === "pricing" ? "#fff" : "var(--secondary)",
+              borderColor: "var(--secondary)",
+              display: "flex",
+              alignItems: "center",
+              gap: "6px",
+            }}
+          >
+            <DollarSign size={14} /> 가격 설정
+          </button>
+        </div>
+
+        {calendarMode === "pricing" && pricingRange.start && (
+          <div
+            style={{
+              padding: "12px 16px",
+              borderRadius: "8px",
+              backgroundColor: "rgba(37, 99, 235, 0.08)",
+              border: "1px solid rgba(37, 99, 235, 0.2)",
+              marginBottom: "16px",
+              display: "flex",
+              alignItems: "center",
+              gap: "12px",
+              fontSize: "13px",
+            }}
+          >
+            <span>
+              선택 범위: <strong>{pricingRange.start}</strong>
+              {pricingRange.end ? <> ~ <strong>{pricingRange.end}</strong></> : " (종료일 선택)"}
+            </span>
+            <button
+              onClick={() => setPricingRange({ start: null, end: null })}
+              style={{
+                background: "none",
+                border: "none",
+                color: "var(--gray-500)",
+                cursor: "pointer",
+                padding: "2px",
+              }}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
+
+        {/* Month Navigation */}
+        <div className="flex align-center justify-between" style={{ marginBottom: "16px" }}>
+          <button
+            onClick={() => setCalendarDate(new Date(calendarDate.getFullYear(), calendarDate.getMonth() - 1, 1))}
+            className="btn btn-secondary"
+            style={{ padding: "4px 8px", borderRadius: "6px" }}
+          >
+            &larr;
+          </button>
+          <strong style={{ fontSize: "14.5px" }}>
+            {calendarDate.getFullYear()}년 {calendarDate.getMonth() + 1}월
+          </strong>
+          <button
+            onClick={() => setCalendarDate(new Date(calendarDate.getFullYear(), calendarDate.getMonth() + 1, 1))}
+            className="btn btn-secondary"
+            style={{ padding: "4px 8px", borderRadius: "6px" }}
+          >
+            &rarr;
+          </button>
+        </div>
+
+        {/* Weekday Headers */}
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(7, 1fr)",
+            textAlign: "center",
+            fontWeight: "bold",
+            color: "var(--gray-500)",
+            fontSize: "11px",
+            textTransform: "uppercase",
+            marginBottom: "8px",
+          }}
+        >
+          {["일", "월", "화", "수", "목", "금", "토"].map((d) => (
+            <div key={d}>{d}</div>
+          ))}
+        </div>
+
+        {/* Days Grid */}
+        {(() => {
+          const year = calendarDate.getFullYear();
+          const month = calendarDate.getMonth();
+          const firstDayIndex = new Date(year, month, 1).getDay();
+          const totalDays = new Date(year, month + 1, 0).getDate();
+          const prevMonthDays = new Date(year, month, 0).getDate();
+          const days = [];
+          for (let i = firstDayIndex - 1; i >= 0; i--) {
+            days.push({ date: new Date(year, month - 1, prevMonthDays - i), isCurrentMonth: false });
+          }
+          for (let i = 1; i <= totalDays; i++) {
+            days.push({ date: new Date(year, month, i), isCurrentMonth: true });
+          }
+          const remainingDays = 42 - days.length;
+          for (let i = 1; i <= remainingDays; i++) {
+            days.push({ date: new Date(year, month + 1, i), isCurrentMonth: false });
+          }
+
+          const villaBlocks = blockedDates[activeVilla] || [];
+          const villaPricing = datePricing[activeVilla] || [];
+          const today = new Date();
+          today.setHours(0, 0, 0, 0);
+
+          const isDateBlocked = (d) => villaBlocks.includes(d.toISOString().split("T")[0]);
+          const getPricingForDate = (d) => {
+            const ds = d.toISOString().split("T")[0];
+            return villaPricing.find((p) => ds >= p.start_date && ds <= p.end_date);
+          };
+          const isInRange = (d) => {
+            if (!pricingRange.start || !pricingRange.end) return false;
+            const ds = d.toISOString().split("T")[0];
+            return ds >= pricingRange.start && ds <= pricingRange.end;
+          };
+          const isSelectedStart = (d) => pricingRange.start === d.toISOString().split("T")[0];
+
+          const handleDayClick = (day) => {
+            const ds = day.date.toISOString().split("T")[0];
+            if (day.date < today) return;
+
+            if (calendarMode === "block") {
+              toggleDateBlock(activeVilla, ds);
+            } else {
+              if (!pricingRange.start || (pricingRange.start && pricingRange.end)) {
+                setPricingRange({ start: ds, end: null });
+              } else {
+                const s = pricingRange.start;
+                const e = ds > s ? ds : s;
+                const start = ds > s ? s : ds;
+                setPricingRange({ start, end: e });
+                setShowPricingModal(true);
+              }
+            }
+          };
+
+          return (
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: "4px", textAlign: "center" }}>
+              {days.map((day, idx) => {
+                const blocked = isDateBlocked(day.date);
+                const pricing = getPricingForDate(day.date);
+                const inRange = isInRange(day.date);
+                const selStart = isSelectedStart(day.date);
+                const past = day.date < today;
+
+                let bg = "transparent";
+                let color = "var(--neutral-dark)";
+                let fontWeight = "normal";
+
+                if (!day.isCurrentMonth) {
+                  color = "var(--gray-300)";
+                } else if (blocked) {
+                  bg = "var(--primary)";
+                  color = "#fff";
+                } else if (selStart) {
+                  bg = "var(--secondary)";
+                  color = "#fff";
+                  fontWeight = "700";
+                } else if (inRange) {
+                  bg = "rgba(37, 99, 235, 0.1)";
+                  color = "var(--secondary)";
+                } else if (pricing) {
+                  bg = "rgba(37, 99, 235, 0.15)";
+                  color = "var(--secondary)";
+                  fontWeight = "600";
+                }
+
+                return (
+                  <button
+                    key={idx}
+                    onClick={() => handleDayClick(day)}
+                    disabled={past}
+                    style={{
+                      height: "44px",
+                      display: "flex",
+                      flexDirection: "column",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      backgroundColor: bg,
+                      color: color,
+                      border: selStart ? "2px solid var(--secondary)" : "1px solid transparent",
+                      borderRadius: "var(--border-radius-sm)",
+                      fontSize: "13px",
+                      fontWeight,
+                      cursor: past ? "not-allowed" : "pointer",
+                      transition: "all 0.15s ease",
+                      position: "relative",
+                    }}
+                  >
+                    <span>{day.date.getDate()}</span>
+                    {pricing && day.isCurrentMonth && !blocked && (
+                      <span style={{ fontSize: "9px", lineHeight: 1, marginTop: "1px" }}>
+                        ${pricing.price_per_night}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          );
+        })()}
+
+        {/* Legend */}
+        <div
+          style={{
+            display: "flex",
+            gap: "16px",
+            marginTop: "20px",
+            fontSize: "11px",
+            color: "var(--gray-800)",
+            justifyContent: "center",
+            borderTop: "1px solid var(--gray-200)",
+            paddingTop: "12px",
+            flexWrap: "wrap",
+          }}
+        >
+          <span className="flex align-center gap-1">
+            <span style={{ width: "10px", height: "10px", backgroundColor: "var(--primary)", borderRadius: "2px" }} /> 블록됨
+          </span>
+          <span className="flex align-center gap-1">
+            <span style={{ width: "10px", height: "10px", backgroundColor: "rgba(37, 99, 235, 0.15)", border: "1px solid var(--secondary)", borderRadius: "2px" }} /> 가격 설정됨
+          </span>
+          <span className="flex align-center gap-1">
+            <span style={{ width: "10px", height: "10px", backgroundColor: "rgba(37, 99, 235, 0.1)", borderRadius: "2px" }} /> 범위 선택중
+          </span>
+        </div>
+
+        {/* Pricing Modal */}
+        {showPricingModal && (
+          <div
+            style={{
+              position: "fixed",
+              inset: 0,
+              backgroundColor: "rgba(0,0,0,0.4)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              zIndex: 9999,
+            }}
+            onClick={() => setShowPricingModal(false)}
+          >
+            <div
+              className="card"
+              style={{ padding: "28px", width: "380px", maxWidth: "90vw" }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <h3 style={{ fontSize: "16px", marginBottom: "16px" }}>가격 설정</h3>
+              <p style={{ fontSize: "13px", color: "var(--gray-500)", marginBottom: "16px" }}>
+                {pricingRange.start} ~ {pricingRange.end} 기간의 1박 요금을 설정하세요.
+              </p>
+              <div className="form-group">
+                <label>1박 요금 (USD)</label>
+                <input
+                  type="number"
+                  className="form-control"
+                  min="1"
+                  value={pricingDraft.price}
+                  onChange={(e) => setPricingDraft((p) => ({ ...p, price: e.target.value }))}
+                  placeholder="예: 250"
+                />
+              </div>
+              <div className="form-group" style={{ marginBottom: "20px" }}>
+                <label>라벨 (선택)</label>
+                <input
+                  type="text"
+                  className="form-control"
+                  value={pricingDraft.label}
+                  onChange={(e) => setPricingDraft((p) => ({ ...p, label: e.target.value }))}
+                  placeholder="예: 성수기, 연말 특가"
+                />
+              </div>
+              <div className="flex gap-2">
+                <button
+                  className="btn btn-primary"
+                  style={{ flex: 1 }}
+                  onClick={async () => {
+                    if (!pricingDraft.price) return;
+                    await addDatePricing(activeVilla, pricingRange.start, pricingRange.end, Number(pricingDraft.price), pricingDraft.label);
+                    setShowPricingModal(false);
+                    setPricingRange({ start: null, end: null });
+                    setPricingDraft({ price: "", label: "" });
+                  }}
+                >
+                  저장
+                </button>
+                <button
+                  className="btn btn-secondary"
+                  onClick={() => {
+                    setShowPricingModal(false);
+                    setPricingRange({ start: null, end: null });
+                    setPricingDraft({ price: "", label: "" });
+                  }}
+                >
+                  취소
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Pricing List */}
+        {(datePricing[activeVilla] || []).length > 0 && (
+          <div style={{ marginTop: "20px", borderTop: "1px solid var(--gray-200)", paddingTop: "16px" }}>
+            <h4 style={{ fontSize: "14px", marginBottom: "12px", color: "var(--gray-700)" }}>설정된 가격</h4>
+            <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+              {(datePricing[activeVilla] || []).map((entry) => (
+                <div
+                  key={entry.id}
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    padding: "10px 14px",
+                    borderRadius: "8px",
+                    backgroundColor: "rgba(37, 99, 235, 0.05)",
+                    border: "1px solid rgba(37, 99, 235, 0.15)",
+                    fontSize: "13px",
+                  }}
+                >
+                  <div>
+                    <strong style={{ color: "var(--secondary)" }}>${entry.price_per_night}/박</strong>
+                    <span style={{ color: "var(--gray-500)", marginLeft: "8px" }}>
+                      {entry.start_date} ~ {entry.end_date}
+                    </span>
+                    {entry.label && (
+                      <span style={{ marginLeft: "8px", fontSize: "11px", color: "var(--gray-500)" }}>
+                        ({entry.label})
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    onClick={() => removeDatePricing(activeVilla, entry.id)}
+                    style={{
+                      background: "none",
+                      border: "none",
+                      color: "var(--danger)",
+                      cursor: "pointer",
+                      padding: "4px",
+                    }}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="grid grid-cols-2 gap-4" style={{ alignItems: "start" }}>

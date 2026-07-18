@@ -47,6 +47,7 @@ export const AppProvider = ({ children }) => {
   const [villaConfigs, setVillaConfigs] = useState({});
   const [propertyPhotos, setPropertyPhotos] = useState({});
   const [propertySections, setPropertySections] = useState({});
+  const [datePricing, setDatePricing] = useState({});
   const [contactEmail, setContactEmail] = useState(
     () =>
       localStorage.getItem("sentilow_contact_email") ||
@@ -325,6 +326,49 @@ export const AppProvider = ({ children }) => {
       return [];
     }
   }, []);
+
+  const fetchDatePricing = useCallback(async (villaId) => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/properties/${villaId}/pricing`);
+      if (!response.ok) throw new Error("Failed to fetch pricing");
+      const pricing = await response.json();
+      setDatePricing((prev) => ({ ...prev, [villaId]: pricing }));
+      return pricing;
+    } catch (error) {
+      console.warn(`[fetchDatePricing] ${villaId} failed:`, error);
+      return [];
+    }
+  }, []);
+
+  const addDatePricing = useCallback(async (villaId, startDate, endDate, pricePerNight, label) => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/properties/${villaId}/pricing`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ startDate, endDate, pricePerNight, label }),
+      });
+      if (!response.ok) throw new Error("Failed to add pricing");
+      await fetchDatePricing(villaId);
+      return true;
+    } catch (error) {
+      console.error("[addDatePricing] failed:", error);
+      return false;
+    }
+  }, [fetchDatePricing]);
+
+  const removeDatePricing = useCallback(async (villaId, pricingId) => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/properties/${villaId}/pricing/${pricingId}`, {
+        method: "DELETE",
+      });
+      if (!response.ok) throw new Error("Failed to delete pricing");
+      await fetchDatePricing(villaId);
+      return true;
+    } catch (error) {
+      console.error("[removeDatePricing] failed:", error);
+      return false;
+    }
+  }, [fetchDatePricing]);
 
   const fetchAllPropertyPhotos = useCallback(async () => {
     try {
@@ -767,6 +811,10 @@ export const AppProvider = ({ children }) => {
         createPropertySection,
         removePropertySection,
         fetchBookings,
+        datePricing,
+        fetchDatePricing,
+        addDatePricing,
+        removeDatePricing,
         searchDates,
         setSearchDates,
       }}
