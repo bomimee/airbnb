@@ -9,10 +9,17 @@ import {
   Ban,
   CheckCircle,
   Info,
+  Star,
 } from "lucide-react";
 
 export default function GuestDashboard() {
-  const { currentUser, bookings, cancelBooking } = useContext(AppContext);
+  const {
+    currentUser,
+    bookings,
+    cancelBooking,
+    setSelectedVillaId,
+    setCurrentView,
+  } = useContext(AppContext);
   const [cancellingId, setCancellingId] = useState(null);
   const [successMsg, setSuccessMsg] = useState("");
 
@@ -32,6 +39,30 @@ export default function GuestDashboard() {
   const guestBookings = bookings.filter(
     (b) => b.userEmail === currentUser.email,
   );
+
+  const statusStyles = {
+    Confirmed: {
+      backgroundColor: "rgba(19, 46, 39, 0.1)",
+      color: "var(--primary)",
+    },
+    Pending: {
+      backgroundColor: "rgba(37, 99, 235, 0.1)",
+      color: "#2563EB",
+    },
+    Completed: {
+      backgroundColor: "rgba(19, 46, 39, 0.1)",
+      color: "var(--secondary)",
+    },
+    Cancelled: {
+      backgroundColor: "rgba(231, 111, 81, 0.1)",
+      color: "var(--accent)",
+    },
+  };
+
+  const goToVilla = (villaId) => {
+    setSelectedVillaId(villaId);
+    setCurrentView(`details-${villaId}`);
+  };
 
   const handleCancelClick = (bookingId) => {
     setCancellingId(bookingId);
@@ -238,6 +269,9 @@ export default function GuestDashboard() {
               >
                 {guestBookings.map((booking) => {
                   const isConfirmed = booking.status === "Confirmed";
+                  const isCompleted = booking.status === "Completed";
+                  const badgeStyle =
+                    statusStyles[booking.status] || statusStyles.Cancelled;
 
                   return (
                     <div
@@ -269,12 +303,7 @@ export default function GuestDashboard() {
                             borderRadius: "20px",
                             fontSize: "12px",
                             fontWeight: "bold",
-                            backgroundColor: isConfirmed
-                              ? "rgba(19, 46, 39, 0.1)"
-                              : "rgba(231, 111, 81, 0.1)",
-                            color: isConfirmed
-                              ? "var(--primary)"
-                              : "var(--accent)",
+                            ...badgeStyle,
                           }}
                         >
                           {booking.status}
@@ -353,7 +382,7 @@ export default function GuestDashboard() {
                       </div>
 
                       {/* Bottom actions */}
-                      {isConfirmed && (
+                      {isConfirmed ? (
                         <div
                           style={{
                             padding: "12px 20px",
@@ -377,7 +406,31 @@ export default function GuestDashboard() {
                             <Ban size={14} /> Cancel Reservation
                           </button>
                         </div>
-                      )}
+                      ) : isCompleted ? (
+                        <div
+                          style={{
+                            padding: "12px 20px",
+                            borderTop: "1px solid var(--gray-100)",
+                            display: "flex",
+                            justifyContent: "flex-end",
+                            backgroundColor: "var(--neutral-white)",
+                          }}
+                        >
+                          <button
+                            className="btn btn-secondary"
+                            onClick={() => goToVilla(booking.villaId)}
+                            style={{
+                              padding: "8px 16px",
+                              fontSize: "12px",
+                              display: "flex",
+                              alignItems: "center",
+                              gap: "6px",
+                            }}
+                          >
+                            <Star size={14} /> Write a Review
+                          </button>
+                        </div>
+                      ) : null}
                     </div>
                   );
                 })}

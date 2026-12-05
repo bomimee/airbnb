@@ -1,6 +1,6 @@
 import React, { useState, useContext } from "react";
 import { AppContext } from "../context/AppContextStore";
-import { X, Lock, Mail, User, ShieldCheck } from "lucide-react";
+import { X } from "lucide-react";
 
 export default function AuthModal({ isOpen, onClose }) {
   const { login, register } = useContext(AppContext);
@@ -126,32 +126,59 @@ export default function AuthModal({ isOpen, onClose }) {
               />
             </label>
           )}
+          <div
+            style={{
+              display: "grid",
+              gridTemplateRows: "auto auto",
+              gap: "12px",
+            }}
+          >
+            <label
+              style={{
+                display: "grid",
+                gridTemplateColumns: "80px 1fr",
+                alignItems: "center",
+                fontSize: "13px",
+                color: "var(--gray-700)",
+              }}
+            >
+              <span>Email</span>
+              <input
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                className="input"
+                placeholder="you@example.com"
+                style={{
+                  padding: "12px",
+                }}
+                required
+              />
+            </label>
 
-          <label style={{ fontSize: "13px", color: "var(--gray-700)" }}>
-            Email
-            <input
-              type="email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              className="input"
-              placeholder="you@example.com"
-              style={{ marginTop: "8px" }}
-              required
-            />
-          </label>
-
-          <label style={{ fontSize: "13px", color: "var(--gray-700)" }}>
-            Password
-            <input
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              className="input"
-              placeholder="Password"
-              style={{ marginTop: "8px" }}
-              required
-            />
-          </label>
+            <label
+              style={{
+                display: "grid",
+                gridTemplateColumns: "80px 1fr",
+                alignItems: "center",
+                fontSize: "13px",
+                color: "var(--gray-700)",
+              }}
+            >
+              <span>Password</span>
+              <input
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                className="input"
+                placeholder="Password"
+                style={{
+                  padding: "12px",
+                }}
+                required
+              />
+            </label>
+          </div>
 
           {error && (
             <div
@@ -193,22 +220,13 @@ export default function AuthModal({ isOpen, onClose }) {
 
           <button
             type="button"
-            className="btn btn-tertiary"
+            className="btn btn-text"
             onClick={() => setMode(mode === "login" ? "register" : "login")}
             style={{ padding: "10px", fontSize: "14px" }}
           >
             {mode === "login"
               ? "Create an account"
               : "Already have an account? Sign in"}
-          </button>
-
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={onClose}
-            style={{ padding: "10px", fontSize: "14px" }}
-          >
-            Cancel
           </button>
         </form>
       </div>

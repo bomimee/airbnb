@@ -19,6 +19,8 @@ export default function BookingEngine({ onOpenAuth }) {
     setCurrentReservation,
     currentUser,
     villaConfigs,
+    datePricing,
+    fetchDatePricing,
     searchDates,
     setSearchDates,
   } = useContext(AppContext);
@@ -95,6 +97,10 @@ export default function BookingEngine({ onOpenAuth }) {
     });
   }, [selectedInDate, selectedOutDate, guests, setSearchDates]);
 
+  useEffect(() => {
+    void fetchDatePricing(selectedVillaId);
+  }, [selectedVillaId, fetchDatePricing]);
+
   // Price calculations
   const calculateNights = () => {
     if (!selectedInDate || !selectedOutDate) return 0;
@@ -102,11 +108,32 @@ export default function BookingEngine({ onOpenAuth }) {
     return Math.ceil(timeDiff / (1000 * 3600 * 24));
   };
 
+  const villaPricing = datePricing[selectedVillaId] || [];
+  const getNightlyRate = (date) => {
+    const dateStr = date.toISOString().split("T")[0];
+    const rule = villaPricing.find(
+      (p) => dateStr >= p.start_date && dateStr <= p.end_date,
+    );
+    return rule ? Number(rule.price_per_night) : basePrice;
+  };
+
   const nights = calculateNights();
-  const accommodationTotal = nights * basePrice;
+  const accommodationTotal = (() => {
+    if (!selectedInDate || nights <= 0) return 0;
+    let total = 0;
+    for (let i = 0; i < nights; i++) {
+      const day = new Date(selectedInDate);
+      day.setDate(selectedInDate.getDate() + i);
+      total += getNightlyRate(day);
+    }
+    return total;
+  })();
   const cleaningFee = nights > 0 ? 50 : 0;
   const serviceTax = Math.round(accommodationTotal * 0.12);
   const grandTotal = accommodationTotal + cleaningFee + serviceTax;
+  const usesSpecialPricing = nights > 0 && villaPricing.some(
+    (p) => checkIn <= p.end_date && checkOut >= p.start_date,
+  );
 
   // Navigation Months
   const handlePrevMonth = () => {
@@ -652,10 +679,25 @@ export default function BookingEngine({ onOpenAuth }) {
 
                 <div className="flex justify-between">
                   <span>
-                    ${basePrice} x {nights} nights
+                    {usesSpecialPricing
+                      ? "Stay total (seasonal rates)"
+                      : `$${basePrice} x ${nights} nights`}
                   </span>
                   <span>${accommodationTotal}</span>
                 </div>
+
+                {usesSpecialPricing && (
+                  <div
+                    style={{
+                      fontSize: "12px",
+                      color: "var(--gray-500)",
+                      fontStyle: "italic",
+                    }}
+                  >
+                    Special seasonal pricing applies to some nights of your
+                    stay.
+                  </div>
+                )}
 
                 <div className="flex justify-between">
                   <span>Cleaning fee</span>

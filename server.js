@@ -15,26 +15,41 @@ import {
   getAllBookings,
   isBookingConflict,
   createBooking,
-  cancelBooking,
+  cancelBookingForHost,
+  cancelPendingBooking,
+  getBookingById,
+  getPendingBooking,
+  clearPendingBookings,
+  markBookingFailed,
+  markBookingRefunded,
+  completePastBookings,
+  getPaymentByBookingId,
+  updatePaymentProviderReference,
   getAllBlockedDates,
   toggleBlockedDate,
   createPropertyTables,
   getPropertyByVillaId,
-  upsertProperty,
   getPropertyPhotos,
   addPropertyPhoto,
   deletePropertyPhoto,
   reorderPropertyPhotos,
+  setPropertyCover,
   getPropertySections,
   createPropertySection,
   deletePropertySection,
+  reorderPropertySections,
   addSectionPhoto,
   deleteSectionPhoto,
   migrateVillaConfigsToNewTables,
   getDatePricingByVillaId,
-  getAllDatePricing,
   upsertDatePricing,
   deleteDatePricing,
+  findDatePricingOverlap,
+  getVillaReviews,
+  hasCompletedBooking,
+  createVillaReview,
+  updateVillaReview,
+  deleteVillaReview,
 } from "./db.js";
 import {
   createPayment,
@@ -87,9 +102,111 @@ const authenticate = async (req, res, next) => {
     }
     req.user = user;
     next();
-  } catch (error) {
+  } catch {
     return res.status(401).json({ error: "Invalid or expired token" });
   }
+};
+
+const requireRole = (...roles) => (req, res, next) => {
+  if (!req.user || !roles.includes(req.user.role)) {
+    return res.status(403).json({ error: "Host access required" });
+  }
+  next();
+};
+
+const CLEANING_FEE = 50;
+const TAX_RATE = 0.12;
+
+const calculateStayTotal = async (villaId, checkInDate, checkOutDate) => {
+  const property = await getPropertyByVillaId(villaId);
+  if (!property) {
+    throw Object.assign(new Error("Property not found"), { status: 404 });
+  }
+  const basePrice = Number(property.price_per_night) || 0;
+  const pricing = await getDatePricingByVillaId(villaId);
+
+  const checkIn = new Date(`${checkInDate}T00:00:00`);
+  const checkOut = new Date(`${checkOutDate}T00:00:00`);
+  const nights = Math.max(
+    1,
+    Math.round((checkOut.getTime() - checkIn.getTime()) / (1000 * 60 * 60 * 24)),
+  );
+
+  let nightlyTotal = 0;
+  for (let i = 0; i < nights; i++) {
+    const day = new Date(checkIn.getTime() + i * (1000 * 60 * 60 * 24));
+    const dayStr = day.toISOString().slice(0, 10);
+    const rule = pricing.find(
+      (p) => dayStr >= p.start_date && dayStr <= p.end_date,
+    );
+    nightlyTotal += rule ? Number(rule.price_per_night) : basePrice;
+  }
+
+  const cleaningFee = nights > 0 ? CLEANING_FEE : 0;
+  const serviceTax = Math.round(nightlyTotal * TAX_RATE);
+  return {
+    nights,
+    nightlyTotal,
+    cleaningFee,
+    serviceTax,
+    totalAmount: nightlyTotal + cleaningFee + serviceTax,
+  };
+};
+
+const assertDatesValid = (checkInDate, checkOutDate) => {
+  const checkIn = new Date(`${checkInDate}T00:00:00`);
+  const checkOut = new Date(`${checkOutDate}T00:00:00`);
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  if (
+    !checkInDate ||
+    !checkOutDate ||
+    Number.isNaN(checkIn.getTime()) ||
+    Number.isNaN(checkOut.getTime())
+  ) {
+    throw Object.assign(new Error("Invalid dates"), { status: 400 });
+  }
+  if (checkIn < today) {
+    throw Object.assign(new Error("Check-in date cannot be in the past"), { status: 400 });
+  }
+  if (checkOut <= checkIn) {
+    throw Object.assign(new Error("Check-out date must be after check-in date"), { status: 400 });
+  }
+};
+
+const computeRefundPolicy = (booking) => {
+  const checkIn = new Date(`${booking.check_in_date}T00:00:00`);
+  const daysUntil = Math.ceil(
+    (checkIn.getTime() - Date.now()) / (1000 * 60 * 60 * 24),
+  );
+  if (daysUntil > 7) {
+    return { refundAmount: Number(booking.total_amount), refundRate: 1 };
+  }
+  if (daysUntil >= 2) {
+    return {
+      refundAmount: Math.round(Number(booking.total_amount) * 0.5),
+      refundRate: 0.5,
+    };
+  }
+  return { refundAmount: 0, refundRate: 0 };
+};
+
+const refundPaidBooking = async (payment, refundAmount) => {
+  if (!stripe || !payment || !payment.provider_reference || refundAmount <= 0) {
+    return null;
+  }
+  const ref = payment.provider_reference;
+  const paymentIntentId =
+    ref.startsWith("cs_") ? (await stripe.checkout.sessions.retrieve(ref)).payment_intent
+    : ref.startsWith("pi_") ? ref
+    : null;
+  if (!paymentIntentId) {
+    return null;
+  }
+  return stripe.refunds.create({
+    payment_intent: paymentIntentId,
+    amount: Math.round(refundAmount * 100),
+  });
 };
 
 app.get("/api/health", (req, res) => {
@@ -245,7 +362,7 @@ app.get("/api/villa-configs", async (req, res) => {
   }
 });
 
-app.put("/api/villa-configs", async (req, res) => {
+app.put("/api/villa-configs", authenticate, requireRole("host", "admin"), async (req, res) => {
   const { configs } = req.body;
   if (!configs || typeof configs !== "object") {
     return res.status(400).json({ error: "Invalid config payload" });
@@ -307,7 +424,7 @@ app.get("/api/properties/:villaId/photos", async (req, res) => {
   }
 });
 
-app.post("/api/properties/:villaId/photos", async (req, res) => {
+app.post("/api/properties/:villaId/photos", authenticate, requireRole("host", "admin"), async (req, res) => {
   try {
     const property = await getPropertyByVillaId(req.params.villaId);
     if (!property) {
@@ -330,7 +447,7 @@ app.post("/api/properties/:villaId/photos", async (req, res) => {
   }
 });
 
-app.delete("/api/properties/:villaId/photos/:photoId", async (req, res) => {
+app.delete("/api/properties/:villaId/photos/:photoId", authenticate, requireRole("host", "admin"), async (req, res) => {
   try {
     const photo = await deletePropertyPhoto(parseInt(req.params.photoId));
     if (!photo) {
@@ -343,7 +460,24 @@ app.delete("/api/properties/:villaId/photos/:photoId", async (req, res) => {
   }
 });
 
-app.put("/api/properties/:villaId/photos/reorder", async (req, res) => {
+app.post("/api/properties/:villaId/photos/:photoId/set-cover", authenticate, requireRole("host", "admin"), async (req, res) => {
+  try {
+    const property = await getPropertyByVillaId(req.params.villaId);
+    if (!property) {
+      return res.status(404).json({ error: "Property not found" });
+    }
+    const photo = await setPropertyCover(property.id, parseInt(req.params.photoId));
+    if (!photo) {
+      return res.status(404).json({ error: "Photo not found" });
+    }
+    res.json({ success: true, photo });
+  } catch (error) {
+    console.error("[POST .../set-cover] FAILED:", error.message);
+    res.status(500).json({ error: "Failed to set cover photo" });
+  }
+});
+
+app.put("/api/properties/:villaId/photos/reorder", authenticate, requireRole("host", "admin"), async (req, res) => {
   try {
     const { photo_ids } = req.body;
     if (!Array.isArray(photo_ids)) {
@@ -371,7 +505,7 @@ app.get("/api/properties/:villaId/sections", async (req, res) => {
   }
 });
 
-app.post("/api/properties/:villaId/sections", async (req, res) => {
+app.post("/api/properties/:villaId/sections", authenticate, requireRole("host", "admin"), async (req, res) => {
   try {
     const property = await getPropertyByVillaId(req.params.villaId);
     if (!property) {
@@ -393,7 +527,7 @@ app.post("/api/properties/:villaId/sections", async (req, res) => {
   }
 });
 
-app.delete("/api/properties/:villaId/sections/:sectionId", async (req, res) => {
+app.delete("/api/properties/:villaId/sections/:sectionId", authenticate, requireRole("host", "admin"), async (req, res) => {
   try {
     const section = await deletePropertySection(parseInt(req.params.sectionId));
     if (!section) {
@@ -406,7 +540,21 @@ app.delete("/api/properties/:villaId/sections/:sectionId", async (req, res) => {
   }
 });
 
-app.post("/api/properties/:villaId/sections/:sectionId/photos", async (req, res) => {
+app.put("/api/properties/:villaId/sections/reorder", authenticate, requireRole("host", "admin"), async (req, res) => {
+  try {
+    const { section_ids } = req.body;
+    if (!Array.isArray(section_ids)) {
+      return res.status(400).json({ error: "section_ids array is required" });
+    }
+    await reorderPropertySections(section_ids);
+    res.json({ success: true });
+  } catch (error) {
+    console.error("[PUT /api/properties/:villaId/sections/reorder] FAILED:", error.message);
+    res.status(500).json({ error: "Failed to reorder sections" });
+  }
+});
+
+app.post("/api/properties/:villaId/sections/:sectionId/photos", authenticate, requireRole("host", "admin"), async (req, res) => {
   try {
     const property = await getPropertyByVillaId(req.params.villaId);
     if (!property) {
@@ -428,7 +576,7 @@ app.post("/api/properties/:villaId/sections/:sectionId/photos", async (req, res)
   }
 });
 
-app.delete("/api/properties/:villaId/sections/:sectionId/photos/:photoId", async (req, res) => {
+app.delete("/api/properties/:villaId/sections/:sectionId/photos/:photoId", authenticate, requireRole("host", "admin"), async (req, res) => {
   try {
     const photo = await deleteSectionPhoto(parseInt(req.params.photoId));
     if (!photo) {
@@ -441,7 +589,7 @@ app.delete("/api/properties/:villaId/sections/:sectionId/photos/:photoId", async
   }
 });
 
-app.post("/api/admin/migrate", async (req, res) => {
+app.post("/api/admin/migrate", authenticate, requireRole("admin"), async (req, res) => {
   try {
     const result = await migrateVillaConfigsToNewTables();
     res.json(result);
@@ -528,6 +676,16 @@ app.post("/api/properties/:villaId/pricing", authenticate, async (req, res) => {
     return res.status(400).json({ error: "Missing startDate, endDate, or pricePerNight" });
   }
   try {
+    const overlap = await findDatePricingOverlap(
+      req.params.villaId,
+      startDate,
+      endDate,
+    );
+    if (overlap) {
+      return res.status(409).json({
+        error: `Selected range overlaps existing pricing (${overlap.start_date} ~ ${overlap.end_date} @ $${overlap.price_per_night})`,
+      });
+    }
     const entry = await upsertDatePricing({
       villaId: req.params.villaId,
       startDate,
@@ -562,22 +720,15 @@ app.post("/api/bookings", authenticate, async (req, res) => {
     checkInDate,
     checkOutDate,
     guests,
-    pricePerNight,
-    totalAmount,
   } = req.body;
 
-  if (
-    !villaId ||
-    !checkInDate ||
-    !checkOutDate ||
-    !guests ||
-    !pricePerNight ||
-    !totalAmount
-  ) {
+  if (!villaId || !checkInDate || !checkOutDate) {
     return res.status(400).json({ error: "Missing booking information" });
   }
 
   try {
+    assertDatesValid(checkInDate, checkOutDate);
+
     const conflict = await isBookingConflict(
       villaId,
       checkInDate,
@@ -589,28 +740,24 @@ app.post("/api/bookings", authenticate, async (req, res) => {
         .json({ error: "Selected dates are no longer available" });
     }
 
-    const checkIn = new Date(checkInDate);
-    const checkOut = new Date(checkOutDate);
-    const nights = Math.max(
-      1,
-      Math.ceil(
-        (checkOut.getTime() - checkIn.getTime()) / (1000 * 60 * 60 * 24),
-      ),
-    );
+    const total = await calculateStayTotal(villaId, checkInDate, checkOutDate);
 
     const booking = await createBooking({
       villaId,
       guestId: req.user.id,
       checkInDate,
       checkOutDate,
-      guests,
-      nights,
-      pricePerNight,
-      totalAmount,
+      guests: guests || 1,
+      nights: total.nights,
+      pricePerNight: Math.round(total.nightlyTotal / total.nights),
+      totalAmount: total.totalAmount,
     });
 
-    res.status(201).json({ booking });
+    res.status(201).json({ booking, priceBreakdown: total });
   } catch (error) {
+    if (error.status) {
+      return res.status(error.status).json({ error: error.message });
+    }
     console.error("Failed to create booking:", error);
     res.status(500).json({ error: "Failed to create booking" });
   }
@@ -628,26 +775,48 @@ app.post(
       checkInDate,
       checkOutDate,
       guests,
-      nights,
-      pricePerNight,
-      totalAmount,
       currency,
     } = req.body;
-    if (!villaId || !checkInDate || !checkOutDate || !totalAmount) {
+    if (!villaId || !checkInDate || !checkOutDate) {
       return res.status(400).json({ error: "Missing booking/payment fields" });
     }
 
     try {
-      // Create booking record pending payment
-      const booking = await createBooking({
+      assertDatesValid(checkInDate, checkOutDate);
+
+      const conflict = await isBookingConflict(villaId, checkInDate, checkOutDate);
+      if (conflict) {
+        return res
+          .status(409)
+          .json({ error: "Selected dates are no longer available" });
+      }
+
+      const total = await calculateStayTotal(villaId, checkInDate, checkOutDate);
+
+      // Reuse an existing pending booking for the same stay instead of
+      // creating duplicates on retry, then clear older pending ones.
+      let booking = await getPendingBooking(
+        req.user.id,
+        villaId,
+        checkInDate,
+        checkOutDate,
+      );
+      if (booking) {
+        await cancelPendingBooking(booking.id);
+      }
+      await clearPendingBookings(req.user.id, villaId);
+
+      booking = await createBooking({
         villaId,
         guestId: req.user.id,
         checkInDate,
         checkOutDate,
-        guests,
-        nights: nights || 1,
-        pricePerNight: pricePerNight || totalAmount / Math.max(1, nights || 1),
-        totalAmount,
+        guests: guests || 1,
+        nights: total.nights,
+        pricePerNight: Math.round(total.nightlyTotal / total.nights),
+        totalAmount: total.totalAmount,
+        paymentStatus: "pending",
+        bookingStatus: "pending",
       });
 
       const session = await stripe.checkout.sessions.create({
@@ -658,7 +827,7 @@ app.post(
             price_data: {
               currency: (currency || "usd").toLowerCase(),
               product_data: { name: `Booking ${booking.booking_number}` },
-              unit_amount: Math.round(Number(totalAmount) * 100),
+              unit_amount: Math.round(Number(total.totalAmount) * 100),
             },
             quantity: 1,
           },
@@ -673,13 +842,16 @@ app.post(
         bookingId: booking.id,
         provider: "stripe",
         provider_reference: session.id,
-        amount: totalAmount,
+        amount: total.totalAmount,
         currency: currency || "USD",
         status: "pending",
       });
 
       res.json({ url: session.url });
     } catch (error) {
+      if (error.status) {
+        return res.status(error.status).json({ error: error.message });
+      }
       console.error("Failed to create checkout session:", error);
       res.status(500).json({ error: "Failed to create checkout session" });
     }
@@ -698,30 +870,50 @@ app.post(
       checkInDate,
       checkOutDate,
       guests,
-      nights,
-      pricePerNight,
-      totalAmount,
       currency,
     } = req.body;
-    if (!villaId || !checkInDate || !checkOutDate || !totalAmount) {
+    if (!villaId || !checkInDate || !checkOutDate) {
       return res.status(400).json({ error: "Missing booking/payment fields" });
     }
 
     try {
-      // Create booking record pending payment
-      const booking = await createBooking({
+      assertDatesValid(checkInDate, checkOutDate);
+
+      const conflict = await isBookingConflict(villaId, checkInDate, checkOutDate);
+      if (conflict) {
+        return res
+          .status(409)
+          .json({ error: "Selected dates are no longer available" });
+      }
+
+      const total = await calculateStayTotal(villaId, checkInDate, checkOutDate);
+
+      let booking = await getPendingBooking(
+        req.user.id,
+        villaId,
+        checkInDate,
+        checkOutDate,
+      );
+      if (booking) {
+        await cancelPendingBooking(booking.id);
+      }
+      await clearPendingBookings(req.user.id, villaId);
+
+      booking = await createBooking({
         villaId,
         guestId: req.user.id,
         checkInDate,
         checkOutDate,
-        guests,
-        nights: nights || 1,
-        pricePerNight: pricePerNight || totalAmount / Math.max(1, nights || 1),
-        totalAmount,
+        guests: guests || 1,
+        nights: total.nights,
+        pricePerNight: Math.round(total.nightlyTotal / total.nights),
+        totalAmount: total.totalAmount,
+        paymentStatus: "pending",
+        bookingStatus: "pending",
       });
 
       const paymentIntent = await stripe.paymentIntents.create({
-        amount: Math.round(Number(totalAmount) * 100),
+        amount: Math.round(Number(total.totalAmount) * 100),
         currency: (currency || "usd").toLowerCase(),
         automatic_payment_methods: { enabled: true },
         metadata: { booking_id: String(booking.id) },
@@ -732,7 +924,7 @@ app.post(
         bookingId: booking.id,
         provider: "stripe",
         provider_reference: paymentIntent.id,
-        amount: totalAmount,
+        amount: total.totalAmount,
         currency: currency || "USD",
         status: "pending",
       });
@@ -740,8 +932,12 @@ app.post(
       res.json({
         clientSecret: paymentIntent.client_secret,
         bookingId: booking.id,
+        priceBreakdown: total,
       });
     } catch (error) {
+      if (error.status) {
+        return res.status(error.status).json({ error: error.message });
+      }
       console.error("Failed to create payment intent:", error);
       res.status(500).json({ error: "Failed to create payment intent" });
     }
@@ -778,28 +974,63 @@ app.post(
       ) {
         const obj = event.data.object;
         const providerRef = obj.id;
-        const payment = await getPaymentByProviderReference(providerRef);
+        let payment = await getPaymentByProviderReference(providerRef);
+        const bookingIdFromMetadata = obj.metadata?.booking_id;
 
         if (payment) {
           await updatePaymentStatus(payment.id, "succeeded");
           if (payment.booking_id) {
             await markBookingPaid(payment.booking_id);
           }
+        } else if (bookingIdFromMetadata) {
+          // Checkout sessions emit payment_intent.succeeded too, whose id
+          // differs from the stored session reference. Fall back to metadata.
+          const booking = await getBookingById(bookingIdFromMetadata);
+          if (booking) {
+            const paymentByBooking = await getPaymentByBookingId(booking.id);
+            if (paymentByBooking) {
+              await updatePaymentProviderReference(paymentByBooking.id, providerRef);
+              await updatePaymentStatus(paymentByBooking.id, "succeeded");
+              await markBookingPaid(booking.id);
+            } else {
+              await createPayment({
+                bookingId: booking.id,
+                provider: "stripe",
+                provider_reference: providerRef,
+                amount:
+                  ((obj.amount_total || obj.amount) || 0) / 100,
+                status: "succeeded",
+              });
+              await markBookingPaid(booking.id);
+            }
+          }
         } else {
-          const bookingId = obj.metadata?.booking_id;
-          if (bookingId) {
-            await createPayment({
-              bookingId,
-              provider: "stripe",
-              provider_reference: providerRef,
-              amount: ((obj.amount_total || obj.amount) || 0) / 100,
-              status: "succeeded",
-            });
-            await markBookingPaid(bookingId);
-          } else {
-            console.log(
-              "Stripe webhook completed without booking metadata; skipping booking update.",
-            );
+          console.log(
+            "Stripe webhook completed without booking metadata; skipping booking update.",
+          );
+        }
+      } else if (event.type === "payment_intent.payment_failed") {
+        const obj = event.data.object;
+        const bookingId = obj.metadata?.booking_id;
+        if (bookingId) {
+          const booking = await getBookingById(bookingId);
+          if (booking && booking.booking_status === "pending") {
+            await markBookingFailed(bookingId);
+            const paymentByBooking = await getPaymentByBookingId(bookingId);
+            if (paymentByBooking) {
+              await updatePaymentStatus(paymentByBooking.id, "failed");
+            }
+            console.log(`Payment failed for booking ${bookingId}; booking cancelled`);
+          }
+        }
+      } else if (event.type === "checkout.session.expired") {
+        const obj = event.data.object;
+        const bookingId = obj.metadata?.booking_id;
+        if (bookingId) {
+          const booking = await getBookingById(bookingId);
+          if (booking && booking.booking_status === "pending") {
+            await cancelPendingBooking(bookingId);
+            console.log(`Checkout expired for booking ${bookingId}; pending booking cancelled`);
           }
         }
       }
@@ -818,13 +1049,43 @@ app.post("/api/bookings/:id/cancel", authenticate, async (req, res) => {
   }
 
   try {
-    const booking = await cancelBooking(bookingId, req.user.id);
+    const booking = await getBookingById(bookingId);
     if (!booking) {
-      return res
-        .status(404)
-        .json({ error: "Booking not found or cannot be cancelled" });
+      return res.status(404).json({ error: "Booking not found" });
     }
-    res.json({ booking });
+
+    const isHostOrAdmin = ["host", "admin"].includes(req.user.role);
+    const isOwner = Number(booking.guest_id) === req.user.id;
+    if (!isOwner && !isHostOrAdmin) {
+      return res.status(403).json({ error: "Not authorized to cancel this booking" });
+    }
+
+    if (booking.booking_status === "cancelled") {
+      return res.status(400).json({ error: "Booking is already cancelled" });
+    }
+    if (booking.booking_status === "completed") {
+      return res.status(400).json({ error: "Completed bookings cannot be cancelled" });
+    }
+
+    let refundAmount = 0;
+    let refundRate = 0;
+
+    if (booking.booking_status === "pending") {
+      await cancelPendingBooking(booking.id);
+    } else if (booking.payment_status === "paid") {
+      const policy = computeRefundPolicy(booking);
+      refundAmount = policy.refundAmount;
+      refundRate = policy.refundRate;
+      const payment = await getPaymentByBookingId(booking.id);
+      await refundPaidBooking(payment, refundAmount);
+      await markBookingRefunded(booking.id);
+      await cancelBookingForHost(booking.id);
+    } else {
+      await cancelBookingForHost(booking.id);
+    }
+
+    const updated = await getBookingById(booking.id);
+    res.json({ booking: updated, refundAmount, refundRate });
   } catch (error) {
     console.error("Failed to cancel booking:", error);
     res.status(500).json({ error: "Failed to cancel booking" });
@@ -852,6 +1113,79 @@ app.get("/api/properties/:villaId/availability", async (req, res) => {
   }
 });
 
+app.get("/api/properties/:villaId/reviews", async (req, res) => {
+  try {
+    const reviews = await getVillaReviews(req.params.villaId);
+    res.json({ reviews });
+  } catch (error) {
+    console.error("Failed to fetch reviews:", error);
+    res.status(500).json({ error: "Failed to fetch reviews" });
+  }
+});
+
+app.post("/api/properties/:villaId/reviews", authenticate, async (req, res) => {
+  const { rating, comment } = req.body;
+  if (!rating || rating < 1 || rating > 5 || !comment || !comment.trim()) {
+    return res.status(400).json({ error: "Valid rating (1-5) and comment are required" });
+  }
+  try {
+    const stayed = await hasCompletedBooking(req.params.villaId, req.user.id);
+    if (!stayed) {
+      return res.status(403).json({ error: "Only guests who completed a stay can review" });
+    }
+    const review = await createVillaReview({
+      villaId: req.params.villaId,
+      guestId: req.user.id,
+      guestName: req.user.name,
+      rating: Number(rating),
+      comment: comment.trim(),
+    });
+    res.status(201).json({ review });
+  } catch (error) {
+    console.error("Failed to create review:", error);
+    res.status(500).json({ error: "Failed to create review" });
+  }
+});
+
+app.put("/api/reviews/:reviewId", authenticate, async (req, res) => {
+  const { rating, comment } = req.body;
+  if (!rating || rating < 1 || rating > 5 || !comment || !comment.trim()) {
+    return res.status(400).json({ error: "Valid rating (1-5) and comment are required" });
+  }
+  try {
+    const review = await updateVillaReview(
+      parseInt(req.params.reviewId),
+      req.user.id,
+      { rating: Number(rating), comment: comment.trim() },
+    );
+    if (!review) {
+      return res.status(404).json({ error: "Review not found or not yours to edit" });
+    }
+    res.json({ review });
+  } catch (error) {
+    console.error("Failed to update review:", error);
+    res.status(500).json({ error: "Failed to update review" });
+  }
+});
+
+app.delete("/api/reviews/:reviewId", authenticate, async (req, res) => {
+  try {
+    const review = await deleteVillaReview(
+      parseInt(req.params.reviewId),
+      req.user.id,
+    );
+    if (!review) {
+      return res.status(404).json({ error: "Review not found or not yours to delete" });
+    }
+    res.json({ success: true });
+  } catch (error) {
+    console.error("Failed to delete review:", error);
+    res.status(500).json({ error: "Failed to delete review" });
+  }
+});
+
+// Express error middleware requires the 4-arity signature; _next is intentionally unused.
+// eslint-disable-next-line no-unused-vars
 app.use((err, req, res, _next) => {
   console.error("Unhandled error:", err);
   res.status(500).json({ error: err.message || "Internal server error" });
@@ -862,6 +1196,10 @@ app.listen(PORT, async () => {
     await createTables();
     await createPropertyTables();
     await migrateVillaConfigsToNewTables();
+    const completed = await completePastBookings();
+    if (completed > 0) {
+      console.log(`[Bookings] ${completed} past bookings marked as completed`);
+    }
     console.log(`Server listening on http://localhost:${PORT}`);
   } catch (error) {
     console.error("Failed to initialize database:", error);

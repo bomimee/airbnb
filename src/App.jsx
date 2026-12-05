@@ -21,7 +21,7 @@ function AppContent() {
         return <Home onOpenAuth={() => setAuthOpen(true)} />;
       case "details-sunrise":
       case "details-sunset":
-        return <VillaDetails />;
+        return <VillaDetails onOpenAuth={() => setAuthOpen(true)} />;
       case "booking-sunrise":
       case "booking-sunset":
         return <BookingEngine onOpenAuth={() => setAuthOpen(true)} />;

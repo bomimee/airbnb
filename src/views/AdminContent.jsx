@@ -67,6 +67,9 @@ export default function AdminContent() {
     fetchDatePricing,
     addDatePricing,
     removeDatePricing,
+    setPropertyCover,
+    reorderPropertyPhotos,
+    reorderPropertySections,
   } = useContext(AppContext);
   const [activeVilla, setActiveVilla] = useState("sunrise");
   const [saved, setSaved] = useState(false);
@@ -257,6 +260,44 @@ export default function AdminContent() {
     e.target.value = "";
   };
 
+  const moveGalleryPhoto = async (index, direction) => {
+    const targetIndex = index + direction;
+    if (targetIndex < 0 || targetIndex >= galleryPhotos.length) return;
+
+    const reordered = [...galleryPhotos];
+    const [moved] = reordered.splice(index, 1);
+    reordered.splice(targetIndex, 0, moved);
+
+    const photoIds = reordered.map((p) => p.id);
+    try {
+      const ok = await reorderPropertyPhotos(activeVilla, photoIds);
+      if (!ok) {
+        showSaveError("갤러리 사진 정렬에 실패했습니다. 다시 시도해 주세요.");
+      }
+    } catch (error) {
+      console.error("Failed to reorder photos:", error);
+      showSaveError("갤러리 사진 정렬 중 오류가 발생했습니다.");
+    }
+  };
+
+  const makeGalleryCover = async (photoId) => {
+    try {
+      setStatusMessage("대표 사진을 변경하는 중...");
+      const ok = await setPropertyCover(activeVilla, photoId);
+      if (ok) {
+        setStatusMessage("");
+        showSaved();
+      } else {
+        setStatusMessage("");
+        showSaveError("대표 사진 변경에 실패했습니다. 다시 시도해 주세요.");
+      }
+    } catch (error) {
+      console.error("Failed to set cover:", error);
+      setStatusMessage("");
+      showSaveError("대표 사진 변경 중 오류가 발생했습니다.");
+    }
+  };
+
   const handleSpaceToggle = async (spaceOption) => {
     const exists = activeSections.find(
       (section) => section.section_key === spaceOption.id,
@@ -295,13 +336,13 @@ export default function AdminContent() {
 
     const sectionIds = reordered.map((s) => s.id);
     try {
-      const API = import.meta.env.VITE_API_BASE_URL || "http://localhost:4000";
-      await fetch(`${API}/api/properties/${activeVilla}/sections/reorder`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ section_ids: sectionIds }),
-      });
-    } catch {
+      const ok = await reorderPropertySections(activeVilla, sectionIds);
+      if (!ok) {
+        showSaveError("섹션 순서 변경에 실패했습니다. 다시 시도해 주세요.");
+      }
+    } catch (error) {
+      console.error("Failed to reorder sections:", error);
+      showSaveError("섹션 순서 변경 중 오류가 발생했습니다.");
     }
   };
 
@@ -718,10 +759,22 @@ export default function AdminContent() {
                   style={{ flex: 1 }}
                   onClick={async () => {
                     if (!pricingDraft.price) return;
-                    await addDatePricing(activeVilla, pricingRange.start, pricingRange.end, Number(pricingDraft.price), pricingDraft.label);
-                    setShowPricingModal(false);
-                    setPricingRange({ start: null, end: null });
-                    setPricingDraft({ price: "", label: "" });
+                    const result = await addDatePricing(
+                      activeVilla,
+                      pricingRange.start,
+                      pricingRange.end,
+                      Number(pricingDraft.price),
+                      pricingDraft.label,
+                    );
+                    if (result && result.ok) {
+                      setShowPricingModal(false);
+                      setPricingRange({ start: null, end: null });
+                      setPricingDraft({ price: "", label: "" });
+                    } else {
+                      showSaveError(
+                        result?.message || "가격 설정에 실패했습니다. 기간이 겹치지 않는지 확인해 주세요.",
+                      );
+                    }
                   }}
                 >
                   저장
@@ -1503,10 +1556,104 @@ export default function AdminContent() {
                           display: "flex",
                           alignItems: "center",
                           justifyContent: "center",
+                          border: "none",
+                          cursor: "pointer",
+                          zIndex: 2,
                         }}
                       >
                         <X size={12} />
                       </button>
+                      <div
+                        style={{
+                          position: "absolute",
+                          bottom: "0",
+                          left: "0",
+                          right: "0",
+                          display: "flex",
+                          gap: "4px",
+                          padding: "5px",
+                          background:
+                            "linear-gradient(to top, rgba(0,0,0,0.65), rgba(0,0,0,0))",
+                          justifyContent: "space-between",
+                          zIndex: 2,
+                        }}
+                      >
+                        <div style={{ display: "flex", gap: "4px" }}>
+                          <button
+                            type="button"
+                            title="왼쪽으로 이동"
+                            disabled={i === 0}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              moveGalleryPhoto(i, -1);
+                            }}
+                            style={{
+                              backgroundColor: "rgba(255,255,255,0.85)",
+                              border: "none",
+                              borderRadius: "6px",
+                              width: "22px",
+                              height: "22px",
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "center",
+                              cursor: i === 0 ? "not-allowed" : "pointer",
+                              opacity: i === 0 ? 0.4 : 1,
+                            }}
+                          >
+                            <ArrowUp size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            title="오른쪽으로 이동"
+                            disabled={i === galleryPhotos.length - 1}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              moveGalleryPhoto(i, 1);
+                            }}
+                            style={{
+                              backgroundColor: "rgba(255,255,255,0.85)",
+                              border: "none",
+                              borderRadius: "6px",
+                              width: "22px",
+                              height: "22px",
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "center",
+                              cursor:
+                                i === galleryPhotos.length - 1
+                                  ? "not-allowed"
+                                  : "pointer",
+                              opacity:
+                                i === galleryPhotos.length - 1 ? 0.4 : 1,
+                            }}
+                          >
+                            <ArrowDown size={12} />
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          title="이 사진을 대표 사진으로 지정"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            makeGalleryCover(photo.id);
+                          }}
+                          style={{
+                            backgroundColor: "rgba(255,255,255,0.9)",
+                            border: "none",
+                            borderRadius: "6px",
+                            padding: "2px 8px",
+                            fontSize: "11px",
+                            fontWeight: "600",
+                            color: "var(--secondary)",
+                            display: "flex",
+                            alignItems: "center",
+                            gap: "3px",
+                            cursor: "pointer",
+                          }}
+                        >
+                          <Image size={11} /> 대표
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </div>

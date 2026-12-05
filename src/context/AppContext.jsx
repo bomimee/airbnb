@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { AppContext } from "./AppContextStore";
 import { mergeVillaConfigs } from "../utils/villaHelpers";
 
@@ -9,6 +9,16 @@ const clearLegacyVillaStorage = () => {
   localStorage.removeItem("sentilow_villa_configs");
 };
 
+const mapServerReview = (r) => ({
+  id: r.id,
+  villaId: r.villa_id,
+  guestName: r.guest_name,
+  guestId: r.guest_id,
+  rating: Number(r.rating),
+  date: (r.created_at || "").slice(0, 10),
+  comment: r.comment,
+});
+
 export const AppProvider = ({ children }) => {
   const [currentView, setCurrentView] = useState("home");
   const [selectedVillaId, setSelectedVillaId] = useState(null);
@@ -16,6 +26,10 @@ export const AppProvider = ({ children }) => {
   const [authToken, setAuthToken] = useState(() =>
     localStorage.getItem("sentilow_auth_token"),
   );
+  const authTokenRef = useRef(authToken);
+  useEffect(() => {
+    authTokenRef.current = authToken;
+  }, [authToken]);
 
   const [bookings, setBookings] = useState(() => {
     const stored = localStorage.getItem("sentilow_bookings");
@@ -70,11 +84,6 @@ export const AppProvider = ({ children }) => {
     localStorage.setItem("sentilow_blocked_dates", JSON.stringify(newBlocks));
   };
 
-  const saveReviews = (newReviews) => {
-    setReviews(newReviews);
-    localStorage.setItem("sentilow_reviews", JSON.stringify(newReviews));
-  };
-
   const setToken = (token) => {
     setAuthToken(token);
     localStorage.setItem("sentilow_auth_token", token);
@@ -117,7 +126,13 @@ export const AppProvider = ({ children }) => {
           status:
             booking.booking_status === "confirmed"
               ? "Confirmed"
-              : booking.booking_status,
+              : booking.booking_status === "completed"
+                ? "Completed"
+                : booking.booking_status === "cancelled"
+                  ? "Cancelled"
+                  : booking.booking_status === "pending"
+                    ? "Pending"
+                    : booking.booking_status,
           createdAt: booking.created_at,
         }));
         saveBookings(nextBookings);
@@ -252,7 +267,10 @@ export const AppProvider = ({ children }) => {
 
       const response = await fetch(`${API_BASE_URL}/api/villa-configs`, {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(authTokenRef.current ? { Authorization: `Bearer ${authTokenRef.current}` } : {}),
+        },
         body: requestBody,
       });
       if (response.status === 413) {
@@ -344,15 +362,21 @@ export const AppProvider = ({ children }) => {
     try {
       const response = await fetch(`${API_BASE_URL}/api/properties/${villaId}/pricing`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(authTokenRef.current ? { Authorization: `Bearer ${authTokenRef.current}` } : {}),
+        },
         body: JSON.stringify({ startDate, endDate, pricePerNight, label }),
       });
-      if (!response.ok) throw new Error("Failed to add pricing");
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        return { ok: false, message: payload.error || "Failed to add pricing" };
+      }
       await fetchDatePricing(villaId);
-      return true;
+      return { ok: true };
     } catch (error) {
       console.error("[addDatePricing] failed:", error);
-      return false;
+      return { ok: false, message: error.message || "Failed to add pricing" };
     }
   }, [fetchDatePricing]);
 
@@ -360,6 +384,7 @@ export const AppProvider = ({ children }) => {
     try {
       const response = await fetch(`${API_BASE_URL}/api/properties/${villaId}/pricing/${pricingId}`, {
         method: "DELETE",
+        headers: authTokenRef.current ? { Authorization: `Bearer ${authTokenRef.current}` } : {},
       });
       if (!response.ok) throw new Error("Failed to delete pricing");
       await fetchDatePricing(villaId);
@@ -406,7 +431,10 @@ export const AppProvider = ({ children }) => {
           `${API_BASE_URL}/api/properties/${villaId}/photos`,
           {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: {
+              "Content-Type": "application/json",
+              ...(authTokenRef.current ? { Authorization: `Bearer ${authTokenRef.current}` } : {}),
+            },
             body: JSON.stringify({ image_url: imageUrl, is_cover: isCover }),
           },
         );
@@ -429,6 +457,7 @@ export const AppProvider = ({ children }) => {
           `${API_BASE_URL}/api/properties/${villaId}/photos/${photoId}`,
           {
             method: "DELETE",
+            headers: authTokenRef.current ? { Authorization: `Bearer ${authTokenRef.current}` } : {},
           },
         );
         if (!response.ok) throw new Error("Failed to delete photo");
@@ -442,13 +471,62 @@ export const AppProvider = ({ children }) => {
     [fetchPropertyPhotos],
   );
 
+  const setPropertyCover = useCallback(
+    async (villaId, photoId) => {
+      try {
+        const response = await fetch(
+          `${API_BASE_URL}/api/properties/${villaId}/photos/${photoId}/set-cover`,
+          {
+            method: "POST",
+            headers: authTokenRef.current ? { Authorization: `Bearer ${authTokenRef.current}` } : {},
+          },
+        );
+        if (!response.ok) throw new Error("Failed to set cover");
+        await fetchPropertyPhotos(villaId);
+        return true;
+      } catch (error) {
+        console.error("[setPropertyCover] failed:", error);
+        return false;
+      }
+    },
+    [fetchPropertyPhotos],
+  );
+
+  const reorderPropertyPhotos = useCallback(
+    async (villaId, photoIds) => {
+      try {
+        const response = await fetch(
+          `${API_BASE_URL}/api/properties/${villaId}/photos/reorder`,
+          {
+            method: "PUT",
+            headers: {
+              "Content-Type": "application/json",
+              ...(authTokenRef.current ? { Authorization: `Bearer ${authTokenRef.current}` } : {}),
+            },
+            body: JSON.stringify({ photo_ids: photoIds }),
+          },
+        );
+        if (!response.ok) throw new Error("Failed to reorder photos");
+        await fetchPropertyPhotos(villaId);
+        return true;
+      } catch (error) {
+        console.error("[reorderPropertyPhotos] failed:", error);
+        return false;
+      }
+    },
+    [fetchPropertyPhotos],
+  );
+
   const addSectionPhoto = useCallback(async (villaId, sectionId, imageUrl) => {
     try {
       const response = await fetch(
         `${API_BASE_URL}/api/properties/${villaId}/sections/${sectionId}/photos`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            ...(authTokenRef.current ? { Authorization: `Bearer ${authTokenRef.current}` } : {}),
+          },
           body: JSON.stringify({ image_url: imageUrl }),
         },
       );
@@ -473,7 +551,10 @@ export const AppProvider = ({ children }) => {
       try {
         const response = await fetch(
           `${API_BASE_URL}/api/properties/${villaId}/sections/${sectionId}/photos/${photoId}`,
-          { method: "DELETE" },
+          {
+            method: "DELETE",
+            headers: authTokenRef.current ? { Authorization: `Bearer ${authTokenRef.current}` } : {},
+          },
         );
         if (!response.ok) throw new Error("Failed to delete section photo");
         const secRes = await fetch(
@@ -499,7 +580,10 @@ export const AppProvider = ({ children }) => {
           `${API_BASE_URL}/api/properties/${villaId}/sections`,
           {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: {
+              "Content-Type": "application/json",
+              ...(authTokenRef.current ? { Authorization: `Bearer ${authTokenRef.current}` } : {}),
+            },
             body: JSON.stringify({
               section_key: sectionKey,
               section_name: sectionName,
@@ -528,7 +612,10 @@ export const AppProvider = ({ children }) => {
     try {
       const response = await fetch(
         `${API_BASE_URL}/api/properties/${villaId}/sections/${sectionId}`,
-        { method: "DELETE" },
+        {
+          method: "DELETE",
+          headers: authTokenRef.current ? { Authorization: `Bearer ${authTokenRef.current}` } : {},
+        },
       );
       if (!response.ok) throw new Error("Failed to delete section");
       const secRes = await fetch(
@@ -541,6 +628,34 @@ export const AppProvider = ({ children }) => {
       return true;
     } catch (error) {
       console.error("[removePropertySection] failed:", error);
+      return false;
+    }
+  }, []);
+
+  const reorderPropertySections = useCallback(async (villaId, sectionIds) => {
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/api/properties/${villaId}/sections/reorder`,
+        {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/json",
+            ...(authTokenRef.current ? { Authorization: `Bearer ${authTokenRef.current}` } : {}),
+          },
+          body: JSON.stringify({ section_ids: sectionIds }),
+        },
+      );
+      if (!response.ok) throw new Error("Failed to reorder sections");
+      const secRes = await fetch(
+        `${API_BASE_URL}/api/properties/${villaId}/sections`,
+      );
+      if (secRes.ok) {
+        const sections = await secRes.json();
+        setPropertySections((prev) => ({ ...prev, [villaId]: sections }));
+      }
+      return true;
+    } catch (error) {
+      console.error("[reorderPropertySections] failed:", error);
       return false;
     }
   }, []);
@@ -655,9 +770,6 @@ export const AppProvider = ({ children }) => {
           checkInDate: bookingData.checkIn,
           checkOutDate: bookingData.checkOut,
           guests: bookingData.guests,
-          pricePerNight:
-            bookingData.accommodationTotal / Math.max(1, bookingData.nights),
-          totalAmount: bookingData.grandTotal,
         }),
       });
       const payload = await response.json();
@@ -679,7 +791,9 @@ export const AppProvider = ({ children }) => {
         status:
           booking.booking_status === "confirmed"
             ? "Confirmed"
-            : booking.booking_status,
+            : booking.booking_status === "pending"
+              ? "Pending"
+              : booking.booking_status,
         createdAt: booking.created_at,
       };
       const updatedBookings = [nextBooking, ...bookings];
@@ -758,17 +872,96 @@ export const AppProvider = ({ children }) => {
     saveBlockedDates(newBlocks);
   };
 
-  const addReview = (villaId, guestName, rating, comment) => {
-    const newReview = {
-      id: Date.now(),
-      villaId,
-      guestName,
-      rating,
-      date: new Date().toISOString().split("T")[0],
-      comment,
-    };
-    const updatedReviews = [newReview, ...reviews];
-    saveReviews(updatedReviews);
+  const fetchReviews = useCallback(async (villaId) => {
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/api/properties/${villaId}/reviews`,
+      );
+      if (!response.ok) throw new Error("Failed to fetch reviews");
+      const payload = await response.json();
+      const serverReviews = (payload.reviews || []).map(mapServerReview);
+      setReviews((prev) => {
+        const others = prev.filter((r) => r.villaId !== villaId);
+        return [...serverReviews, ...others];
+      });
+      return serverReviews;
+    } catch (error) {
+      console.warn(`[fetchReviews] ${villaId} failed:`, error);
+      return [];
+    }
+  }, []);
+
+  const addReview = async (villaId, rating, comment) => {
+    if (!authToken || !currentUser) {
+      return { success: false, message: "Login required to write a review" };
+    }
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/api/properties/${villaId}/reviews`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({ rating, comment }),
+        },
+      );
+      const payload = await response.json();
+      if (!response.ok) {
+        return { success: false, message: payload.error || "Failed to add review" };
+      }
+      await fetchReviews(villaId);
+      return { success: true, review: mapServerReview(payload.review) };
+    } catch (error) {
+      console.error("[addReview] failed:", error);
+      return { success: false, message: "Failed to add review" };
+    }
+  };
+
+  const updateReview = async (reviewId, villaId, rating, comment) => {
+    if (!authToken) return { success: false, message: "Login required" };
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/api/reviews/${reviewId}`,
+        {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({ rating, comment }),
+        },
+      );
+      const payload = await response.json();
+      if (!response.ok) {
+        return { success: false, message: payload.error || "Failed to update review" };
+      }
+      await fetchReviews(villaId);
+      return { success: true, review: mapServerReview(payload.review) };
+    } catch (error) {
+      console.error("[updateReview] failed:", error);
+      return { success: false, message: "Failed to update review" };
+    }
+  };
+
+  const deleteReview = async (reviewId) => {
+    if (!authToken) return { success: false, message: "Login required" };
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/reviews/${reviewId}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      const payload = await response.json();
+      if (!response.ok) {
+        return { success: false, message: payload.error || "Failed to delete review" };
+      }
+      setReviews((prev) => prev.filter((r) => r.id !== reviewId));
+      return { success: true };
+    } catch (error) {
+      console.error("[deleteReview] failed:", error);
+      return { success: false, message: "Failed to delete review" };
+    }
   };
 
   return (
@@ -794,6 +987,9 @@ export const AppProvider = ({ children }) => {
         cancelBooking,
         reviews,
         addReview,
+        fetchReviews,
+        updateReview,
+        deleteReview,
         currentReservation,
         setCurrentReservation,
         villaConfigs,
@@ -806,10 +1002,13 @@ export const AppProvider = ({ children }) => {
         fetchPropertyPhotos,
         addPropertyPhoto,
         removePropertyPhoto,
+        setPropertyCover,
+        reorderPropertyPhotos,
         addSectionPhoto,
         removeSectionPhoto,
         createPropertySection,
         removePropertySection,
+        reorderPropertySections,
         fetchBookings,
         datePricing,
         fetchDatePricing,

@@ -52,12 +52,34 @@ export default function HostDashboard() {
   }
 
   // Analytics
-  const confirmedBookings = bookings.filter((b) => b.status === "Confirmed");
-  const totalEarnings = confirmedBookings.reduce(
+  const paidBookings = bookings.filter(
+    (b) => b.status === "Confirmed" || b.status === "Completed",
+  );
+  const totalEarnings = paidBookings.reduce(
     (sum, b) => sum + b.totalPrice,
     0,
   );
-  const totalBookingsCount = confirmedBookings.length;
+  const totalBookingsCount = paidBookings.length;
+  const pendingCount = bookings.filter((b) => b.status === "Pending").length;
+
+  const statusStyles = {
+    Confirmed: {
+      backgroundColor: "rgba(19, 46, 39, 0.1)",
+      color: "var(--primary)",
+    },
+    Pending: {
+      backgroundColor: "rgba(37, 99, 235, 0.1)",
+      color: "#2563EB",
+    },
+    Completed: {
+      backgroundColor: "rgba(19, 46, 39, 0.1)",
+      color: "var(--secondary)",
+    },
+    Cancelled: {
+      backgroundColor: "rgba(231, 111, 81, 0.1)",
+      color: "var(--accent)",
+    },
+  };
 
   // Custom calendar days generation
   const monthNames = [
@@ -328,10 +350,10 @@ export default function HostDashboard() {
                     color: "var(--gray-500)",
                   }}
                 >
-                  Active Bookings
+                  Paid Bookings
                 </span>
                 <strong style={{ fontSize: "32px", color: "var(--primary)" }}>
-                  {totalBookingsCount} Confirmed
+                  {totalBookingsCount}
                 </strong>
                 <span
                   style={{
@@ -341,7 +363,9 @@ export default function HostDashboard() {
                     marginTop: "4px",
                   }}
                 >
-                  Guest bookings active
+                  {pendingCount > 0
+                    ? `${pendingCount} pending payment`
+                    : "All bookings settled"}
                 </span>
               </div>
               <div
@@ -659,6 +683,8 @@ export default function HostDashboard() {
                 ) : (
                   bookings.map((booking) => {
                     const isConfirmed = booking.status === "Confirmed";
+                    const badgeStyle =
+                      statusStyles[booking.status] || statusStyles.Cancelled;
 
                     return (
                       <div
@@ -684,12 +710,7 @@ export default function HostDashboard() {
                                 borderRadius: "10px",
                                 fontSize: "10.5px",
                                 fontWeight: "bold",
-                                backgroundColor: isConfirmed
-                                  ? "rgba(19, 46, 39, 0.1)"
-                                  : "rgba(231, 111, 81, 0.1)",
-                                color: isConfirmed
-                                  ? "var(--primary)"
-                                  : "var(--accent)",
+                                ...badgeStyle,
                               }}
                             >
                               {booking.status}

@@ -1,4 +1,4 @@
-import React, { useContext, useState } from "react";
+import React, { useContext, useState, useEffect } from "react";
 import { AppContext } from "../context/AppContextStore";
 import {
   getCoverFromPhotos,
@@ -13,17 +13,25 @@ import {
   ArrowRight,
   AlertCircle,
   X,
+  Pencil,
+  Trash2,
+  Lock,
+  CalendarCheck,
 } from "lucide-react";
 
 const FALLBACK_HUES = { sunrise: 140, sunset: 200 };
 
-export default function VillaDetails() {
+export default function VillaDetails({ onOpenAuth }) {
   const {
     selectedVillaId,
     setCurrentView,
     reviews,
+    fetchReviews,
     addReview,
+    updateReview,
+    deleteReview,
     currentUser,
+    bookings,
     villaConfigs,
     propertyPhotos,
     propertySections,
@@ -31,11 +39,21 @@ export default function VillaDetails() {
   } = useContext(AppContext);
 
   // Form State for Review
-  const [reviewName, setReviewName] = useState(currentUser?.name || "");
   const [rating, setRating] = useState(5);
   const [comment, setComment] = useState("");
   const [reviewSuccess, setReviewSuccess] = useState(false);
+  const [reviewError, setReviewError] = useState("");
+  const [reviewLoading, setReviewLoading] = useState(false);
+  const [editingReviewId, setEditingReviewId] = useState(null);
+  const [editRating, setEditRating] = useState(5);
+  const [editComment, setEditComment] = useState("");
   const [showPhotoModal, setShowPhotoModal] = useState(false);
+
+  useEffect(() => {
+    if (selectedVillaId) {
+      fetchReviews(selectedVillaId);
+    }
+  }, [selectedVillaId, fetchReviews]);
 
   const config = villaConfigs[selectedVillaId] || villaConfigs.sunrise;
   if (!config) {
@@ -52,7 +70,6 @@ export default function VillaDetails() {
   const villaName = config.name;
   const photos = propertyPhotos[selectedVillaId] || [];
   const gallery = getGalleryFromPhotos(photos, fallbackHue, config);
-  const coverImg = getCoverFromPhotos(photos, fallbackHue, config);
   const amenities = config.amenities || [];
   const rawSections = propertySections[selectedVillaId] || [];
   const spaceSections = getSpaceSectionsFromPhotos(rawSections);
@@ -63,18 +80,73 @@ export default function VillaDetails() {
       ).toFixed(1)
     : "5.0";
 
-  const handleAddReview = (e) => {
+  const ratingCounts = [5, 4, 3, 2, 1].map((star) => ({
+    star,
+    count: villaReviews.filter((r) => Math.floor(r.rating) === star).length,
+  }));
+  const maxRatingCount = Math.max(1, ...ratingCounts.map((r) => r.count));
+
+  const hasCompletedStay = (bookings || []).some(
+    (b) => b.villaId === selectedVillaId && b.status === "Completed",
+  );
+  const myReview = currentUser
+    ? villaReviews.find((r) => r.guestId === currentUser.id)
+    : null;
+
+  const handleAddReview = async (e) => {
     e.preventDefault();
-    if (!reviewName || !comment) return;
+    if (!comment) return;
 
-    addReview(selectedVillaId, reviewName, rating, comment);
-    setReviewSuccess(true);
-    setComment("");
-    if (!currentUser) setReviewName("");
+    setReviewLoading(true);
+    const result = await addReview(selectedVillaId, rating, comment);
+    setReviewLoading(false);
+    if (result && result.success) {
+      setReviewSuccess(true);
+      setComment("");
+      setTimeout(() => {
+        setReviewSuccess(false);
+      }, 3000);
+    } else {
+      setReviewError(result?.message || "Failed to submit review");
+    }
+  };
 
-    setTimeout(() => {
-      setReviewSuccess(false);
-    }, 3000);
+  const startEditReview = (review) => {
+    setEditingReviewId(review.id);
+    setEditRating(review.rating);
+    setEditComment(review.comment);
+    setReviewError("");
+  };
+
+  const cancelEditReview = () => {
+    setEditingReviewId(null);
+    setEditRating(5);
+    setEditComment("");
+  };
+
+  const handleUpdateReview = async (e) => {
+    e.preventDefault();
+    if (!editComment) return;
+
+    const result = await updateReview(
+      editingReviewId,
+      selectedVillaId,
+      editRating,
+      editComment,
+    );
+    if (result && result.success) {
+      cancelEditReview();
+    } else {
+      setReviewError(result?.message || "Failed to update review");
+    }
+  };
+
+  const handleDeleteReview = async (review) => {
+    if (!window.confirm("이 리뷰를 삭제할까요?")) return;
+    const result = await deleteReview(review.id, selectedVillaId);
+    if (result && !result.success) {
+      setReviewError(result.message || "Failed to delete review");
+    }
   };
 
   const openPhotoModal = () => setShowPhotoModal(true);
@@ -652,6 +724,51 @@ export default function VillaDetails() {
           Guest Reviews
         </h3>
 
+        {villaReviews.length > 0 && (
+          <div style={{ maxWidth: "380px", marginBottom: "34px" }}>
+            {ratingCounts.map(({ star, count }) => (
+              <div
+                key={star}
+                className="flex align-center"
+                style={{ gap: "10px", marginBottom: "6px" }}
+              >
+                <span style={{ fontSize: "13px", width: "34px" }}>
+                  {star}{" "}
+                  <Star size={12} style={{ color: "var(--secondary)" }} />
+                </span>
+                <div
+                  style={{
+                    flex: 1,
+                    height: "8px",
+                    backgroundColor: "var(--gray-200)",
+                    borderRadius: "4px",
+                    overflow: "hidden",
+                  }}
+                >
+                  <div
+                    style={{
+                      height: "100%",
+                      width: `${(count / maxRatingCount) * 100}%`,
+                      backgroundColor: "var(--secondary)",
+                      borderRadius: "4px",
+                    }}
+                  />
+                </div>
+                <span
+                  style={{
+                    fontSize: "12px",
+                    color: "var(--gray-500)",
+                    width: "22px",
+                    textAlign: "right",
+                  }}
+                >
+                  {count}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+
         <div className="grid grid-cols-3 gap-4" style={{ alignItems: "start" }}>
           {/* Reviews List */}
           <div
@@ -668,85 +785,178 @@ export default function VillaDetails() {
                 experience!
               </p>
             ) : (
-              villaReviews.map((review) => (
-                <div
-                  key={review.id}
-                  className="card"
-                  style={{ padding: "24px" }}
-                >
+              villaReviews.map((review) => {
+                const isOwn = currentUser && review.guestId === currentUser.id;
+                const isEditing = editingReviewId === review.id;
+                return (
                   <div
-                    className="flex align-center justify-between"
-                    style={{ marginBottom: "12px" }}
+                    key={review.id}
+                    className="card"
+                    style={{ padding: "24px" }}
                   >
                     <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: "12px",
-                      }}
+                      className="flex align-center justify-between"
+                      style={{ marginBottom: "12px" }}
                     >
                       <div
                         style={{
-                          width: "40px",
-                          height: "40px",
-                          borderRadius: "50%",
-                          backgroundColor: "var(--gray-200)",
                           display: "flex",
                           alignItems: "center",
-                          justifyContent: "center",
-                          color: "var(--primary)",
-                          fontWeight: "bold",
-                          fontSize: "15px",
+                          gap: "12px",
                         }}
                       >
-                        {review.guestName.charAt(0)}
-                      </div>
-                      <div>
-                        <strong
+                        <div
                           style={{
-                            display: "block",
-                            fontSize: "15px",
+                            width: "40px",
+                            height: "40px",
+                            borderRadius: "50%",
+                            backgroundColor: "var(--gray-200)",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "center",
                             color: "var(--primary)",
+                            fontWeight: "bold",
+                            fontSize: "15px",
                           }}
                         >
-                          {review.guestName}
-                        </strong>
-                        <span
-                          style={{ fontSize: "12px", color: "var(--gray-500)" }}
-                        >
-                          {review.date}
-                        </span>
+                          {review.guestName.charAt(0)}
+                        </div>
+                        <div>
+                          <strong
+                            style={{
+                              display: "block",
+                              fontSize: "15px",
+                              color: "var(--primary)",
+                            }}
+                          >
+                            {review.guestName}
+                          </strong>
+                          <span
+                            style={{
+                              fontSize: "12px",
+                              color: "var(--gray-500)",
+                            }}
+                          >
+                            {review.date}
+                          </span>
+                        </div>
+                      </div>
+                      <div
+                        className="flex align-center gap-1"
+                        style={{ color: "var(--secondary)" }}
+                      >
+                        {[...Array(5)].map((_, i) => (
+                          <Star
+                            key={i}
+                            size={14}
+                            fill={
+                              i < Math.floor(review.rating)
+                                ? "var(--secondary)"
+                                : "none"
+                            }
+                            style={{ color: "var(--secondary)" }}
+                          />
+                        ))}
                       </div>
                     </div>
-                    <div
-                      className="flex align-center gap-1"
-                      style={{ color: "var(--secondary)" }}
-                    >
-                      {[...Array(5)].map((_, i) => (
-                        <Star
-                          key={i}
-                          size={14}
-                          fill={
-                            i < Math.floor(review.rating)
-                              ? "var(--secondary)"
-                              : "none"
-                          }
-                          style={{ color: "var(--secondary)" }}
-                        />
-                      ))}
-                    </div>
+                    {isEditing ? (
+                      <form onSubmit={handleUpdateReview}>
+                        <div className="form-group">
+                          <label>Rating</label>
+                          <select
+                            className="form-control"
+                            value={editRating}
+                            onChange={(e) =>
+                              setEditRating(parseInt(e.target.value))
+                            }
+                          >
+                            <option value={5}>5 Stars - Perfect</option>
+                            <option value={4}>4 Stars - Very Good</option>
+                            <option value={3}>3 Stars - Good</option>
+                            <option value={2}>2 Stars - Fair</option>
+                            <option value={1}>1 Star - Poor</option>
+                          </select>
+                        </div>
+                        <div className="form-group">
+                          <label>Comment</label>
+                          <textarea
+                            className="form-control"
+                            value={editComment}
+                            onChange={(e) => setEditComment(e.target.value)}
+                            rows={3}
+                            required
+                          />
+                        </div>
+                        <div className="flex gap-2">
+                          <button
+                            type="submit"
+                            className="btn btn-secondary"
+                            style={{ flex: 1 }}
+                            disabled={reviewLoading}
+                          >
+                            {reviewLoading ? "Saving..." : "Save Changes"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            onClick={cancelEditReview}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </form>
+                    ) : (
+                      <>
+                        <p
+                          style={{
+                            fontSize: "14.5px",
+                            color: "var(--gray-800)",
+                            lineHeight: "1.6",
+                          }}
+                        >
+                          "{review.comment}"
+                        </p>
+                        {isOwn && (
+                          <div
+                            className="flex gap-2"
+                            style={{ marginTop: "14px" }}
+                          >
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              style={{
+                                padding: "6px 10px",
+                                fontSize: "12px",
+                                display: "flex",
+                                alignItems: "center",
+                                gap: "4px",
+                              }}
+                              onClick={() => startEditReview(review)}
+                            >
+                              <Pencil size={12} /> Edit
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              style={{
+                                padding: "6px 10px",
+                                fontSize: "12px",
+                                display: "flex",
+                                alignItems: "center",
+                                gap: "4px",
+                                color: "var(--danger)",
+                              }}
+                              onClick={() => handleDeleteReview(review)}
+                            >
+                              <Trash2 size={12} /> Delete
+                            </button>
+                          </div>
+                        )}
+                      </>
+                    )}
                   </div>
-                  <p
-                    style={{
-                      fontSize: "14.5px",
-                      color: "var(--gray-800)",
-                      lineHeight: "1.6",
-                    }}
-                  >
-                    "{review.comment}"
-                  </p>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
 
@@ -775,55 +985,130 @@ export default function VillaDetails() {
               </div>
             )}
 
-            <form onSubmit={handleAddReview}>
-              <div className="form-group">
-                <label>Your Name</label>
-                <input
-                  type="text"
-                  className="form-control"
-                  value={reviewName}
-                  onChange={(e) => setReviewName(e.target.value)}
-                  placeholder="John Doe"
-                  required
-                  disabled={!!currentUser}
-                />
-              </div>
-
-              <div className="form-group">
-                <label>Rating</label>
-                <select
-                  className="form-control"
-                  value={rating}
-                  onChange={(e) => setRating(parseInt(e.target.value))}
-                >
-                  <option value={5}>5 Stars - Perfect</option>
-                  <option value={4}>4 Stars - Very Good</option>
-                  <option value={3}>3 Stars - Good</option>
-                  <option value={2}>2 Stars - Fair</option>
-                  <option value={1}>1 Star - Poor</option>
-                </select>
-              </div>
-
-              <div className="form-group">
-                <label>Comment</label>
-                <textarea
-                  className="form-control"
-                  value={comment}
-                  onChange={(e) => setComment(e.target.value)}
-                  placeholder="Describe your stay..."
-                  rows={4}
-                  required
-                />
-              </div>
-
-              <button
-                type="submit"
-                className="btn btn-secondary"
-                style={{ width: "100%", marginTop: "8px" }}
+            {reviewError && (
+              <div
+                style={{
+                  backgroundColor: "rgba(231, 111, 81, 0.1)",
+                  borderLeft: "4px solid var(--danger)",
+                  color: "var(--danger)",
+                  padding: "10px 14px",
+                  borderRadius: "4px",
+                  fontSize: "13px",
+                  marginBottom: "16px",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "8px",
+                }}
               >
-                Submit Review
-              </button>
-            </form>
+                <AlertCircle size={16} /> {reviewError}
+              </div>
+            )}
+
+            {!currentUser ? (
+              <div style={{ textAlign: "center", padding: "16px 0" }}>
+                <Lock
+                  size={22}
+                  style={{ color: "var(--gray-400)", marginBottom: "8px" }}
+                />
+                <p
+                  style={{
+                    fontSize: "14px",
+                    color: "var(--gray-600)",
+                    marginBottom: "12px",
+                  }}
+                >
+                  Log in to leave a review after your stay.
+                </p>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  style={{ width: "100%" }}
+                  onClick={onOpenAuth}
+                >
+                  Log In
+                </button>
+              </div>
+            ) : !hasCompletedStay ? (
+              <div style={{ textAlign: "center", padding: "16px 0" }}>
+                <CalendarCheck
+                  size={22}
+                  style={{ color: "var(--gray-400)", marginBottom: "8px" }}
+                />
+                <p
+                  style={{
+                    fontSize: "14px",
+                    color: "var(--gray-600)",
+                  }}
+                >
+                  Only guests who completed a stay at this villa can leave a
+                  review.
+                </p>
+              </div>
+            ) : myReview ? (
+              <div style={{ textAlign: "center", padding: "16px 0" }}>
+                <Check
+                  size={22}
+                  style={{ color: "var(--primary)", marginBottom: "8px" }}
+                />
+                <p
+                  style={{
+                    fontSize: "14px",
+                    color: "var(--gray-600)",
+                  }}
+                >
+                  You already reviewed this villa. You can edit or delete your
+                  review above.
+                </p>
+              </div>
+            ) : (
+              <form onSubmit={handleAddReview}>
+                <p
+                  style={{
+                    fontSize: "13px",
+                    color: "var(--gray-600)",
+                    marginBottom: "16px",
+                  }}
+                >
+                  Reviewing as <strong>{currentUser.name}</strong>
+                </p>
+
+                <div className="form-group">
+                  <label>Rating</label>
+                  <select
+                    className="form-control"
+                    value={rating}
+                    onChange={(e) => setRating(parseInt(e.target.value))}
+                  >
+                    <option value={5}>5 Stars - Perfect</option>
+                    <option value={4}>4 Stars - Very Good</option>
+                    <option value={3}>3 Stars - Good</option>
+                    <option value={2}>2 Stars - Fair</option>
+                    <option value={1}>1 Star - Poor</option>
+                  </select>
+                </div>
+
+                <div className="form-group">
+                  <label>Comment</label>
+                  <textarea
+                    className="form-control"
+                    value={comment}
+                    onChange={(e) => setComment(e.target.value)}
+                    placeholder="Describe your stay..."
+                    rows={4}
+                    required
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  className="btn btn-secondary"
+                  style={{ width: "100%", marginTop: "8px" }}
+                  disabled={reviewLoading}
+                >
+                  {reviewLoading ? "Submitting..." : "Submit Review"}
+                </button>
+              </form>
+            )}
           </div>
         </div>
       </div>
