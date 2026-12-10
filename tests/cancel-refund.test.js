@@ -15,7 +15,7 @@ after(() => env.stop());
 const cancel = (token, bookingId) =>
   env.api(`/api/bookings/${bookingId}/cancel`, { method: "POST", token });
 
-test("guest can cancel their own pending booking; nothing is refunded", { todo: "PLAN P0-1, P0-2" }, async () => {
+test("guest can cancel their own pending booking; nothing is refunded", { todo: "PLAN P0-2" }, async () => {
   const villaId = await env.seedVilla();
   const created = await env.api("/api/bookings", {
     token: guest.token,
@@ -86,7 +86,7 @@ test("when the host cancels a paid booking the guest gets 100% regardless of tim
   assert.equal(res.json.refundAmount, 274);
 });
 
-test("cancelling frees the dates for another guest", { todo: "PLAN P0-1, P0-2" }, async () => {
+test("cancelling frees the dates for another guest", { todo: "PLAN P0-2" }, async () => {
   const villaId = await env.seedVilla();
   const bookingId = await env.seedBooking({
     villaId, guestId: guest.id, checkIn: daysFromNow(80), checkOut: daysFromNow(83),

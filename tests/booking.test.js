@@ -15,7 +15,7 @@ after(() => env.stop());
 const book = (token, villaId, checkInDate, checkOutDate, guests = 2) =>
   env.api("/api/bookings", { token, body: { villaId, checkInDate, checkOutDate, guests } });
 
-test("booking total is computed by the server, not the client", { todo: "PLAN P0-1" }, async () => {
+test("booking total is computed by the server, not the client", async () => {
   const villaId = await env.seedVilla({ price: 100 });
   const res = await env.api("/api/bookings", {
     token: guest.token,
@@ -40,7 +40,7 @@ test("past check-in and inverted ranges are rejected", async () => {
   assert.equal((await book(guest.token, villaId, daysFromNow(10), daysFromNow(8))).status, 400);
 });
 
-test("a confirmed booking blocks overlapping stays but allows back-to-back", { todo: "PLAN P0-1" }, async () => {
+test("a confirmed booking blocks overlapping stays but allows back-to-back", async () => {
   const villaId = await env.seedVilla();
   await env.seedBooking({ villaId, guestId: guest.id, checkIn: daysFromNow(40), checkOut: daysFromNow(44) });
 
@@ -51,13 +51,27 @@ test("a confirmed booking blocks overlapping stays but allows back-to-back", { t
   assert.equal((await book(guest.token, villaId, daysFromNow(38), daysFromNow(40))).status, 201);
 });
 
-test("availability endpoint reports a confirmed booking as unavailable", { todo: "PLAN P0-1" }, async () => {
+test("availability endpoint reports a confirmed booking as unavailable", async () => {
   const villaId = await env.seedVilla();
   await env.seedBooking({ villaId, guestId: guest.id, checkIn: daysFromNow(50), checkOut: daysFromNow(53) });
   const res = await env.api(
     `/api/properties/${villaId}/availability?checkInDate=${daysFromNow(51)}&checkOutDate=${daysFromNow(52)}`,
   );
   assert.equal(res.json.available, false);
+});
+
+test("conflict check can exclude one booking by id (number or pg BIGINT string)", async () => {
+  // No route passes excludeBookingId yet, so exercise the non-null branch directly.
+  const { isBookingConflict } = await import("../db.js");
+  const villaId = await env.seedVilla();
+  const checkIn = daysFromNow(54);
+  const checkOut = daysFromNow(57);
+  const bookingId = await env.seedBooking({ villaId, guestId: guest.id, checkIn, checkOut });
+
+  assert.equal(await isBookingConflict(villaId, checkIn, checkOut), true);
+  assert.equal(await isBookingConflict(villaId, checkIn, checkOut, bookingId), false);
+  assert.equal(await isBookingConflict(villaId, checkIn, checkOut, String(bookingId)), false);
+  assert.equal(await isBookingConflict(villaId, checkIn, checkOut, bookingId + 1000), true);
 });
 
 // ───────────── Known gaps. Remove `todo` when the PLAN task is done. ─────────────

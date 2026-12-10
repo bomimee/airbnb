@@ -211,7 +211,7 @@ export const isBookingConflict = async (
     FROM bookings
     WHERE villa_id = $1
       AND booking_status = 'confirmed'
-      AND ($4 IS NULL OR id <> $4)
+      AND ($4::bigint IS NULL OR id <> $4::bigint)
       AND NOT (check_out_date <= $2 OR check_in_date >= $3)
     LIMIT 1
   `;

@@ -62,6 +62,15 @@
 21. (C) [sql/airbnb_like_schema.sql](../sql/airbnb_like_schema.sql)은 `DROP TABLE ... CASCADE`로 시작하며 현재 스키마와도 다르다. **실행 금지.**
 22. (C) 프론트: URL 라우팅 없음(새로고침하면 홈, 결제 완료 URL 없음), 빌라 ID 하드코딩, 예약·차단일·리뷰를 localStorage에 캐시, [AppContext.jsx](../src/context/AppContext.jsx) 1,000줄, ESLint 오류 48개.
 
+**P0-1 리뷰에서 추가로 확인 (2026-12-10)**
+
+P0-1로 예약 생성이 동작하면서 그동안 500 뒤에 가려져 있던 결함들이 실제로 일어날 수 있게 됐다(#4, #6, #8, #11, #12 포함).
+
+23. (C) Stripe 결제 엔드포인트(payment-intent, checkout-session)가 클라이언트가 보낸 `currency`를 그대로 청구 통화로 쓴다. 금액은 USD 센트 정수이므로 `currency: "krw"`를 보내면 $1,000 숙박이 ₩100,000(약 $70)으로 청구된다. 웹훅이 금액·통화를 대조하지 않아 그대로 확정된다. → P0-5
+24. (C) 가용성 엔드포인트는 입력을 검증하지 않는다. 뒤집힌 구간(체크아웃 < 체크인)은 확정 예약과 겹쳐도 `available:true`다. 없는 빌라, 과거 날짜, PG만 해석하는 형식(`today`, `20310708`)도 받는다. 프론트는 현재 이 엔드포인트를 쓰지 않는다. → P1-3, P1-5
+25. (C) 결제 화면이 이중 제출을 막지 않는다(`processing` 전환이 `createPaymentMethod` 이후, 버튼은 `disabled={!stripe}`뿐). 같은 게스트에게 PaymentIntent 두 개와 pending 두 건이 생기고, 먼저 취소된 pending도 웹훅이 다시 확정한다(#6). → P3-3
+26. (T) `npm test -- --test-name-pattern=...`로 부분 실행하면 걸러진 테스트 파일이 `after(() => env.stop())`에서 `TypeError`로 실패하고 종료 코드가 1이 된다(`before`가 실행되지 않아 `env`가 없음). → P6-2
+
 참고: `test` 브랜치에 `createApp({ env, db })` 주입 구조, 인증 복구, 마이그레이션 시도가 남아 있다. main과 갈라져 있어 병합 대상은 아니고, 설계 참고용으로만 본다.
 
 ---
@@ -85,13 +94,17 @@
 
 ### P0 — 지금 깨져 있는 것 (반나절)
 
-- [ ] **P0-1 예약 충돌 쿼리 수정.** `isBookingConflict`의 파라미터에 타입을 준다(`$4::bigint`). 같은 패턴이 다른 쿼리에 없는지 `db.js` 전체 확인.
-  완료: `PLAN P0-1` 테스트 5개 통과.
+> ⚠ P0-1 이후 예약 생성이 실제로 동작한다. **P0-5, P1-1(날짜 하루 밀림), P1-4(결제 대기 홀드)가 끝나기 전에는 결제 키(`STRIPE_SECRET_KEY` 등)가 있는 공개 환경에 배포하지 않는다.** 중복 예약·이중 청구·잘못된 통화 청구가 가능하다(결함 #4, #6, #12, #23, #25).
+
+- [x] **P0-1 예약 충돌 쿼리 수정.** `isBookingConflict`의 파라미터에 타입을 준다(`$4::bigint`). 같은 패턴이 다른 쿼리에 없는지 `db.js` 전체 확인.
+  완료: `PLAN P0-1` 전용 테스트 3개 통과 + 제외 ID 분기 테스트 1개 추가. 원래 `P0-1, P0-2` 공동 표시였던 2개는 예약 생성까지 통과하고 게스트 취소 403(P0-2 원인)에서만 막혀 `PLAN P0-2`로 옮겼다.
 - [ ] **P0-2 ID 타입 통일.** pg 타입 파서로 BIGINT(OID 20)를 Number로 받게 하고, `===` 비교 지점을 전부 점검한다(취소, 리뷰 수정/삭제).
   완료: `PLAN P0-2` 테스트 통과. 이때 `PLAN P3-2` 테스트가 실패로 바뀌는 것이 정상이다(환불 버그가 드러남).
 - [ ] **P0-3 비밀값 안전장치.** `JWT_SECRET` 없으면 부팅 실패. `STRIPE_WEBHOOK_SECRET` 없으면 `/webhook`은 400. 테스트 환경은 [tests/helpers/testEnv.js](../tests/helpers/testEnv.js)에서 값을 주입하므로 영향 없음.
   완료: 두 경우를 검증하는 테스트 추가.
 - [ ] **P0-4 🔶 D1 처리 안내.** 코드 작업 없음. 소유자에게 (a) Neon 비밀번호 교체, (b) 개발용 Neon 브랜치 생성 후 `.env`를 그쪽으로 변경, (c) GitHub 저장소 공개 여부 확인을 요청하고 결과를 진행 로그에 적는다.
+- [ ] **P0-5 결제 통화를 클라이언트 입력에서 분리 (결함 #23, P0-1 리뷰에서 추가).** Stripe 결제 엔드포인트가 `req.body.currency`를 무시하고 USD로 고정한다. Stripe 코드는 P3-3에서 제거되므로 새 기능 없이 이 한 가지만 막는 임시 조치다. 테스트 환경은 Stripe가 꺼져 있어 엔드포인트가 Stripe 호출 전에 500으로 끝나므로, 통화 결정을 순수 함수로 빼서 단위 테스트하거나 Stripe 클라이언트 생성 지점을 주입 가능하게 한다(후자는 P3-3 어댑터 구조를 먼저 만드는 셈이므로 범위를 넘지 않게 주의).
+  완료: `currency`를 다른 값으로 보내도 청구·기록 통화가 USD인 테스트.
 
 ### P1 — 중복 예약이 절대 일어나지 않게 (핵심)
 
@@ -104,17 +117,17 @@
   완료: 빈 DB와 기존 스키마 DB 양쪽에서 러너가 성공하는 테스트.
 - [ ] **P1-3 차단일 반영 + 공개 캘린더 API.**
   - 예약 가능 판정을 한 함수로 모은다: 활성 예약(P1-4의 정의) **또는** 차단일과 겹치면 불가.
-  - `GET /api/properties/:villaId/calendar?from=YYYY-MM-DD&to=YYYY-MM-DD` (인증 불필요): 날짜별 `{ date, available, price }`. 예약자 정보는 절대 포함하지 않는다.
+  - `GET /api/properties/:villaId/calendar?from=YYYY-MM-DD&to=YYYY-MM-DD` (인증 불필요): 날짜별 `{ date, available, price }`. 예약자 정보는 절대 포함하지 않는다. 없는 빌라는 404(기존 `/availability`도 같게, 결함 #24).
   - 차단 API를 기간 단위로 바꾸고(`POST /api/properties/:villaId/blocks { startDate, endDate, reason }`, `DELETE`), 활성 예약이 있는 날짜는 차단 거부(409).
   완료: `PLAN P1-3` 테스트 2개 통과 + 캘린더 응답 테스트(예약일·차단일이 `available:false`, 개인정보 없음).
 - [ ] **P1-4 DB 수준 중복 방지 + 결제 대기 홀드.**
-  - 마이그레이션: `btree_gist` 확장, `bookings`에 `hold_expires_at`, `EXCLUDE USING gist (villa_id WITH =, daterange(check_in_date, check_out_date, '[)') WITH &&) WHERE (booking_status IN ('pending','confirmed'))`. 테스트 DB(PG 18)와 Neon 모두 `btree_gist`를 지원한다. **적용 전 기존 데이터에 겹치는 행이 있는지 검사하는 쿼리를 마이그레이션 주석과 로그에 남긴다.**
+  - 마이그레이션: `btree_gist` 확장, `bookings`에 `hold_expires_at`, `EXCLUDE USING gist (villa_id WITH =, daterange(check_in_date, check_out_date, '[)') WITH &&) WHERE (booking_status IN ('pending','confirmed'))`. 테스트 DB(PG 18)와 Neon 모두 `btree_gist`를 지원한다. **적용 전 기존 데이터에 겹치는 행이 있는지 검사하는 쿼리를 마이그레이션 주석과 로그에 남긴다.** 검사 대상은 `confirmed`끼리만이 아니라 `pending` 포함 겹침이다. P0-1 이후 `POST /api/bookings`가 호출마다 새 `pending`을 만들고 만료도 없어서, 수동 테스트에 쓰는 DB(D1)에는 겹치는 `pending`이 쌓여 있을 수 있다. 제약 추가 전에 오래된 `pending`을 `cancelled`로 정리하는 단계를 마이그레이션에 넣는다(행 삭제 금지).
   - `pending`은 결제 대기 홀드다(기본 15분, 설정값). 만료된 홀드는 정리 작업이 `cancelled`로 바꾼다(P3-4에서 스케줄링, 여기서는 예약 생성 직전에 해당 빌라의 만료 홀드를 정리).
   - 예약 생성은 한 트랜잭션: 빌라 단위 `pg_advisory_xact_lock` → 만료 홀드 정리 → 차단일 검사 → INSERT. 제약 위반(23P01)은 409로 변환.
   - 같은 게스트의 재시도는 기존 홀드를 재사용한다(현재의 `clearPendingBookings` 흐름 정리).
   - 웹훅 결제 성공 시 예약이 이미 `cancelled`(홀드 만료)면 확정하지 말고 전액 환불 대상으로 넘긴다(P3-3과 연결, 여기서는 확정만 막고 TODO 테스트를 남긴다).
   완료: `PLAN P1-4` 테스트 2개 통과 + 홀드 만료 후 다른 게스트가 예약 가능한지 테스트. **이 작업은 `booking-reviewer` 서브에이전트 리뷰 필수.**
-- [ ] **P1-5 예약 입력 검증.** 인원 ≤ 정원, 최소/최대 숙박일(빌라 설정), 예약 가능 기간(예: 오늘부터 18개월), 날짜 형식 엄격 검증(`YYYY-MM-DD` 정규식 + 실제 날짜). 검증은 `zod` 스키마로 통일하고 이후 엔드포인트도 같은 방식으로 한다.
+- [ ] **P1-5 예약 입력 검증.** 인원 ≤ 정원, 최소/최대 숙박일(빌라 설정), 예약 가능 기간(예: 오늘부터 18개월), 날짜 형식 엄격 검증(`YYYY-MM-DD` 정규식 + 실제 날짜). 검증은 `zod` 스키마로 통일하고 이후 엔드포인트도 같은 방식으로 한다. 가용성 조회(`/availability`, P1-3 캘린더)에도 같은 검증을 적용한다. 지금은 뒤집힌 구간이 `available:true`, PG 전용 형식(`today`, `20310708`)이 통과, JS는 받고 PG는 거부하는 날짜(`2031-02-29`)가 400이 아니라 500이다(결함 #24).
   완료: `PLAN P1-5` 테스트 통과 + 경계값 테스트.
 - [ ] **P1-6 프론트 가용성을 서버 기준으로.** 게스트 달력·홈 검색이 P1-3 캘린더 API를 쓴다. `sentilow_bookings`, `sentilow_blocked_dates` localStorage 캐시와 하드코딩된 2026-07 차단일·달력 초기 월을 제거. 예약 실패(409) 시 달력을 다시 불러오고 안내 문구 표시.
   완료: `npm run dev:local` + `npm run dev`로 게스트 A가 예약한 날짜가 게스트 B(다른 브라우저 프로필)에게 막혀 보이는지 직접 확인하고 진행 로그에 기록.
@@ -165,7 +178,7 @@
   - 홀드 만료와 capture 경합: capture 직전에 홀드가 유효한지 같은 트랜잭션 잠금 안에서 확인하고, 만료됐으면 capture하지 않는다. 이미 capture됐는데 예약이 취소·만료 상태면 자동 전액 환불 + 양쪽 알림.
   - 기존 Stripe 제거: 서버의 checkout-session·payment-intent 엔드포인트와 `/webhook`의 Stripe 처리, 프론트 [PaymentGateway.jsx](../src/views/PaymentGateway.jsx)의 카드 입력, `stripe`·`@stripe/*` 의존성, `STRIPE_*` 환경변수. `payments.provider` 컬럼은 그대로 쓰고 기존 행은 건드리지 않는다.
   - 웹훅: PayPal 서명 검증 필수(실패 시 401), `webhook_events(event_id unique)`로 멱등 처리, 처리 실패 시 5xx로 재시도 유도. 환불 완료·분쟁(dispute) 이벤트도 받아 예약에 기록하고 호스트에게 알린다.
-  - 프론트: 금액은 견적 API 값만 표시. 결제 후 `/checkout/:bookingId` 화면은 확정될 때까지 `GET /api/bookings/:id`를 폴링한다.
+  - 프론트: 금액은 견적 API 값만 표시. 결제 후 `/checkout/:bookingId` 화면은 확정될 때까지 `GET /api/bookings/:id`를 폴링한다. 결제 버튼은 첫 클릭 즉시 잠가 이중 제출을 막는다(결함 #25). 서버도 클라이언트가 보낸 금액·통화를 무시하는지 테스트한다(결함 #23).
   - 환불 시 PayPal이 수수료 일부를 돌려주지 않는다. 호스트 화면의 환불 내역에 "게스트 환불액"과 "호스트 순손실(수수료)"을 구분해 보여 준다.
   - 새 환경변수(`PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET`, `PAYPAL_WEBHOOK_ID`, `PAYPAL_ENV=sandbox|live`, 프론트용 `VITE_PAYPAL_CLIENT_ID`)는 `.env.example`에 있다. 자동 테스트는 fake 어댑터만 쓰고, sandbox 키로 하는 확인은 수동으로 한다. live 키로 결제·환불을 호출하는 테스트는 만들지 않는다.
   완료: fake 어댑터로 정상 결제, capture와 웹훅 중복, 금액 불일치, 만료된 홀드에 대한 capture, 서명 실패 테스트. `booking-reviewer` 리뷰 필수.
@@ -201,6 +214,8 @@
 
 - [ ] **P6-1 코드 정리.** `server.js`를 `routes/` + `services/`로 분리, ESLint 오류 0으로 만들고 `scripts/harness/lint-ratchet.mjs` 대신 `eslint .`를 verify에 사용. 패키지 이름 `salesforce` → `sentilow`, README를 실제 실행 방법으로 교체.
 - [ ] **P6-2 CI.** GitHub Actions: `npm ci` → `npm run verify`. main 보호.
+  - 관찰(2026-12-10, P0-1 중): Windows에서 `npm run verify` 1회가 `smoke.test.js` **파일 단위** `not ok`로 실패했다. 파일 안의 테스트 4개는 모두 통과했고 재실행 2회에서는 재현되지 않았다. 임베디드 PG 기동·종료(`--test-force-exit`, io worker) 쪽 간헐 문제로 추정. CI에서 재현되면 원인을 조사하고, 그 전에는 재실행으로 판정하지 말고 실패 출력을 남긴다.
+  - 테스트 파일의 `after(() => env.stop())`를 `env?.stop()`으로 바꿔 부분 실행(`--test-name-pattern`)이 걸러진 파일 때문에 실패하지 않게 한다(결함 #26). CI 전에 끝내야 하고, 작업 루프에서 자주 쓰는 명령이라 더 일찍 해도 된다.
 - [ ] **P6-3 배포.** **출시 전 DB 초기화(D1)**: 사진이 DB에 들어 있는 동안 전체 포맷은 빌라 콘텐츠까지 지운다. 빌라 정보·사진·요금 설정은 남기고 테스트 예약·결제·계정만 지우는 스크립트를 만들고, 실행 전 백업하며, 실행은 소유자가 직접 한다. 초기화 후 `.claude/allow-remote-db` 파일을 지우고 실결제 키로 교체한다. 호스팅 결정(🔶), 환경변수 목록, HTTPS, DB 연결까지 확인하는 `/api/health`, 구조화 로그, Sentry, Neon 백업·복구 절차 문서, 마이그레이션 배포 순서.
 - [ ] **P6-4 정책·법적 페이지.** 취소·환불 정책 페이지를 **설정값에서 생성**해 코드와 문구가 어긋나지 않게 한다(푸터의 "14 days" 포함). 이용약관, 개인정보 처리방침, 하우스 룰.
 - [ ] **P6-5 E2E.** Playwright로 "검색 → 예약 → (가짜 결제) → 조회 → 취소" 한 줄기 테스트를 `dev:local` 위에서 실행.
@@ -222,3 +237,4 @@
 - 2026-12-10 · P3-0 완료 · 소유자 결정: Xendit. D2 확정, D4에 환율 설정 추가, P3-3을 Xendit 연동으로 재작성. 남은 일: 소유자의 Xendit 계정 신청과 테스트 키 발급.
 - 2026-12-10 · P3-0 후속 · 소유자는 인도네시아 개인 계좌만 있고 법인 계좌가 없음. Xendit 개인(Individual) 계정은 본인 명의 계좌로 정산 가능하나 **해외 카드 결제가 개인 계정에서 되는지 미확인** → 소유자가 Xendit에 문의 중. 안 되면 법인 계좌 개설(또는 PT Perorangan 설립) 후 비즈니스 계정으로 전환. 코드 영향 없음(어댑터는 계정 유형과 무관).
 - 2026-12-10 · 결제 방향 갱신 · 소유자 결정: PayPal 먼저(USD 청구), Xendit은 계정 준비 후 추가. P3-3을 PayPal 연동으로 재작성, P3-5(Xendit) 신설, D2·D4 갱신. 남은 일: 소유자의 PayPal 비즈니스 계정 개설과 sandbox 키 발급, Xendit 문의.
+- 2026-12-10 · P0-1 · `isBookingConflict`의 `$4`에 `::bigint` 캐스트(예약 생성·가용성 조회 500 해소). db.js의 다른 쿼리에는 같은 패턴 없음. P0-1 테스트 3개 해제 + 제외 ID 분기 테스트 추가, 공동 테스트 2개는 P0-2로 이관. booking-reviewer: 변경 자체 결함 없음. 가려져 있던 결함이 도달 가능해져 #23~#26 추가, P0-5 신설, P1-3·P1-4·P1-5·P3-3·P6-2 보강, 배포 경고 추가 · passed 12 · todo 16 (P3-2 테스트는 P0-2 전까지 todo인 채 통과) · 결제 intent 엔드포인트는 테스트에서 Stripe가 꺼져 있어 쿼리 공유로 추론만 함(P3-3에서 검증). `main`이 아니라 `plan-p0` 브랜치에서 작업.
