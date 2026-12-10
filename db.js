@@ -9,6 +9,8 @@ const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
 });
 
+export const closePool = () => pool.end();
+
 export const createTables = async () => {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS villa_configs (

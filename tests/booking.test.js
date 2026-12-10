@@ -1,0 +1,114 @@
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { startTestEnv, daysFromNow } from "./helpers/testEnv.js";
+
+let env;
+let guest;
+let host;
+before(async () => {
+  env = await startTestEnv();
+  guest = await env.createUser();
+  host = await env.createUser({ role: "host" });
+});
+after(() => env.stop());
+
+const book = (token, villaId, checkInDate, checkOutDate, guests = 2) =>
+  env.api("/api/bookings", { token, body: { villaId, checkInDate, checkOutDate, guests } });
+
+test("booking total is computed by the server, not the client", { todo: "PLAN P0-1" }, async () => {
+  const villaId = await env.seedVilla({ price: 100 });
+  const res = await env.api("/api/bookings", {
+    token: guest.token,
+    body: {
+      villaId,
+      checkInDate: daysFromNow(30),
+      checkOutDate: daysFromNow(32),
+      guests: 2,
+      totalAmount: 1, // a tampering client must be ignored
+    },
+  });
+  assert.equal(res.status, 201);
+  // 2 nights × 100 + cleaning 50 + 12% tax on accommodation (24)
+  assert.equal(Number(res.json.booking.total_amount), 274);
+  assert.equal(res.json.booking.booking_status, "pending");
+});
+
+test("past check-in and inverted ranges are rejected", async () => {
+  const villaId = await env.seedVilla();
+  assert.equal((await book(guest.token, villaId, daysFromNow(-3), daysFromNow(2))).status, 400);
+  assert.equal((await book(guest.token, villaId, daysFromNow(10), daysFromNow(10))).status, 400);
+  assert.equal((await book(guest.token, villaId, daysFromNow(10), daysFromNow(8))).status, 400);
+});
+
+test("a confirmed booking blocks overlapping stays but allows back-to-back", { todo: "PLAN P0-1" }, async () => {
+  const villaId = await env.seedVilla();
+  await env.seedBooking({ villaId, guestId: guest.id, checkIn: daysFromNow(40), checkOut: daysFromNow(44) });
+
+  assert.equal((await book(guest.token, villaId, daysFromNow(42), daysFromNow(46))).status, 409);
+  assert.equal((await book(guest.token, villaId, daysFromNow(38), daysFromNow(41))).status, 409);
+  // checkout day == next check-in day is fine
+  assert.equal((await book(guest.token, villaId, daysFromNow(44), daysFromNow(46))).status, 201);
+  assert.equal((await book(guest.token, villaId, daysFromNow(38), daysFromNow(40))).status, 201);
+});
+
+test("availability endpoint reports a confirmed booking as unavailable", { todo: "PLAN P0-1" }, async () => {
+  const villaId = await env.seedVilla();
+  await env.seedBooking({ villaId, guestId: guest.id, checkIn: daysFromNow(50), checkOut: daysFromNow(53) });
+  const res = await env.api(
+    `/api/properties/${villaId}/availability?checkInDate=${daysFromNow(51)}&checkOutDate=${daysFromNow(52)}`,
+  );
+  assert.equal(res.json.available, false);
+});
+
+// ───────────── Known gaps. Remove `todo` when the PLAN task is done. ─────────────
+
+test("host-blocked dates reject a booking", { todo: "PLAN P1-3" }, async () => {
+  const villaId = await env.seedVilla();
+  const blocked = daysFromNow(61);
+  const block = await env.api("/api/blocked-dates", { token: host.token, body: { villaId, date: blocked } });
+  assert.equal(block.status, 200);
+  const res = await book(guest.token, villaId, daysFromNow(60), daysFromNow(63));
+  assert.equal(res.status, 409);
+});
+
+test("availability endpoint reports host-blocked dates as unavailable", { todo: "PLAN P1-3" }, async () => {
+  const villaId = await env.seedVilla();
+  const blocked = daysFromNow(71);
+  await env.api("/api/blocked-dates", { token: host.token, body: { villaId, date: blocked } });
+  const res = await env.api(
+    `/api/properties/${villaId}/availability?checkInDate=${daysFromNow(70)}&checkOutDate=${daysFromNow(73)}`,
+  );
+  assert.equal(res.json.available, false);
+});
+
+test("two simultaneous requests for the same dates: exactly one wins", { todo: "PLAN P1-4" }, async () => {
+  const villaId = await env.seedVilla();
+  const other = await env.createUser();
+  const [a, b] = await Promise.all([
+    book(guest.token, villaId, daysFromNow(80), daysFromNow(83)),
+    book(other.token, villaId, daysFromNow(81), daysFromNow(84)),
+  ]);
+  const statuses = [a.status, b.status].sort();
+  assert.deepEqual(statuses, [201, 409]);
+});
+
+test("the database itself refuses two active bookings for overlapping dates", { todo: "PLAN P1-4" }, async () => {
+  const villaId = await env.seedVilla();
+  await env.seedBooking({ villaId, guestId: guest.id, checkIn: daysFromNow(90), checkOut: daysFromNow(93) });
+  await assert.rejects(
+    env.seedBooking({ villaId, guestId: guest.id, checkIn: daysFromNow(92), checkOut: daysFromNow(95) }),
+  );
+});
+
+test("guest count above villa capacity is rejected", { todo: "PLAN P1-5" }, async () => {
+  const villaId = await env.seedVilla({ capacity: 4 });
+  const res = await book(guest.token, villaId, daysFromNow(100), daysFromNow(102), 9);
+  assert.equal(res.status, 400);
+});
+
+test("booking dates come back as plain YYYY-MM-DD strings", { todo: "PLAN P1-1" }, async () => {
+  const villaId = await env.seedVilla();
+  const checkIn = daysFromNow(110);
+  const res = await book(guest.token, villaId, checkIn, daysFromNow(112));
+  assert.equal(res.json.booking.check_in_date, checkIn);
+});

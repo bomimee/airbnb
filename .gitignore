@@ -12,7 +12,6 @@ dist
 dist-ssr
 *.local
 .env
-.env.example
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
@@ -23,3 +22,9 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Local tooling
+.test-tools/
+.media/
+.claude/settings.local.json
+.claude/allow-remote-db

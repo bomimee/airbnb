@@ -1,0 +1,151 @@
+// Test environment: a throwaway embedded PostgreSQL + the real Express app on an
+// ephemeral port. Nothing here ever touches the database in `.env`.
+//
+// Usage (one env per test file):
+//   const env = await startTestEnv();
+//   after(() => env.stop());
+//   const guest = await env.createUser();            // { id, email, token }
+//   const res = await env.api("/api/bookings", { token: guest.token, body: {...} });
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { mkdtemp, rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import EmbeddedPostgres from "embedded-postgres";
+import pkg from "pg";
+
+const getFreePort = () =>
+  new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+
+export const startTestEnv = async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "sentilow-pg-"));
+  const port = await getFreePort();
+  const postgres = new EmbeddedPostgres({
+    databaseDir: dataDir,
+    user: "postgres",
+    password: "postgres",
+    port,
+    persistent: false,
+    // PostgreSQL 18 starts io_worker child processes that can outlive stop() on
+    // Windows and keep the test runner's pipes open. Synchronous I/O avoids them.
+    postgresFlags: ["-c", "io_method=sync"],
+    onLog: () => {},
+    onError: () => {},
+  });
+  await postgres.initialise();
+  await postgres.start();
+  await postgres.createDatabase("sentilow_test");
+
+  const databaseUrl = `postgresql://postgres:postgres@127.0.0.1:${port}/sentilow_test`;
+
+  // Must be set BEFORE importing db.js/server.js. dotenv never overrides
+  // variables that already exist, so the real `.env` values are ignored.
+  process.env.DATABASE_URL = databaseUrl;
+  process.env.JWT_SECRET = "test-only-secret";
+  process.env.STRIPE_SECRET_KEY = ""; // Stripe disabled: tests never call the network
+  process.env.STRIPE_WEBHOOK_SECRET = "";
+  process.env.GOOGLE_CLIENT_ID = "";
+  process.env.GOOGLE_CLIENT_SECRET = "";
+
+  const db = await import("../../db.js");
+  const { app } = await import("../../server.js");
+  await db.createTables();
+  await db.createPropertyTables();
+
+  const server = app.listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  // Separate pool for seeding/inspecting rows directly.
+  const pool = new pkg.Pool({ connectionString: databaseUrl });
+
+  const api = async (urlPath, { method, token, body } = {}) => {
+    const response = await fetch(`${baseUrl}${urlPath}`, {
+      method: method || (body ? "POST" : "GET"),
+      headers: {
+        ...(body ? { "Content-Type": "application/json" } : {}),
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const text = await response.text();
+    let json = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      /* non-JSON body */
+    }
+    return { status: response.status, json, text };
+  };
+
+  const createUser = async ({ role = "guest", name = "Test User" } = {}) => {
+    const email = `${role}-${randomUUID()}@example.test`;
+    const password = "correct-horse-battery";
+    const res = await api("/api/auth/register", { body: { name, email, password } });
+    if (res.status !== 200) throw new Error(`register failed: ${res.status} ${res.text}`);
+    const { user } = res.json;
+    if (role !== "guest") {
+      await pool.query("UPDATE users SET role = $1 WHERE id = $2", [role, user.id]);
+    }
+    return { id: Number(user.id), email, password, token: res.json.token, role };
+  };
+
+  // Inserts a villa in BOTH stores the app currently reads from
+  // (villa_configs JSON for the UI, properties row for server-side pricing).
+  const seedVilla = async ({ villaId = `villa-${randomUUID().slice(0, 8)}`, price = 100, capacity = 4 } = {}) => {
+    await pool.query(
+      `INSERT INTO villa_configs (villa_id, config) VALUES ($1, $2)`,
+      [villaId, { name: `Villa ${villaId}`, price, capacity }],
+    );
+    await pool.query(
+      `INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ($1, $2, $3, $4)`,
+      [villaId, `Villa ${villaId}`, price, capacity],
+    );
+    return villaId;
+  };
+
+  // Inserts a booking row directly, bypassing the API (e.g. to simulate an
+  // already-paid reservation without Stripe).
+  const seedBooking = async ({
+    villaId,
+    guestId,
+    checkIn,
+    checkOut,
+    total = 274,
+    bookingStatus = "confirmed",
+    paymentStatus = "paid",
+  }) => {
+    const result = await pool.query(
+      `INSERT INTO bookings (booking_number, villa_id, guest_id, check_in_date, check_out_date,
+         guests, nights, price_per_night, total_amount, payment_status, booking_status)
+       VALUES ($1, $2, $3, $4::date, $5::date, 2, ($5::date - $4::date), 100, $6, $7, $8)
+       RETURNING id`,
+      [`BK-T${randomUUID().slice(0, 10)}`, villaId, guestId, checkIn, checkOut, total, paymentStatus, bookingStatus],
+    );
+    return Number(result.rows[0].id);
+  };
+
+  const stop = async () => {
+    await new Promise((resolve) => server.close(resolve));
+    await pool.end();
+    await db.closePool();
+    await postgres.stop();
+    await rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  };
+
+  return { api, pool, baseUrl, createUser, seedVilla, seedBooking, stop };
+};
+
+// YYYY-MM-DD for "today + n days", computed in UTC to stay timezone-neutral.
+export const daysFromNow = (n) => {
+  const d = new Date();
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+};

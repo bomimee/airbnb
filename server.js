@@ -1,3 +1,5 @@
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
@@ -1191,18 +1193,32 @@ app.use((err, req, res, _next) => {
   res.status(500).json({ error: err.message || "Internal server error" });
 });
 
-app.listen(PORT, async () => {
-  try {
-    await createTables();
-    await createPropertyTables();
-    await migrateVillaConfigsToNewTables();
-    const completed = await completePastBookings();
-    if (completed > 0) {
-      console.log(`[Bookings] ${completed} past bookings marked as completed`);
+// Initialises the schema, then listens. Exported so scripts/harness/dev-local.mjs
+// can boot the same server against a local embedded database.
+export const startServer = (port = PORT) =>
+  app.listen(port, async () => {
+    try {
+      await createTables();
+      await createPropertyTables();
+      await migrateVillaConfigsToNewTables();
+      const completed = await completePastBookings();
+      if (completed > 0) {
+        console.log(`[Bookings] ${completed} past bookings marked as completed`);
+      }
+      console.log(`Server listening on http://localhost:${port}`);
+    } catch (error) {
+      console.error("Failed to initialize database:", error);
+      process.exit(1);
     }
-    console.log(`Server listening on http://localhost:${PORT}`);
-  } catch (error) {
-    console.error("Failed to initialize database:", error);
-    process.exit(1);
-  }
-});
+  });
+
+export { app };
+
+// Start only when run directly (`node server.js`). Tests import `app` and bind
+// it to an ephemeral port against an embedded test database.
+const isMainModule =
+  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMainModule) {
+  startServer();
+}

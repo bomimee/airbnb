@@ -1,0 +1,224 @@
+# Sentilow 보완 플랜
+
+발리 빌라(현재 `sunrise`, `sunset` 2채) 직접 예약 사이트를 **실제 돈과 실제 예약을 맡길 수 있는 수준**으로 만드는 작업 순서다.
+작업 규칙은 [CLAUDE.md](../CLAUDE.md), 검증은 `npm run verify` 하나로 한다.
+
+- 위에서 아래로 진행한다. 한 번에 **작업 하나**(예: `P1-3`)만 한다.
+- 작업을 끝내면 체크박스를 `[x]`로 바꾸고 맨 아래 **진행 로그**에 한 줄 남긴다.
+- `tests/`의 `{ todo: "PLAN Px-y" }` 테스트가 그 작업의 완료 기준이다. 작업이 끝나면 `todo` 옵션을 지워 일반 테스트로 만든다.
+- 🔶 표시는 **소유자 결정이 필요한 항목**이다. 결정 전에는 적힌 "기본 가정"으로 진행하되, 값은 반드시 설정으로 빼서 나중에 바꿀 수 있게 한다.
+
+---
+
+## 1. 현재 상태 (2026-12-10 기준, 코드와 테스트로 확인한 것)
+
+구조: React 19 + Vite SPA(`src/`), Express 단일 파일 API([server.js](../server.js), 1,200줄), PostgreSQL 쿼리 모음([db.js](../db.js)), Stripe, JWT + Google OAuth.
+
+| 요구 기능 | 지금 있는 것 | 상태 |
+|---|---|---|
+| 빌라 정보·사진 관리 | 호스트 콘텐츠 편집, 사진/섹션 CRUD | 동작. 사진이 base64로 DB에 저장됨 |
+| 기본가·기간별 가격 | `date_pricing` 기간 규칙 추가/삭제 | 부분 동작. 화면 가격과 결제 가격의 출처가 다름 |
+| 성수기/비수기 조정 | 없음 (기간 규칙 수동 입력뿐) | 없음 |
+| 날짜 차단 | 호스트 달력에서 하루씩 토글 | **예약 검증에 반영 안 됨** |
+| 예약 신청 | `POST /api/bookings`, 결제 intent 생성 | **현재 항상 500** (P0-1) |
+| 중복 예약 방지 | 확정 예약끼리만 앱 코드로 겹침 검사 | 경쟁 조건·차단일·결제 대기 건 무방비 |
+| 결제 | Stripe PaymentIntent + 웹훅 | 구현됨. 웹훅 검증·멱등성 부족 |
+| 무료 취소·자동 환불 | 7일/2일 기준 환불 계산 + Stripe 환불 | **계산이 항상 0원, 환불 안 하고 "환불됨" 표시** |
+| 예약 조회(게스트) | 로그인 후 대시보드 | **본인 예약 취소가 항상 403** (P0-2) |
+| 게스트 메시지 | 없음 (이메일 발송 자체가 없음) | 없음 |
+| 테스트/CI/배포 | 이번에 추가한 하네스뿐 | 배포 구성 없음 |
+
+### 확인된 결함 목록
+
+테스트로 재현된 것은 (T), 코드 열람으로 확인한 것은 (C).
+
+**예약이 아예 안 되는 문제**
+1. (T) `isBookingConflict`의 `$4 IS NULL OR id <> $4`가 PostgreSQL에서 `could not determine data type of parameter $4`로 실패 → 예약 생성, 결제 intent 생성, 가용성 조회가 모두 500. [db.js:203](../db.js#L203)
+2. (T) `Number(booking.guest_id) === req.user.id` — pg가 BIGINT를 문자열로 돌려주므로 항상 false → 게스트는 자기 예약을 취소할 수 없다(403). [server.js](../server.js) 취소 핸들러
+
+**중복 예약**
+3. (T) 호스트가 막은 날짜(`availability_blocks`)를 서버가 예약 검증에 쓰지 않는다.
+4. (T) 겹침 검사와 INSERT 사이에 잠금·제약이 없어 동시 요청 둘 다 성공한다. `pending` 예약은 날짜를 잡지 않아, 두 게스트가 같은 날짜를 각자 결제할 수 있다.
+5. (C) 게스트 달력은 서버 가용성을 모른다. `/api/blocked-dates`는 호스트 전용이고, 게스트 화면은 localStorage 기본값(2026년 7월 하드코딩)과 **자기 예약만**으로 판단한다. [AppContext.jsx:38](../src/context/AppContext.jsx#L38), [AppContext.jsx:713](../src/context/AppContext.jsx#L713)
+6. (C) 웹훅의 `markBookingPaid`는 예약이 이미 취소/만료됐거나 그 사이 다른 확정 예약이 생겼는지 확인하지 않는다.
+
+**돈**
+7. (T) `computeRefundPolicy`가 pg `Date` 객체를 문자열로 이어 붙여 `Invalid Date` → 환불율이 항상 0.
+8. (C) 환불이 실행되지 않았어도(Stripe 미설정, 결제 참조 없음, 금액 0) `payment_status='refunded'`로 기록한다. 환불 기록 테이블·멱등키·실패 처리 없음.
+9. (C) 호스트가 취소해도 게스트 취소 정책이 적용된다(체크인 임박 시 게스트가 0원 환불).
+10. (C) 정책 표기가 서로 다르다: 서버 7일 100%/2일 50%, 푸터 "14일 전 무료 취소", 취소 팝업 "mock refund".
+11. (T) 화면은 `villa_configs.config.price`를, 결제는 `properties.price_per_night`를 쓴다. 후자는 최초 1회 복사 후 갱신되지 않아(`upsertProperty` 미사용) **호스트가 가격을 바꿔도 청구액이 안 바뀐다.**
+12. (T) 날짜를 로컬 자정 `Date`로 만든 뒤 `toISOString()`으로 키를 뽑아, UTC 동쪽(발리 UTC+8, 한국 UTC+9)에서 시즌 요금이 하루 밀린다. 예약 날짜도 `2031-07-08T16:00:00.000Z` 같은 타임스탬프로 응답된다. 프론트 달력에도 같은 패턴이 있다.
+13. (C) 웹훅: `STRIPE_WEBHOOK_SECRET`이 없으면 서명 없는 요청을 받는다. 처리 중 예외를 삼키고 200을 돌려줘 Stripe가 재시도하지 않는다. 이벤트 중복 처리·결제 금액 대조 없음.
+14. (C) 청소비 $50, 세금 12%, 통화 USD가 코드 상수다. 기간 요금 겹침 검사(`OVERLAPS`)는 끝점이 같은 날 겹치는 경우를 놓친다(T). 음수 가격·역전된 기간이 500으로 떨어진다(T).
+
+**보안·운영**
+15. (C) **`.env.example`에 실제 Neon DB 비밀번호가 커밋되어 GitHub에 올라가 있었다.** 파일은 이번에 지웠지만 git 기록에 남아 있으므로 비밀번호 교체가 필요하다(🔶 D1).
+16. (C) `JWT_SECRET` 미설정 시 `"supersecretjwtkey"`로 서명한다.
+17. (T) 로그인 응답에 `password_hash`가 포함된다.
+18. (C) Google OAuth: redirect URI가 `localhost`로 하드코딩(`GOOGLE_REDIRECT_URI` 미사용), `state` 없음, `email_verified` 미확인 상태로 이메일이 같은 기존 계정에 연결, JWT를 URL 쿼리로 전달.
+19. (C) rate limit·helmet 없음, JSON body 100MB, 입력 검증 거의 없음, 호스트 계정을 만드는 방법이 DB 직접 수정뿐.
+20. (C) 서버가 부팅할 때마다 `CREATE TABLE`/`ALTER TABLE`을 실행하고 실패를 무시한다. 마이그레이션 이력 없음. `completePastBookings`는 부팅 때만 돈다. `pending` 예약 만료 없음.
+21. (C) [sql/airbnb_like_schema.sql](../sql/airbnb_like_schema.sql)은 `DROP TABLE ... CASCADE`로 시작하며 현재 스키마와도 다르다. **실행 금지.**
+22. (C) 프론트: URL 라우팅 없음(새로고침하면 홈, 결제 완료 URL 없음), 빌라 ID 하드코딩, 예약·차단일·리뷰를 localStorage에 캐시, [AppContext.jsx](../src/context/AppContext.jsx) 1,000줄, ESLint 오류 48개.
+
+참고: `test` 브랜치에 `createApp({ env, db })` 주입 구조, 인증 복구, 마이그레이션 시도가 남아 있다. main과 갈라져 있어 병합 대상은 아니고, 설계 참고용으로만 본다.
+
+---
+
+## 2. 🔶 소유자 결정 필요
+
+| ID | 질문 | 결정 전 기본 가정 |
+|---|---|---|
+| D1 | ✅ 결정(2026-12-10): `.env`의 DB는 운영용이지만 **출시 전이라 실데이터가 없고, 출시 직전에 초기화**한다. 그때까지 개발·수동 테스트에 써도 된다. | 자동 테스트는 계속 임베디드 DB만 쓴다. 원격 DB로 서버를 띄우려면 소유자가 `.claude/allow-remote-db` 파일을 만든다. 유출 비밀번호 교체는 여전히 필요. 출시 절차는 P6-3 참고 |
+| D2 | ✅ 결정(2026-12-10, 갱신): **PayPal로 먼저 출시하고, Xendit은 계정이 준비되면 카드 결제용으로 추가**한다. 소유자는 인도네시아 개인 계좌만 있고 법인 계좌가 없다. Stripe는 쓰지 않는다. | PayPal은 USD로 청구·환불(환율 설정 불필요). Xendit은 IDR 청구(환율 설정 필요). 구현은 P3-3(PayPal), P3-5(Xendit). 키를 받기 전까지는 가짜 어댑터로 개발한다 |
+| D3 | 취소·환불 정책 수치 | 푸터에 공개된 "체크인 14일 전까지 100%"를 기준으로, 이후 구간은 설정값(기본: 7일 전까지 50%, 이후 0%) |
+| D4 | 세금·서비스료율, 청소비. (Xendit 추가 시에만) USD→IDR 적용 환율 | 12%, $50 유지. 가격과 PayPal 청구는 USD. 환율은 P3-5에서 호스트 설정값으로 추가(미설정이면 Xendit 결제 수단을 숨긴다). 모두 빌라별 설정으로 이동 |
+| D5 | ✅ 결정(2026-12-10): Airbnb·Booking.com 등과 **병행 판매한다.** | iCal 동기화는 필수 → P1-7로 이동 |
+| D6 | 게스트 연락 채널 | 이메일 + 사이트 내 메시지. WhatsApp은 링크만 |
+| D7 | 즉시 확정인가, 호스트 승인제인가? | 결제 완료 시 즉시 확정 |
+| D8 | 빌라는 2채 고정인가? | 고정. 단 ID 하드코딩은 제거(P4-1) |
+
+---
+
+## 3. 작업 순서
+
+### P0 — 지금 깨져 있는 것 (반나절)
+
+- [ ] **P0-1 예약 충돌 쿼리 수정.** `isBookingConflict`의 파라미터에 타입을 준다(`$4::bigint`). 같은 패턴이 다른 쿼리에 없는지 `db.js` 전체 확인.
+  완료: `PLAN P0-1` 테스트 5개 통과.
+- [ ] **P0-2 ID 타입 통일.** pg 타입 파서로 BIGINT(OID 20)를 Number로 받게 하고, `===` 비교 지점을 전부 점검한다(취소, 리뷰 수정/삭제).
+  완료: `PLAN P0-2` 테스트 통과. 이때 `PLAN P3-2` 테스트가 실패로 바뀌는 것이 정상이다(환불 버그가 드러남).
+- [ ] **P0-3 비밀값 안전장치.** `JWT_SECRET` 없으면 부팅 실패. `STRIPE_WEBHOOK_SECRET` 없으면 `/webhook`은 400. 테스트 환경은 [tests/helpers/testEnv.js](../tests/helpers/testEnv.js)에서 값을 주입하므로 영향 없음.
+  완료: 두 경우를 검증하는 테스트 추가.
+- [ ] **P0-4 🔶 D1 처리 안내.** 코드 작업 없음. 소유자에게 (a) Neon 비밀번호 교체, (b) 개발용 Neon 브랜치 생성 후 `.env`를 그쪽으로 변경, (c) GitHub 저장소 공개 여부 확인을 요청하고 결과를 진행 로그에 적는다.
+
+### P1 — 중복 예약이 절대 일어나지 않게 (핵심)
+
+- [ ] **P1-1 날짜 처리 일원화.**
+  - pg `DATE`(OID 1082)를 문자열 `YYYY-MM-DD` 그대로 받도록 타입 파서 설정. `block_date.toISOString()` 같은 변환 제거.
+  - `lib/dates.js`(서버·프론트 공용, 순수 함수): `addDays`, `nightsBetween`, `eachNight`, `todayInVillaTz`(Asia/Makassar). 문자열과 UTC 연산만 쓴다. 로컬 `Date` → `toISOString()` 조합 금지.
+  - `calculateStayTotal`, `assertDatesValid`, `computeRefundPolicy`와 프론트 달력([BookingEngine.jsx](../src/views/BookingEngine.jsx), [HostDashboard.jsx](../src/views/HostDashboard.jsx), [Home.jsx](../src/views/Home.jsx), `getDatesInRange`)을 이 모듈로 교체.
+  완료: `PLAN P1-1` 테스트 2개 통과 + `lib/dates.js` 단위 테스트(월말, 연말, 윤년).
+- [ ] **P1-2 마이그레이션 체계.** `sql/migrations/NNN_설명.sql` + `schema_migrations` 테이블 + `npm run migrate`. 현재 스키마를 `001_baseline.sql`로 옮기되 **기존 DB에 다시 실행해도 안전**해야 한다(`IF NOT EXISTS`). 서버 부팅 시의 `createTables`/`createPropertyTables`/`ALTER` 반복을 제거하고 테스트 헬퍼도 마이그레이션 러너를 쓰게 바꾼다. `sql/airbnb_like_schema.sql` 삭제. 이후 모든 스키마 변경은 새 마이그레이션 파일로만 한다(전진 전용, DROP 금지).
+  완료: 빈 DB와 기존 스키마 DB 양쪽에서 러너가 성공하는 테스트.
+- [ ] **P1-3 차단일 반영 + 공개 캘린더 API.**
+  - 예약 가능 판정을 한 함수로 모은다: 활성 예약(P1-4의 정의) **또는** 차단일과 겹치면 불가.
+  - `GET /api/properties/:villaId/calendar?from=YYYY-MM-DD&to=YYYY-MM-DD` (인증 불필요): 날짜별 `{ date, available, price }`. 예약자 정보는 절대 포함하지 않는다.
+  - 차단 API를 기간 단위로 바꾸고(`POST /api/properties/:villaId/blocks { startDate, endDate, reason }`, `DELETE`), 활성 예약이 있는 날짜는 차단 거부(409).
+  완료: `PLAN P1-3` 테스트 2개 통과 + 캘린더 응답 테스트(예약일·차단일이 `available:false`, 개인정보 없음).
+- [ ] **P1-4 DB 수준 중복 방지 + 결제 대기 홀드.**
+  - 마이그레이션: `btree_gist` 확장, `bookings`에 `hold_expires_at`, `EXCLUDE USING gist (villa_id WITH =, daterange(check_in_date, check_out_date, '[)') WITH &&) WHERE (booking_status IN ('pending','confirmed'))`. 테스트 DB(PG 18)와 Neon 모두 `btree_gist`를 지원한다. **적용 전 기존 데이터에 겹치는 행이 있는지 검사하는 쿼리를 마이그레이션 주석과 로그에 남긴다.**
+  - `pending`은 결제 대기 홀드다(기본 15분, 설정값). 만료된 홀드는 정리 작업이 `cancelled`로 바꾼다(P3-4에서 스케줄링, 여기서는 예약 생성 직전에 해당 빌라의 만료 홀드를 정리).
+  - 예약 생성은 한 트랜잭션: 빌라 단위 `pg_advisory_xact_lock` → 만료 홀드 정리 → 차단일 검사 → INSERT. 제약 위반(23P01)은 409로 변환.
+  - 같은 게스트의 재시도는 기존 홀드를 재사용한다(현재의 `clearPendingBookings` 흐름 정리).
+  - 웹훅 결제 성공 시 예약이 이미 `cancelled`(홀드 만료)면 확정하지 말고 전액 환불 대상으로 넘긴다(P3-3과 연결, 여기서는 확정만 막고 TODO 테스트를 남긴다).
+  완료: `PLAN P1-4` 테스트 2개 통과 + 홀드 만료 후 다른 게스트가 예약 가능한지 테스트. **이 작업은 `booking-reviewer` 서브에이전트 리뷰 필수.**
+- [ ] **P1-5 예약 입력 검증.** 인원 ≤ 정원, 최소/최대 숙박일(빌라 설정), 예약 가능 기간(예: 오늘부터 18개월), 날짜 형식 엄격 검증(`YYYY-MM-DD` 정규식 + 실제 날짜). 검증은 `zod` 스키마로 통일하고 이후 엔드포인트도 같은 방식으로 한다.
+  완료: `PLAN P1-5` 테스트 통과 + 경계값 테스트.
+- [ ] **P1-6 프론트 가용성을 서버 기준으로.** 게스트 달력·홈 검색이 P1-3 캘린더 API를 쓴다. `sentilow_bookings`, `sentilow_blocked_dates` localStorage 캐시와 하드코딩된 2026-07 차단일·달력 초기 월을 제거. 예약 실패(409) 시 달력을 다시 불러오고 안내 문구 표시.
+  완료: `npm run dev:local` + `npm run dev`로 게스트 A가 예약한 날짜가 게스트 B(다른 브라우저 프로필)에게 막혀 보이는지 직접 확인하고 진행 로그에 기록.
+- [ ] **P1-7 외부 채널 iCal 동기화 (D5 확정으로 필수).**
+  - 내보내기: 빌라별 `GET /ical/:villaId/:secret.ics` — 확정 예약(결제 대기 홀드는 제외)과 호스트 차단일을 VEVENT로 내보낸다. 예약자 정보는 넣지 않는다. secret은 빌라별 무작위 토큰이고 호스트가 재발급할 수 있다.
+  - 가져오기: `external_calendars(villa_id, name, url, last_synced_at, last_error)`. 주기 작업(기본 15분)이 각 URL을 받아 `availability_blocks`에 `source='ical:<id>'`와 외부 UID를 붙여 반영한다. 외부에서 사라진 이벤트는 해당 source의 차단만 해제한다(호스트 수동 차단은 건드리지 않는다). P1-3에서 기간 단위로 바꾼 차단 구조를 쓴다.
+  - 충돌 처리: 가져온 외부 예약이 이미 확정된 직접 예약과 겹치면 **자동 취소하지 않고** 호스트 대시보드에 경고로 올린다(메일 알림은 P4-3 이후).
+  - 호스트 화면: 채널별 URL 등록, 마지막 동기화 시각·오류 표시, "지금 동기화" 버튼, 내보내기 URL 복사. 채널 쪽 반영은 수 분~수 시간 늦으므로 실시간 방지가 아니라는 안내 문구를 넣는다.
+  - 파서는 종일 이벤트(`DTSTART;VALUE=DATE`, DTEND는 배타), 시각이 있는 이벤트, 줄 접힘(folding)을 처리한다. 가져오는 URL은 http(s)만 허용하고 사설 IP 대역 요청을 막는다(SSRF).
+  완료: 고정 .ics 픽스처로 파서 단위 테스트, 가져온 날짜가 예약 409·캘린더 `available:false`가 되는 테스트, 외부 이벤트 삭제 시 해제 테스트, 내보내기에 개인정보가 없는지 테스트. `booking-reviewer` 리뷰 필수.
+
+### P2 — 가격 관리
+
+- [ ] **P2-1 가격의 출처를 하나로.** `properties`가 기준이다. 기본가, 청소비, 세율, 통화, 정원, 최소 숙박일을 `properties` 컬럼으로 두고 `PUT /api/properties/:villaId`로 수정한다. `villa_configs.price`는 읽기 호환만 남기고 UI는 properties 값을 표시. `PUT /api/villa-configs`로 가격이 들어오면 properties에도 반영(이행 기간).
+  `POST /api/quotes { villaId, checkInDate, checkOutDate, guests }` → 야간별 요금·수수료·총액·적용 취소정책. **프론트는 금액을 직접 계산하지 않고 이 응답만 표시한다.** 결제 생성도 같은 함수를 호출한다.
+  완료: `PLAN P2-1` 테스트 통과 + 견적 총액 = 예약 `total_amount` 테스트.
+- [ ] **P2-2 요금 규칙 검증·수정.** 겹침 검사를 양끝 포함 기준으로 수정(`daterange(start, end, '[]')`), 음수·0·역전 기간은 400, `PUT /api/properties/:villaId/pricing/:id` 추가, 삭제·수정 시 villaId 소속 확인.
+  완료: `PLAN P2-2` 테스트 2개 통과.
+- [ ] **P2-3 시즌·요일 요금.** 요금 계산을 `lib/pricing.js` 순수 함수로 분리하고 우선순위를 명시: 특정 기간 규칙 > 시즌 > 주말 가산 > 기본가.
+  - 시즌: 이름(성수기/비수기/피크), 기간(연도 지정 또는 매년 반복), 고정가 또는 기본가 대비 ±%, 시즌별 최소 숙박일.
+  - 주말 가산(금·토 ±% 또는 고정가), 장기 숙박 할인(7박·28박 %).
+  - 일괄 조정: "선택 기간 전체 +10%" 같은 작업은 규칙 한 줄로 표현(행을 날짜별로 복제하지 않는다).
+  완료: `lib/pricing.js` 단위 테스트(우선순위, 시즌 경계, 매년 반복, 반올림) + API 테스트. 금액은 정수(최소 통화 단위)로 계산한다.
+- [ ] **P2-4 호스트 가격 캘린더.** 월 달력 한 화면에 날짜별 적용가·예약·차단을 표시. 날짜 범위를 드래그해 가격 지정/차단/해제. 시즌 목록 편집. 이미 예약된 날짜의 가격을 바꿔도 **기존 예약 금액은 변하지 않음**을 UI에 표시(예약에 금액 스냅샷이 있음).
+  완료: `dev:local`에서 직접 조작해 확인 + 스크린샷을 진행 로그에 경로로 남김.
+
+### P3 — 결제·환불
+
+- [x] **P3-0 결제사 확정 → PayPal 먼저, Xendit은 나중에 추가 (2026-12-10 소유자 결정, 같은 날 갱신).** 아래는 결정에 이른 검토 기록이다. 검토한 후보:
+  - Stripe: 지원 국가의 사업체가 있어야 가입할 수 있다. Wise USD 계좌 정보를 정산 계좌로 쓸 수 있는지는 Stripe 계정 국가에 달려 있다. **Stripe·Wise 공식 문서로 확인한 뒤 진행한다.**
+  - PayPal 등 다른 대행사: 카드 결제·환불 API가 있다. Wise로 출금할 수 있는지 확인이 필요하다.
+  - Wise 계좌이체 직접 수령: 카드 결제가 아니다. 입금 확인과 환불이 수동이거나 Wise Business API 연동이 필요하다. 이 경우 예약 확정은 입금 확인 후로 바뀌고 홀드 시간이 길어지며, "무료 취소 기간 자동 환불"은 API 송금으로 구현해야 한다.
+  완료: 선택한 결제사, 근거 링크, 예약 확정·환불 흐름의 변경점을 이 항목 아래에 적는다. 결정 전에도 P3-1, P3-2(가짜 어댑터 기준), P3-4는 진행할 수 있다.
+  **2026-12-10 조사 결과와 결정:** 사업주는 인도네시아 사업자다. 미국 LLC + Stripe, 한국 개인사업자 + 한국 PG도 검토했으나 법인 추가 설립과 두 나라 세무 부담 때문에 택하지 않았다.
+  - Stripe 인도네시아 계정은 초대제이고 IDR 결제만 받으며 **해외(국경 간) 거래를 지원하지 않는다**(Stripe 지원 문서). 해외 게스트가 대상이므로 **Stripe는 제외**한다.
+  - 인도네시아 사업자는 인도네시아 중앙은행 규정상 카드 결제를 **IDR로만 정산**받는다(Xendit 정산 문서). 따라서 Wise USD 계좌는 카드 결제의 정산 계좌가 될 수 없고, 사업자 명의의 인도네시아 은행 계좌(IDR)가 필요하다.
+  - **결정: Xendit.** 해외 발급 카드 결제, 전액·부분 환불 API(`POST /refunds`), 웹훅을 제공한다. 대안은 Midtrans(금액을 IDR로 변환해 청구, 환불 API 있음).
+  - 설계에 생기는 변화: (1) 화면 가격은 USD로 보여 주되 **청구는 IDR**이다. 호스트가 정하는 환율(설정값)로 견적 시점에 IDR 금액을 확정하고, 예약에 USD 표시가·적용 환율·IDR 청구액을 모두 스냅샷한다. (2) 환불은 **IDR 청구액 기준 비율**로 계산한다. 게스트 카드에는 환불 시점 환율로 들어가므로 결제 때와 금액이 조금 다를 수 있음을 취소 화면과 정책 페이지에 명시한다. (3) P3-3에서 기존 Stripe 코드(서버 엔드포인트, 프론트 `@stripe/*` 카드 입력)를 Xendit 어댑터로 교체한다. 카드 입력은 Xendit이 호스팅하는 결제 페이지(인보이스/결제 링크)로 넘기는 방식이 PCI 부담이 가장 적다.
+  - **2026-12-10 갱신:** 법인 계좌가 없어 Xendit 카드 결제가 바로 될지 불확실하므로 PayPal을 먼저 붙인다. PayPal 인도네시아 요금표 기준 해외 결제 수수료는 4.4% + $0.30이다. USD로 청구해 USD 잔액으로 받으면 판매자 쪽 환전은 없고, IDR로 인출할 때만 환전 수수료(3~4%)가 붙는다. 소유자가 PayPal에 확인할 것: USD 잔액의 인출처(USD 계좌 가능 여부), 신규 계정 지급 보류 조건.
+  - 소유자가 할 일(Xendit): Xendit 계정 신청, 테스트 API 키와 웹훅 검증 토큰 발급. 가입 상담 때 확인할 것: 해외 카드 수수료율, 환불 가능 기간(문서마다 6개월/365일로 다름), 다통화 청구 기능이 인도네시아 계정에서 가능한지, USD 정산용 글로벌 계정(베타) 이용 가능 여부.
+- [ ] **P3-1 취소 정책 엔진.** `lib/cancellation.js` 순수 함수: 입력(체크인 날짜, 현재 시각, 총액, 정책, 취소 주체) → 환불율·환불액·사유. 빌라 시간대 기준. 호스트 취소는 항상 100%. 정책은 빌라 설정(🔶 D3)이고 **예약 시점의 정책을 예약 행에 스냅샷**한다. `GET /api/bookings/:id/cancellation-preview`로 취소 전 환불액을 보여 준다.
+  완료: `PLAN P3-1` 테스트 2개 통과 + 경계(정확히 14일 전, 체크인 당일, 체크인 이후) 단위 테스트.
+- [ ] **P3-2 환불 실행의 신뢰성.** `refunds` 테이블(예약, 금액, 상태 `pending|succeeded|failed`, provider 참조, 멱등키). 순서: 예약을 `cancelled`로 → 환불 행 `pending` 생성 → 결제 어댑터의 환불 호출(멱등키 = 환불 행 ID) → 성공 시에만 `succeeded`와 `payment_status` 갱신. 실패는 `failed`로 남기고 호스트에게 알림, 재시도 엔드포인트(호스트). `payment_status`에 `partially_refunded` 추가. 결제사의 환불 완료 웹훅으로 대조. 환불 금액은 IDR 청구액 기준으로 계산한다(P3-0).
+  완료: `PLAN P3-2` 테스트 통과 + 결제 어댑터 가짜 구현으로 성공/실패/재시도/중복 호출 테스트.
+- [ ] **P3-3 결제 어댑터 + PayPal 연동 + 웹훅 강화.** 시작 전에 PayPal 공식 문서(developer.paypal.com, Orders v2 / Payments v2 / Webhooks)에서 현재 API 형식을 확인한다. 아래 이름은 방향이고 세부 필드는 문서를 따른다.
+  - `lib/payments/`에 어댑터 인터페이스(`createPayment`, `capturePayment`, `getPayment`, `refund`, `verifyWebhook`)와 구현: `paypal.js`, 테스트용 `fake.js`. 서버 코드는 어댑터만 부른다. 예약·결제 행에는 **청구 통화와 청구액**(PayPal은 USD)을 기록하고 환불은 그 통화·금액 기준으로 계산한다. 결제 수단이 늘어도 이 구조가 그대로 쓰이게 한다(P3-5).
+  - 결제 흐름: 견적(USD) → 홀드 예약 생성 → 서버가 PayPal 주문 생성(금액은 서버 견적, 예약 ID를 custom/invoice id로) → 프론트의 PayPal 버튼에서 게스트 승인 → **서버가 capture 호출** → capture 결과와 웹훅(capture 완료) 중 먼저 온 쪽에서 금액·통화·예약 ID를 대조한 뒤 확정. 두 경로가 모두 와도 한 번만 확정되어야 한다. 카드 번호는 우리 서버·프론트를 지나지 않는다.
+  - 홀드 만료와 capture 경합: capture 직전에 홀드가 유효한지 같은 트랜잭션 잠금 안에서 확인하고, 만료됐으면 capture하지 않는다. 이미 capture됐는데 예약이 취소·만료 상태면 자동 전액 환불 + 양쪽 알림.
+  - 기존 Stripe 제거: 서버의 checkout-session·payment-intent 엔드포인트와 `/webhook`의 Stripe 처리, 프론트 [PaymentGateway.jsx](../src/views/PaymentGateway.jsx)의 카드 입력, `stripe`·`@stripe/*` 의존성, `STRIPE_*` 환경변수. `payments.provider` 컬럼은 그대로 쓰고 기존 행은 건드리지 않는다.
+  - 웹훅: PayPal 서명 검증 필수(실패 시 401), `webhook_events(event_id unique)`로 멱등 처리, 처리 실패 시 5xx로 재시도 유도. 환불 완료·분쟁(dispute) 이벤트도 받아 예약에 기록하고 호스트에게 알린다.
+  - 프론트: 금액은 견적 API 값만 표시. 결제 후 `/checkout/:bookingId` 화면은 확정될 때까지 `GET /api/bookings/:id`를 폴링한다.
+  - 환불 시 PayPal이 수수료 일부를 돌려주지 않는다. 호스트 화면의 환불 내역에 "게스트 환불액"과 "호스트 순손실(수수료)"을 구분해 보여 준다.
+  - 새 환경변수(`PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET`, `PAYPAL_WEBHOOK_ID`, `PAYPAL_ENV=sandbox|live`, 프론트용 `VITE_PAYPAL_CLIENT_ID`)는 `.env.example`에 있다. 자동 테스트는 fake 어댑터만 쓰고, sandbox 키로 하는 확인은 수동으로 한다. live 키로 결제·환불을 호출하는 테스트는 만들지 않는다.
+  완료: fake 어댑터로 정상 결제, capture와 웹훅 중복, 금액 불일치, 만료된 홀드에 대한 capture, 서명 실패 테스트. `booking-reviewer` 리뷰 필수.
+- [ ] **P3-4 예약 상태 머신과 정기 작업.** 상태 전이를 한 모듈에 정의(`pending → confirmed → completed`, `pending/confirmed → cancelled`), 허용되지 않는 전이는 예외. 모든 전이를 `booking_events`에 기록(누가, 언제, 무엇을). 정기 작업(홀드 만료, 지난 예약 완료 처리, 실패 환불 재시도 알림)은 `node-cron` 또는 호스팅 스케줄러로 실행하고 중복 실행에 안전해야 한다.
+  완료: 전이 단위 테스트 + 작업 함수를 직접 호출하는 테스트.
+- [ ] **P3-5 (Xendit 계정 준비 후) Xendit 카드 결제 추가.** 선행 조건: 소유자가 Xendit에서 해외 발급 카드 결제가 가능한 계정(개인 계정으로 되는지 확인, 안 되면 법인 계좌 개설 후 비즈니스 계정)과 테스트 키를 확보. 조건이 안 되면 이 작업은 건너뛴다.
+  - `lib/payments/xendit.js` 추가. Xendit이 호스팅하는 결제 페이지를 만들고(예약 ID를 external id로, 만료 = 홀드 만료) 결제 완료 웹훅으로만 확정한다. 검증 토큰 필수.
+  - 청구는 IDR이다. 호스트 설정 환율로 견적 시점에 IDR 금액을 확정하고, 예약에 USD 표시가·적용 환율·IDR 청구액을 스냅샷한다. 환불은 IDR 청구액 기준 비율이며, 게스트 카드에는 환불 시점 환율로 들어가 금액이 조금 다를 수 있음을 취소 화면과 정책 페이지에 명시한다.
+  - 결제 화면에서 게스트가 수단을 고른다(PayPal / 카드). 환율 미설정이면 카드 수단을 숨긴다.
+  완료: fake Xendit 어댑터로 결제·웹훅·환불 테스트, 통화 스냅샷 테스트. `booking-reviewer` 리뷰 필수.
+
+### P4 — 게스트 경험과 메시지
+
+- [ ] **P4-1 URL 라우팅.** `react-router` 도입: `/`, `/villas/:villaId`, `/villas/:villaId/book`, `/checkout/:bookingId`, `/bookings/:bookingNumber`, `/account`, `/host/*`. 빌라 목록은 API에서 받고 `sunrise`/`sunset` 하드코딩 제거. 새로고침·뒤로가기·링크 공유가 동작해야 한다. `AppContext`를 auth / villas / bookings로 나누고 `src/api/client.js`(토큰, 오류 처리 공통화)를 둔다.
+  완료: 빌드 통과 + 주요 경로 직접 확인.
+- [ ] **P4-2 예약 조회.** 예약 상세 페이지(요금 내역, 취소 정책과 현재 환불 예상액, 결제·환불 이력, 체크인 안내). 비로그인 조회: 예약번호 + 이메일 → 이메일로 일회용 링크 발송(예약번호만으로는 조회 불가, rate limit). 예약번호는 추측 불가능하게 생성(`crypto.randomBytes`).
+  완료: API 테스트(타인 예약 조회 불가, 링크 만료, 1회 사용).
+- [ ] **P4-3 이메일 알림.** `lib/mailer/` 어댑터(Resend 등 + 테스트 fake). `outbox` 테이블에 먼저 쓰고 워커가 발송·재시도한다(예약 트랜잭션과 메일 발송을 분리). 템플릿: 예약 확정(요금·정책·주소), 결제 영수증, 취소·환불 안내, 호스트용 신규 예약/취소 알림, 체크인 N일 전 안내. 영어 기본, 템플릿은 호스트가 문구 수정 가능.
+  완료: 각 이벤트에서 outbox 행이 생기는지 테스트 + 워커 재시도 테스트.
+- [ ] **P4-4 호스트↔게스트 메시지.** `messages`(booking_id, sender, body, read_at). 예약 상세에 대화 스레드, 호스트 대시보드에 예약별 받은편지함과 미확인 표시, 새 메시지는 상대에게 이메일 알림. 호스트용 저장 답변(체크인 방법, 와이파이, 공항 픽업). 권한: 해당 예약의 게스트와 호스트만.
+  완료: 권한 테스트(타인 예약 스레드 접근 403) + 알림 outbox 테스트.
+- [ ] **P4-5 예약 시 게스트 정보.** 대표자 이름, 전화/WhatsApp, 국적, 도착 예정 시간, 요청 사항. 호스트 예약 목록·상세에 표시. 개인정보는 필요한 범위만 저장하고 로그에 남기지 않는다.
+
+### P5 — 인증·보안
+
+- [ ] **P5-1 인증 누수 수정.** 로그인/회원가입 응답에서 `password_hash` 제거. OAuth: `GOOGLE_REDIRECT_URI` 사용, `state` 검증, `email_verified` 확인 후에만 기존 계정 연결, JWT를 쿼리 대신 일회용 코드 교환 또는 `httpOnly` 쿠키로 전달.
+  완료: `PLAN P5-1` 테스트 통과 + OAuth 콜백 테스트(fetch 모킹).
+- [ ] **P5-2 기본 방어.** `helmet`, 인증·조회 엔드포인트 rate limit, JSON body 1MB(이미지 업로드는 P5-4 이후 별도 경로), 모든 쓰기 엔드포인트 zod 검증, 500 응답에 내부 오류 메시지 노출 금지, CORS 운영 도메인 고정.
+- [ ] **P5-3 계정 관리.** 비밀번호 재설정(해시된 일회용 토큰, 30분), 비밀번호 최소 요건, `npm run create-host -- --email ...`(호스트 계정 생성 스크립트), 토큰 무효화를 위한 `token_version`.
+- [ ] **P5-4 이미지 저장소.** base64를 DB에 넣는 방식을 객체 저장소(Cloudflare R2/S3/Cloudinary 중 소유자 선택) 직접 업로드로 교체. DB에는 URL만. 기존 데이터 이관 스크립트(실행은 소유자 승인 후). `/api/villa-configs`의 MB 단위 로그와 응답 축소.
+
+### P6 — 운영 준비
+
+- [ ] **P6-1 코드 정리.** `server.js`를 `routes/` + `services/`로 분리, ESLint 오류 0으로 만들고 `scripts/harness/lint-ratchet.mjs` 대신 `eslint .`를 verify에 사용. 패키지 이름 `salesforce` → `sentilow`, README를 실제 실행 방법으로 교체.
+- [ ] **P6-2 CI.** GitHub Actions: `npm ci` → `npm run verify`. main 보호.
+- [ ] **P6-3 배포.** **출시 전 DB 초기화(D1)**: 사진이 DB에 들어 있는 동안 전체 포맷은 빌라 콘텐츠까지 지운다. 빌라 정보·사진·요금 설정은 남기고 테스트 예약·결제·계정만 지우는 스크립트를 만들고, 실행 전 백업하며, 실행은 소유자가 직접 한다. 초기화 후 `.claude/allow-remote-db` 파일을 지우고 실결제 키로 교체한다. 호스팅 결정(🔶), 환경변수 목록, HTTPS, DB 연결까지 확인하는 `/api/health`, 구조화 로그, Sentry, Neon 백업·복구 절차 문서, 마이그레이션 배포 순서.
+- [ ] **P6-4 정책·법적 페이지.** 취소·환불 정책 페이지를 **설정값에서 생성**해 코드와 문구가 어긋나지 않게 한다(푸터의 "14 days" 포함). 이용약관, 개인정보 처리방침, 하우스 룰.
+- [ ] **P6-5 E2E.** Playwright로 "검색 → 예약 → (가짜 결제) → 조회 → 취소" 한 줄기 테스트를 `dev:local` 위에서 실행.
+
+### P7 — 선택
+
+- [ ] **P7-2 매출 리포트.** 월별 매출·점유율·평균 단가, CSV 내보내기.
+- [ ] **P7-3 다국어·다통화 표시.**
+
+---
+
+## 4. 진행 로그
+
+작업을 끝낼 때마다 한 줄: `날짜 · 작업 ID · 한 일 · verify 결과(passed/todo 수) · 남은 문제`
+
+- 2026-12-10 · 하네스 · 테스트 환경(임베디드 PG), `npm run verify`, 가드 훅, 로컬 개발 서버 추가. 기준선: passed 8 · failed 0 · todo 20. ESLint 오류 48.
+- 2026-12-10 · P3-0 조사 · 인도네시아 사업자 → Stripe 제외, Xendit 권고(IDR 청구·정산, USD 표시). 소유자 확인과 Xendit 가입 대기.
+- 2026-12-10 · 결정 반영 · D1(출시 전까지 운영 DB를 개발용으로 사용, 출시 직전 초기화), D2(Wise USD 정산, 결제사는 P3-0에서 확정), D5(외부 채널 병행 → iCal을 P1-7로 이동).
+- 2026-12-10 · P3-0 완료 · 소유자 결정: Xendit. D2 확정, D4에 환율 설정 추가, P3-3을 Xendit 연동으로 재작성. 남은 일: 소유자의 Xendit 계정 신청과 테스트 키 발급.
+- 2026-12-10 · P3-0 후속 · 소유자는 인도네시아 개인 계좌만 있고 법인 계좌가 없음. Xendit 개인(Individual) 계정은 본인 명의 계좌로 정산 가능하나 **해외 카드 결제가 개인 계정에서 되는지 미확인** → 소유자가 Xendit에 문의 중. 안 되면 법인 계좌 개설(또는 PT Perorangan 설립) 후 비즈니스 계정으로 전환. 코드 영향 없음(어댑터는 계정 유형과 무관).
+- 2026-12-10 · 결제 방향 갱신 · 소유자 결정: PayPal 먼저(USD 청구), Xendit은 계정 준비 후 추가. P3-3을 PayPal 연동으로 재작성, P3-5(Xendit) 신설, D2·D4 갱신. 남은 일: 소유자의 PayPal 비즈니스 계정 개설과 sandbox 키 발급, Xendit 문의.
