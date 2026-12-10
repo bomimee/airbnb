@@ -15,8 +15,6 @@
     "dev:local": "node scripts/harness/dev-local.mjs"
   },
   "dependencies": {
-    "@stripe/react-stripe-js": "^6.8.0",
-    "@stripe/stripe-js": "^9.10.0",
     "bcrypt": "^5.1.1",
     "cors": "^2.8.5",
     "dotenv": "^16.3.1",
@@ -25,8 +23,7 @@
     "lucide-react": "^1.21.0",
     "pg": "^8.11.2",
     "react": "^19.2.6",
-    "react-dom": "^19.2.6",
-    "stripe": "^11.18.0"
+    "react-dom": "^19.2.6"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

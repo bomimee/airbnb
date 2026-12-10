@@ -65,7 +65,7 @@ test("paid booking cancelled inside the free-cancellation window is refunded 100
 });
 
 test("a booking is only marked refunded when a refund was actually issued", { todo: "PLAN P3-2" }, async () => {
-  // No Stripe + no payment row here, so no money can have moved. The booking
+  // No payment provider + no payment row here, so no money can have moved. The booking
   // must not claim payment_status='refunded'.
   const villaId = await env.seedVilla();
   const bookingId = await env.seedBooking({

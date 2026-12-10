@@ -98,6 +98,41 @@ test("a BIGINT too large for a Number rejects the query and leaves the pool usab
   assert.equal(next.rows[0].id, 42);
 });
 
+test("the removed Stripe endpoints are gone and a forged payment event confirms nothing", async () => {
+  // Bookings may only be confirmed by a signed provider webhook (CLAUDE.md
+  // invariant 6). Until PayPal arrives (P3-3) nothing may confirm one.
+  const villaId = await env.seedVilla();
+  const bookingId = await env.seedBooking({
+    villaId,
+    guestId: guest.id,
+    checkIn: daysFromNow(100),
+    checkOut: daysFromNow(103),
+    bookingStatus: "pending",
+    paymentStatus: "pending",
+  });
+  const forged = {
+    type: "payment_intent.succeeded",
+    data: { object: { id: "pi_forged", amount: 100, metadata: { booking_id: String(bookingId) } } },
+  };
+  for (const urlPath of [
+    "/webhook",
+    "/webhook/",
+    "/api/payments/create-payment-intent",
+    "/api/payments/create-checkout-session",
+  ]) {
+    const res = await env.api(urlPath, { token: guest.token, body: forged });
+    assert.equal(res.status, 404, urlPath);
+  }
+
+  const row = await env.pool.query(
+    "SELECT booking_status, payment_status FROM bookings WHERE id = $1",
+    [bookingId],
+  );
+  assert.deepEqual(row.rows[0], { booking_status: "pending", payment_status: "pending" });
+  const payments = await env.pool.query("SELECT id FROM payments WHERE booking_id = $1", [bookingId]);
+  assert.equal(payments.rows.length, 0);
+});
+
 // ───────────── Known gaps. Remove `todo` when the PLAN task is done. ─────────────
 
 test("host-blocked dates reject a booking", { todo: "PLAN P1-3" }, async () => {

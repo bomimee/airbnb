@@ -49,10 +49,12 @@ export const startTestEnv = async () => {
   // variables that already exist, so the real `.env` values are ignored.
   process.env.DATABASE_URL = databaseUrl;
   process.env.JWT_SECRET = "test-only-secret";
-  process.env.STRIPE_SECRET_KEY = ""; // Stripe disabled: tests never call the network
-  process.env.STRIPE_WEBHOOK_SECRET = "";
   process.env.GOOGLE_CLIENT_ID = "";
   process.env.GOOGLE_CLIENT_SECRET = "";
+  // Payment providers stay off: tests never call the network (fake adapters only).
+  for (const key of ["PAYPAL_CLIENT_ID", "PAYPAL_CLIENT_SECRET", "PAYPAL_WEBHOOK_ID", "XENDIT_SECRET_KEY", "XENDIT_WEBHOOK_TOKEN"]) {
+    process.env[key] = "";
+  }
 
   const db = await import("../../db.js");
   const { app } = await import("../../server.js");
@@ -112,7 +114,7 @@ export const startTestEnv = async () => {
   };
 
   // Inserts a booking row directly, bypassing the API (e.g. to simulate an
-  // already-paid reservation without Stripe).
+  // already-paid reservation without a payment provider).
   const seedBooking = async ({
     villaId,
     guestId,

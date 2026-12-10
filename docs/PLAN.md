@@ -12,7 +12,7 @@
 
 ## 1. 현재 상태 (2026-12-10 기준, 코드와 테스트로 확인한 것)
 
-구조: React 19 + Vite SPA(`src/`), Express 단일 파일 API([server.js](../server.js), 1,200줄), PostgreSQL 쿼리 모음([db.js](../db.js)), Stripe, JWT + Google OAuth.
+구조: React 19 + Vite SPA(`src/`), Express 단일 파일 API([server.js](../server.js), 1,200줄), PostgreSQL 쿼리 모음([db.js](../db.js)), JWT + Google OAuth. 결제사는 아직 없음(Stripe는 P0-5에서 제거, PayPal은 P3-3).
 
 | 요구 기능 | 지금 있는 것 | 상태 |
 |---|---|---|
@@ -22,8 +22,8 @@
 | 날짜 차단 | 호스트 달력에서 하루씩 토글 | **예약 검증에 반영 안 됨** |
 | 예약 신청 | `POST /api/bookings`, 결제 intent 생성 | **현재 항상 500** (P0-1) |
 | 중복 예약 방지 | 확정 예약끼리만 앱 코드로 겹침 검사 | 경쟁 조건·차단일·결제 대기 건 무방비 |
-| 결제 | Stripe PaymentIntent + 웹훅 | 구현됨. 웹훅 검증·멱등성 부족 |
-| 무료 취소·자동 환불 | 7일/2일 기준 환불 계산 + Stripe 환불 | **계산이 항상 0원, 환불 안 하고 "환불됨" 표시** |
+| 결제 | 없음(Stripe 코드는 P0-5에서 제거) | **예약이 확정되지 않음.** PayPal 연동은 P3-3 |
+| 무료 취소·자동 환불 | 7일/2일 기준 환불 계산(결제사 환불 호출 없음) | **계산이 항상 0원, 환불 안 하고 "환불됨" 표시** |
 | 예약 조회(게스트) | 로그인 후 대시보드 | **본인 예약 취소가 항상 403** (P0-2) |
 | 게스트 메시지 | 없음 (이메일 발송 자체가 없음) | 없음 |
 | 테스트/CI/배포 | 이번에 추가한 하네스뿐 | 배포 구성 없음 |
@@ -44,17 +44,17 @@
 
 **돈**
 7. (T) `computeRefundPolicy`가 pg `Date` 객체를 문자열로 이어 붙여 `Invalid Date` → 환불율이 항상 0.
-8. (C) 환불이 실행되지 않았어도(Stripe 미설정, 결제 참조 없음, 금액 0) `payment_status='refunded'`로 기록한다. 환불 기록 테이블·멱등키·실패 처리 없음.
+8. (C) 환불이 실행되지 않았어도(결제사 미연결, 결제 참조 없음, 금액 0) `payment_status='refunded'`로 기록한다. 환불 기록 테이블·멱등키·실패 처리 없음.
 9. (C) 호스트가 취소해도 게스트 취소 정책이 적용된다(체크인 임박 시 게스트가 0원 환불).
 10. (C) 정책 표기가 서로 다르다: 서버 7일 100%/2일 50%, 푸터 "14일 전 무료 취소", 취소 팝업 "mock refund".
 11. (T) 화면은 `villa_configs.config.price`를, 결제는 `properties.price_per_night`를 쓴다. 후자는 최초 1회 복사 후 갱신되지 않아(`upsertProperty` 미사용) **호스트가 가격을 바꿔도 청구액이 안 바뀐다.**
 12. (T) 날짜를 로컬 자정 `Date`로 만든 뒤 `toISOString()`으로 키를 뽑아, UTC 동쪽(발리 UTC+8, 한국 UTC+9)에서 시즌 요금이 하루 밀린다. 예약 날짜도 `2031-07-08T16:00:00.000Z` 같은 타임스탬프로 응답된다. 프론트 달력에도 같은 패턴이 있다.
-13. (C) 웹훅: `STRIPE_WEBHOOK_SECRET`이 없으면 서명 없는 요청을 받는다. 처리 중 예외를 삼키고 200을 돌려줘 Stripe가 재시도하지 않는다. 이벤트 중복 처리·결제 금액 대조 없음.
+13. (C) 웹훅이 서명 없는 요청을 받고, 처리 중 예외를 삼켜 200을 돌려주고(재시도 안 됨), 이벤트 중복 처리·결제 금액 대조가 없었다. Stripe 웹훅째 제거(P0-5). PayPal 웹훅의 요구사항으로 → P3-3
 14. (C) 청소비 $50, 세금 12%, 통화 USD가 코드 상수다. 기간 요금 겹침 검사(`OVERLAPS`)는 끝점이 같은 날 겹치는 경우를 놓친다(T). 음수 가격·역전된 기간이 500으로 떨어진다(T).
 
 **보안·운영**
 15. (C) **`.env.example`에 실제 Neon DB 비밀번호가 커밋되어 GitHub에 올라가 있었다.** 파일은 이번에 지웠지만 git 기록에 남아 있으므로 비밀번호 교체가 필요하다(🔶 D1).
-16. (C) `JWT_SECRET` 미설정 시 `"supersecretjwtkey"`로 서명한다.
+16. (C) `JWT_SECRET` 미설정 시 `"supersecretjwtkey"`로 서명한다. (P0-3에서 해결: 없거나 공개된 값이면 부팅 실패)
 17. (T) 로그인 응답에 `password_hash`가 포함된다.
 18. (C) Google OAuth: redirect URI가 `localhost`로 하드코딩(`GOOGLE_REDIRECT_URI` 미사용), `state` 없음, `email_verified` 미확인 상태로 이메일이 같은 기존 계정에 연결, JWT를 URL 쿼리로 전달.
 19. (C) rate limit·helmet 없음, JSON body 100MB, 입력 검증 거의 없음, 호스트 계정을 만드는 방법이 DB 직접 수정뿐.
@@ -66,17 +66,23 @@
 
 P0-1로 예약 생성이 동작하면서 그동안 500 뒤에 가려져 있던 결함들이 실제로 일어날 수 있게 됐다(#4, #6, #8, #11, #12 포함).
 
-23. (C) Stripe 결제 엔드포인트(payment-intent, checkout-session)가 클라이언트가 보낸 `currency`를 그대로 청구 통화로 쓴다. 금액은 USD 센트 정수이므로 `currency: "krw"`를 보내면 $1,000 숙박이 ₩100,000(약 $70)으로 청구된다. 웹훅이 금액·통화를 대조하지 않아 그대로 확정된다. → P0-5
+23. (C) 결제 엔드포인트가 클라이언트가 보낸 `currency`를 청구 통화로 썼다(USD 센트 금액에 `krw`를 붙이면 $1,000 숙박이 약 $70로 청구). Stripe 제거(P0-5)로 해소. PayPal은 서버 견적의 통화만 쓴다 → P3-3
 24. (C) 가용성 엔드포인트는 입력을 검증하지 않는다. 뒤집힌 구간(체크아웃 < 체크인)은 확정 예약과 겹쳐도 `available:true`다. 없는 빌라, 과거 날짜, PG만 해석하는 형식(`today`, `20310708`)도 받는다. 프론트는 현재 이 엔드포인트를 쓰지 않는다. → P1-3, P1-5
-25. (C) 결제 화면이 이중 제출을 막지 않는다(`processing` 전환이 `createPaymentMethod` 이후, 버튼은 `disabled={!stripe}`뿐). 같은 게스트에게 PaymentIntent 두 개와 pending 두 건이 생기고, 먼저 취소된 pending도 웹훅이 다시 확정한다(#6). → P3-3
+25. (C) 결제 화면이 이중 제출을 막지 않아 결제 요청 두 개와 pending 두 건이 생길 수 있었다. Stripe 결제 화면과 함께 제거(P0-5). PayPal 버튼도 첫 클릭에 잠근다 → P3-3
 26. (T) `npm test -- --test-name-pattern=...`로 부분 실행하면 걸러진 테스트 파일이 `after(() => env.stop())`에서 `TypeError`로 실패하고 종료 코드가 1이 된다(`before`가 실행되지 않아 `env`가 없음). → P6-2
 
 **P0-2 리뷰에서 추가로 확인 (2026-12-10)**
 
-P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스트가 자기 예약을 취소할 수 있게 되면서, 그동안 호스트만 일으킬 수 있던 #7·#8을 게스트도 대시보드의 "Cancel Reservation" 버튼으로 일으킬 수 있게 됐다. 결제된 확정 예약을 60일 전에 취소해도 환불액은 0원이고, Stripe 환불 호출 없이 `payment_status='refunded'`로 기록된다. 화면은 응답과 상관없이 "successfully cancelled"를 띄우고 모달 문구는 "mock refund"다. 그래서 게스트도 호스트도 돈이 돌아가지 않았다는 것을 알 수 없다(불변식 7 위반, `PLAN P3-1`·`PLAN P3-2` todo 테스트가 이 결함으로 실패). 이 결함 때문에 배포 경고에 P3-1·P3-2를 추가했다. #6에 게스트 유발 경로를 적었다.
+P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스트가 자기 예약을 취소할 수 있게 되면서, 그동안 호스트만 일으킬 수 있던 #7·#8을 게스트도 대시보드의 "Cancel Reservation" 버튼으로 일으킬 수 있게 됐다. 결제된 확정 예약을 60일 전에 취소해도 환불액은 0원이고, 결제사 환불 호출 없이 `payment_status='refunded'`로 기록된다. 화면은 응답과 상관없이 "successfully cancelled"를 띄우고 모달 문구는 "mock refund"다. 그래서 게스트도 호스트도 돈이 돌아가지 않았다는 것을 알 수 없다(불변식 7 위반, `PLAN P3-1`·`PLAN P3-2` todo 테스트가 이 결함으로 실패). 이 결함 때문에 배포 경고에 P3-1·P3-2를 추가했다. #6에 게스트 유발 경로를 적었다.
 
 27. (C) 취소 → 환불 경로에 잠금·트랜잭션·멱등키가 없다. 지금은 #7 때문에 환불액이 0이라 드러나지 않지만, P3-1만 먼저 고치면 같은 예약을 두 번 환불할 수 있다. 예를 들어 50% 구간 예약을 두 탭에서 동시에 취소하거나 게스트와 호스트가 동시에 취소하면, 두 요청이 모두 `confirmed/paid`를 읽고 환불을 한 번씩 호출해 100%가 나간다. 또 결제사 환불은 성공했는데 `markBookingRefunded`가 실패하면 500이 나고, 재시도할 때 환불이 다시 나간다. → P3-1은 P3-2 없이 배포하지 않는다. P3-2 테스트로 막는다.
 28. (C) 취소 핸들러가 체크인이 지났는지 검사하지 않는다. `completePastBookings`는 부팅 때만 돌기 때문에, 숙박이 끝났거나 숙박 중인 예약도 `confirmed`로 남아 게스트가 취소할 수 있다. 끝난 숙박을 취소하면 `cancelled`/`refunded`($0)로 바뀌어 리뷰 자격(`hasCompletedBooking`)이 사라진다. 숙박 중에 취소하면 남은 밤이 다른 게스트에게 열려, 사람이 묵고 있는 빌라에 새 예약이 들어올 수 있다. → P3-1, P3-4
+
+**P0-3 리뷰에서 추가로 확인 (2026-12-10)**
+
+29. (T) P0-3 전에는 서명 없는 위조 이벤트로 예약을 확정할 수 있었다(P0-3에서 해결). 웹훅 비밀값이 없으면 `event = req.body`를 그대로 썼다. 정확히 `/webhook`으로 오면 `express.raw`가 Buffer를 넘겨 아무 일도 일어나지 않았다. 그러나 `/webhook/`나 `/WEBHOOK`은 Express 라우트에는 걸리면서 `req.path === "/webhook"` 검사를 비켜 가, JSON 파서가 객체로 만든 위조 이벤트가 예약을 `confirmed/paid`로 바꿨다. 이 경로 비교는 P0-5에서 웹훅과 함께 지웠다. PayPal 웹훅은 경로 문자열 비교에 기대지 않는다 → P3-3
+30. (T) 결제사 키가 빠져 있으면 서명이 맞는 실제 이벤트에도 200을 돌려줘, 결제사가 재시도하지 않았다. #13과 함께 결제는 됐는데 예약이 `pending`으로 남는 경로였다. Stripe 제거(P0-5)로 해소. PayPal 웹훅은 처리할 수 없을 때 5xx를 준다 → P3-3
+31. (C) `npm run dev:local`은 `DATABASE_URL`과 `JWT_SECRET`만 덮어쓴다. 그래서 `db.js`의 `dotenv.config()`가 `.env`의 결제 키를 그대로 싣는다. Stripe 제거(P0-5) 뒤에는 서버가 결제 키를 읽지 않아 당장은 영향이 없지만, server.js가 PayPal 키를 읽기 시작하면 로컬 화면에서 실제 결제·환불이 호출될 수 있다(CLAUDE.md 절대 규칙 위반 경로). → P3-3
 
 참고: `test` 브랜치에 `createApp({ env, db })` 주입 구조, 인증 복구, 마이그레이션 시도가 남아 있다. main과 갈라져 있어 병합 대상은 아니고, 설계 참고용으로만 본다.
 
@@ -87,7 +93,7 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
 | ID | 질문 | 결정 전 기본 가정 |
 |---|---|---|
 | D1 | ✅ 결정(2026-12-10): `.env`의 DB는 운영용이지만 **출시 전이라 실데이터가 없고, 출시 직전에 초기화**한다. 그때까지 개발·수동 테스트에 써도 된다. | 자동 테스트는 계속 임베디드 DB만 쓴다. 원격 DB로 서버를 띄우려면 소유자가 `.claude/allow-remote-db` 파일을 만든다. 유출 비밀번호 교체는 여전히 필요. 출시 절차는 P6-3 참고 |
-| D2 | ✅ 결정(2026-12-10, 갱신): **PayPal로 먼저 출시하고, Xendit은 계정이 준비되면 카드 결제용으로 추가**한다. 소유자는 인도네시아 개인 계좌만 있고 법인 계좌가 없다. Stripe는 쓰지 않는다. | PayPal은 USD로 청구·환불(환율 설정 불필요). Xendit은 IDR 청구(환율 설정 필요). 구현은 P3-3(PayPal), P3-5(Xendit). 키를 받기 전까지는 가짜 어댑터로 개발한다 |
+| D2 | ✅ 결정(2026-12-10, 갱신): **PayPal로 먼저 출시하고, Xendit은 계정이 준비되면 카드 결제용으로 추가**한다. 소유자는 인도네시아 개인 계좌만 있고 법인 계좌가 없다. Stripe는 쓰지 않으며 코드도 지웠다(P0-5). | PayPal은 USD로 청구·환불(환율 설정 불필요). Xendit은 IDR 청구(환율 설정 필요). 구현은 P3-3(PayPal), P3-5(Xendit). 키를 받기 전까지는 가짜 어댑터로 개발한다 |
 | D3 | 취소·환불 정책 수치 | 푸터에 공개된 "체크인 14일 전까지 100%"를 기준으로, 이후 구간은 설정값(기본: 7일 전까지 50%, 이후 0%) |
 | D4 | 세금·서비스료율, 청소비. (Xendit 추가 시에만) USD→IDR 적용 환율 | 12%, $50 유지. 가격과 PayPal 청구는 USD. 환율은 P3-5에서 호스트 설정값으로 추가(미설정이면 Xendit 결제 수단을 숨긴다). 모두 빌라별 설정으로 이동 |
 | D5 | ✅ 결정(2026-12-10): Airbnb·Booking.com 등과 **병행 판매한다.** | iCal 동기화는 필수 → P1-7로 이동 |
@@ -101,7 +107,7 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
 
 ### P0 — 지금 깨져 있는 것 (반나절)
 
-> ⚠ P0-1 이후 예약 생성이 실제로 동작한다. **P0-5, P1-1(날짜 하루 밀림), P1-4(결제 대기 홀드)가 끝나기 전에는 결제 키(`STRIPE_SECRET_KEY` 등)가 있는 공개 환경에 배포하지 않는다.** 중복 예약·이중 청구·잘못된 통화 청구가 가능하다(결함 #4, #6, #12, #23, #25).
+> ⚠ P0-1 이후 예약 생성이 실제로 동작한다. **P1-1(날짜 하루 밀림), P1-4(결제 대기 홀드)가 끝나기 전에는 결제사(PayPal)를 연결해 공개 환경에 배포하지 않는다.** 중복 예약·이중 청구가 가능하다(결함 #4, #6, #12). P0-5에서 Stripe를 지웠으므로 지금은 결제사가 연결되어 있지 않고, 예약은 `pending`에서 확정되지 않는다.
 >
 > ⚠ P0-2 이후 게스트가 결제된 예약을 직접 취소할 수 있다. **P3-1과 P3-2가 함께 끝나기 전에는 결제 키를 넣어 배포하지 않는다.** 지금은 게스트가 취소하면 0원 환불에 `refunded` 표시가 남고(#7, #8), P3-1만 고친 상태에서는 이중 환불이 가능하다(#27). 그 전에 꼭 배포해야 한다면 결제된 예약의 게스트 취소를 409("contact the host")로 막는 임시 작업을 먼저 넣는다.
 
@@ -110,11 +116,13 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
 - [x] **P0-2 ID 타입 통일.** pg 타입 파서로 BIGINT(OID 20)를 Number로 받게 하고, `===` 비교 지점을 전부 점검한다(취소, 리뷰 수정/삭제).
   완료: `PLAN P0-2` 테스트 통과. 이때 `PLAN P3-2` 테스트가 실패로 바뀌는 것이 정상이다(환불 버그가 드러남).
   결과: [lib/pgTypes.js](../lib/pgTypes.js)의 파서를 db.js에서 전역 등록했다. 2^53 이상 값은 다른 id로 반올림되지 않도록 RangeError를 던지고, 쿼리는 reject되며 pool은 계속 쓸 수 있다. JS에서 id를 비교하는 곳은 취소 핸들러 하나였다. 리뷰 수정·삭제는 SQL(`WHERE guest_id = $n`)에서 소유자를 비교하므로 영향이 없었고, 회귀 방지 테스트를 추가했다. 프론트의 id 비교는 양쪽이 모두 API 응답에서 오므로 함께 Number가 된다.
-- [ ] **P0-3 비밀값 안전장치.** `JWT_SECRET` 없으면 부팅 실패. `STRIPE_WEBHOOK_SECRET` 없으면 `/webhook`은 400. 테스트 환경은 [tests/helpers/testEnv.js](../tests/helpers/testEnv.js)에서 값을 주입하므로 영향 없음.
+- [x] **P0-3 비밀값 안전장치.** `JWT_SECRET` 없으면 부팅 실패. `STRIPE_WEBHOOK_SECRET` 없으면 `/webhook`은 400. 테스트 환경은 [tests/helpers/testEnv.js](../tests/helpers/testEnv.js)에서 값을 주입하므로 영향 없음.
   완료: 두 경우를 검증하는 테스트 추가.
+  결과: [lib/secrets.js](../lib/secrets.js)의 `requireJwtSecret`이 값이 없거나, 공백이거나, 저장소에 공개된 값(`supersecretjwtkey`, `.env.example` 자리표시자)이면 예외를 던진다. server.js는 import 시점에 이를 호출하므로 DB에 닿기 전에 부팅이 멈춘다. 웹훅은 비밀값이 없으면 맨 먼저 400을 돌려주고(Stripe가 재시도한다), 서명 없이 `req.body`를 쓰던 분기를 지웠다. 이 분기는 `/webhook/`·`/WEBHOOK`으로 실제 위조 확정이 가능했다(#29). 테스트: [tests/secrets.test.js](../tests/secrets.test.js)(순수 함수, 그리고 빈 임시 폴더를 cwd로 둔 자식 프로세스에서 server.js import). 웹훅 부분은 같은 날 P0-5에서 Stripe 웹훅째 지웠고, 웹훅 테스트도 P0-5 테스트로 대체했다.
 - [ ] **P0-4 🔶 D1 처리 안내.** 코드 작업 없음. 소유자에게 (a) Neon 비밀번호 교체, (b) 개발용 Neon 브랜치 생성 후 `.env`를 그쪽으로 변경, (c) GitHub 저장소 공개 여부 확인을 요청하고 결과를 진행 로그에 적는다.
-- [ ] **P0-5 결제 통화를 클라이언트 입력에서 분리 (결함 #23, P0-1 리뷰에서 추가).** Stripe 결제 엔드포인트가 `req.body.currency`를 무시하고 USD로 고정한다. Stripe 코드는 P3-3에서 제거되므로 새 기능 없이 이 한 가지만 막는 임시 조치다. 테스트 환경은 Stripe가 꺼져 있어 엔드포인트가 Stripe 호출 전에 500으로 끝나므로, 통화 결정을 순수 함수로 빼서 단위 테스트하거나 Stripe 클라이언트 생성 지점을 주입 가능하게 한다(후자는 P3-3 어댑터 구조를 먼저 만드는 셈이므로 범위를 넘지 않게 주의).
-  완료: `currency`를 다른 값으로 보내도 청구·기록 통화가 USD인 테스트.
+- [x] **P0-5 Stripe 제거 (2026-12-10 소유자 지시: Stripe는 쓰지 않으므로 관련 코드를 모두 지운다).** 원래 P0-5였던 "Stripe 결제 통화 고정"(#23)과 P0-3 리뷰 뒤 신설했던 P0-6(dev-local 결제 키)을 대체한다. P0-6의 내용은 PayPal 키를 읽기 시작할 때 필요하므로 P3-3으로 옮겼다.
+  완료: 제거된 엔드포인트가 404이고 위조 결제 이벤트가 예약을 확정하지 못하는 테스트.
+  결과: server.js에서 Stripe 클라이언트, `STRIPE_*` 환경변수, `/webhook`, `POST /api/payments/create-checkout-session`·`create-payment-intent`, `refundPaidBooking`, 그리고 이 코드만 쓰던 db.js import를 지웠다. `/webhook`만 JSON 파서에서 빼던 경로 비교(#29)도 함께 없어졌다. 취소 핸들러의 결제 완료 분기는 Stripe 키가 없을 때와 똑같이 동작한다(환불 호출 없이 `refunded` 기록, #8 → P3-2). 결제 화면([PaymentGateway.jsx](../src/views/PaymentGateway.jsx))은 Stripe 카드 입력과 "Booking Confirmed!" 화면을 지우고, 요약과 함께 "Online payment is not available yet, 날짜가 잡히지 않았고 청구되지 않았다"는 안내만 보여 준다. 예약 행은 만들지 않는다. `stripe`, `@stripe/*` 의존성, `.env.example`의 Stripe 항목, 테스트 헬퍼의 `STRIPE_*`와 P0-3에서 넣은 `processEnv` 옵션, `tests/webhook.test.js`를 지웠다. db.js의 결제 함수(`createPayment`, `markBookingPaid` 등)와 `payments` 테이블·기존 행은 P3-3에서 다시 쓰므로 그대로 두었다. **이제 P3-3 전까지 어떤 경로로도 예약이 확정되지 않는다.** ESLint 오류 48 → 46.
 
 ### P1 — 중복 예약이 절대 일어나지 않게 (핵심)
 
@@ -122,6 +130,7 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
   - pg `DATE`(OID 1082)를 문자열 `YYYY-MM-DD` 그대로 받도록 타입 파서 설정. `block_date.toISOString()` 같은 변환 제거.
   - `lib/dates.js`(서버·프론트 공용, 순수 함수): `addDays`, `nightsBetween`, `eachNight`, `todayInVillaTz`(Asia/Makassar). 문자열과 UTC 연산만 쓴다. 로컬 `Date` → `toISOString()` 조합 금지.
   - `calculateStayTotal`, `assertDatesValid`, `computeRefundPolicy`와 프론트 달력([BookingEngine.jsx](../src/views/BookingEngine.jsx), [HostDashboard.jsx](../src/views/HostDashboard.jsx), [Home.jsx](../src/views/Home.jsx), `getDatesInRange`)을 이 모듈로 교체.
+  - 주의(P0-5 리뷰): 이 작업으로 `computeRefundPolicy`의 `Invalid Date`(#7)가 저절로 고쳐진다. 그러면 취소 응답에 `refundAmount > 0`이 나오는데 돈은 움직이지 않고 `refunded`만 기록된다(#8). 결제사가 없는 지금은 기존 행과 테스트 시드에서만 일어난다. P1-1을 끝낼 때 `PLAN P3-1`·`PLAN P3-2` todo 테스트의 결과가 어떻게 바뀌는지 진행 로그에 적는다. todo 해제는 P3-1·P3-2에서 한다.
   완료: `PLAN P1-1` 테스트 2개 통과 + `lib/dates.js` 단위 테스트(월말, 연말, 윤년).
 - [ ] **P1-2 마이그레이션 체계.** `sql/migrations/NNN_설명.sql` + `schema_migrations` 테이블 + `npm run migrate`. 현재 스키마를 `001_baseline.sql`로 옮기되 **기존 DB에 다시 실행해도 안전**해야 한다(`IF NOT EXISTS`). 서버 부팅 시의 `createTables`/`createPropertyTables`/`ALTER` 반복을 제거하고 테스트 헬퍼도 마이그레이션 러너를 쓰게 바꾼다. `sql/airbnb_like_schema.sql` 삭제. 이후 모든 스키마 변경은 새 마이그레이션 파일로만 한다(전진 전용, DROP 금지).
   완료: 빈 DB와 기존 스키마 DB 양쪽에서 러너가 성공하는 테스트.
@@ -135,7 +144,8 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
   - `pending`은 결제 대기 홀드다(기본 15분, 설정값). 만료된 홀드는 정리 작업이 `cancelled`로 바꾼다(P3-4에서 스케줄링, 여기서는 예약 생성 직전에 해당 빌라의 만료 홀드를 정리).
   - 예약 생성은 한 트랜잭션: 빌라 단위 `pg_advisory_xact_lock` → 만료 홀드 정리 → 차단일 검사 → INSERT. 제약 위반(23P01)은 409로 변환.
     BIGINT는 P0-2에서 Number로 파싱하고, 2^53을 넘는 값이면 쿼리가 RangeError로 실패한다. 그래서 `hashtextextended()` 같은 int8 해시값은 `SELECT` 결과 컬럼으로 받지 말고 잠금 함수의 인자로만 쓴다.
-  - 같은 게스트의 재시도는 기존 홀드를 재사용한다(현재의 `clearPendingBookings` 흐름 정리).
+  - 같은 게스트의 재시도는 기존 홀드를 재사용한다. 이 흐름(`getPendingBooking`/`clearPendingBookings`)은 Stripe 엔드포인트에만 있었고 P0-5에서 엔드포인트와 함께 지워졌다. db.js 함수는 남아 있다.
+  - 홀드 남용 방지(P0-5 리뷰): 지금 `POST /api/bookings`는 결제 경로 없이 남아 있어, 로그인한 누구나 확정도 만료도 되지 않는 `pending`을 무제한으로 만들 수 있다. 지금은 겹침 검사가 `confirmed`만 보므로 무해하다. 그러나 이 작업에서 `pending`이 날짜를 막게 되면 아무 계정이나 달력 전체를 막을 수 있다. 그래서 홀드 만료와 함께 사용자별 활성 홀드 상한(기본 1건, 설정값)을 넣고 테스트한다.
   - 웹훅 결제 성공 시 예약이 이미 `cancelled`(홀드 만료)면 확정하지 말고 전액 환불 대상으로 넘긴다(P3-3과 연결, 여기서는 확정만 막고 TODO 테스트를 남긴다).
   완료: `PLAN P1-4` 테스트 2개 통과 + 홀드 만료 후 다른 게스트가 예약 가능한지 테스트. **이 작업은 `booking-reviewer` 서브에이전트 리뷰 필수.**
 - [ ] **P1-5 예약 입력 검증.** 인원 ≤ 정원, 최소/최대 숙박일(빌라 설정), 예약 가능 기간(예: 오늘부터 18개월), 날짜 형식 엄격 검증(`YYYY-MM-DD` 정규식 + 실제 날짜). 검증은 `zod` 스키마로 통일하고 이후 엔드포인트도 같은 방식으로 한다. 가용성 조회(`/availability`, P1-3 캘린더)에도 같은 검증을 적용한다. 지금은 뒤집힌 구간이 `available:true`, PG 전용 형식(`today`, `20310708`)이 통과, JS는 받고 PG는 거부하는 날짜(`2031-02-29`)가 400이 아니라 500이다(결함 #24).
@@ -183,15 +193,16 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
   - 게스트는 체크인 이후(빌라 시간대 기준 체크인 당일부터, 정확한 경계는 정책값) 취소할 수 없다(결함 #28). 호스트 취소는 이 제한을 받지 않는다.
   - **P3-1을 P3-2 없이 배포하지 않는다.** 환불액이 0이 아니게 되는 순간 이중 환불이 가능해진다(#27).
   완료: `PLAN P3-1` 테스트 2개 통과 + 경계(정확히 14일 전, 체크인 당일, 체크인 이후) 단위 테스트 + 체크인 이후 게스트 취소가 거부되는 API 테스트.
-- [ ] **P3-2 환불 실행의 신뢰성.** `refunds` 테이블(예약, 금액, 상태 `pending|succeeded|failed`, provider 참조, 멱등키). 순서: 예약을 `cancelled`로 → 환불 행 `pending` 생성 → 결제 어댑터의 환불 호출(멱등키 = 환불 행 ID) → 성공 시에만 `succeeded`와 `payment_status` 갱신. 실패는 `failed`로 남기고 호스트에게 알림, 재시도 엔드포인트(호스트). `payment_status`에 `partially_refunded` 추가. 결제사의 환불 완료 웹훅으로 대조. 환불 금액은 IDR 청구액 기준으로 계산한다(P3-0).
+- [ ] **P3-2 환불 실행의 신뢰성.** `refunds` 테이블(예약, 금액, 상태 `pending|succeeded|failed`, provider 참조, 멱등키). 순서: 예약을 `cancelled`로 → 환불 행 `pending` 생성 → 결제 어댑터의 환불 호출(멱등키 = 환불 행 ID) → 성공 시에만 `succeeded`와 `payment_status` 갱신. 실패는 `failed`로 남기고 호스트에게 알림, 재시도 엔드포인트(호스트). `payment_status`에 `partially_refunded` 추가. 결제사의 환불 완료 웹훅으로 대조. 환불 금액은 결제 행의 청구 통화·청구액 기준으로 계산한다(불변식 8). 환불은 결제 행의 `provider`로 어댑터를 고르고, 어댑터가 없는 provider(예: P0-5 전의 `'stripe'` 행)는 다른 결제사로 보내지도 `refunded`로 표시하지도 않고 `failed` + 호스트 알림으로 막는다.
   완료: `PLAN P3-2` 테스트 통과 + 결제 어댑터 가짜 구현으로 성공/실패/재시도/중복 호출 테스트. 중복 호출 테스트에는 같은 예약을 동시에 두 번 취소해도(게스트 두 탭, 게스트+호스트) 환불 행과 결제사 환불 호출이 각각 1건뿐인 경우를 넣는다(#27). 결제사 환불은 성공했는데 DB 기록이 실패한 뒤 다시 시도해도 환불이 한 번 더 나가지 않는 경우도 넣는다.
 - [ ] **P3-3 결제 어댑터 + PayPal 연동 + 웹훅 강화.** 시작 전에 PayPal 공식 문서(developer.paypal.com, Orders v2 / Payments v2 / Webhooks)에서 현재 API 형식을 확인한다. 아래 이름은 방향이고 세부 필드는 문서를 따른다.
   - `lib/payments/`에 어댑터 인터페이스(`createPayment`, `capturePayment`, `getPayment`, `refund`, `verifyWebhook`)와 구현: `paypal.js`, 테스트용 `fake.js`. 서버 코드는 어댑터만 부른다. 예약·결제 행에는 **청구 통화와 청구액**(PayPal은 USD)을 기록하고 환불은 그 통화·금액 기준으로 계산한다. 결제 수단이 늘어도 이 구조가 그대로 쓰이게 한다(P3-5).
   - 결제 흐름: 견적(USD) → 홀드 예약 생성 → 서버가 PayPal 주문 생성(금액은 서버 견적, 예약 ID를 custom/invoice id로) → 프론트의 PayPal 버튼에서 게스트 승인 → **서버가 capture 호출** → capture 결과와 웹훅(capture 완료) 중 먼저 온 쪽에서 금액·통화·예약 ID를 대조한 뒤 확정. 두 경로가 모두 와도 한 번만 확정되어야 한다. 카드 번호는 우리 서버·프론트를 지나지 않는다.
   - 홀드 만료와 capture 경합: capture 직전에 홀드가 유효한지 같은 트랜잭션 잠금 안에서 확인하고, 만료됐으면 capture하지 않는다. 이미 capture됐는데 예약이 취소·만료 상태면 자동 전액 환불 + 양쪽 알림.
-  - 기존 Stripe 제거: 서버의 checkout-session·payment-intent 엔드포인트와 `/webhook`의 Stripe 처리, 프론트 [PaymentGateway.jsx](../src/views/PaymentGateway.jsx)의 카드 입력, `stripe`·`@stripe/*` 의존성, `STRIPE_*` 환경변수. `payments.provider` 컬럼은 그대로 쓰고 기존 행은 건드리지 않는다.
-  - 웹훅: PayPal 서명 검증 필수(실패 시 401), `webhook_events(event_id unique)`로 멱등 처리, 처리 실패 시 5xx로 재시도 유도. 환불 완료·분쟁(dispute) 이벤트도 받아 예약에 기록하고 호스트에게 알린다.
-  - 프론트: 금액은 견적 API 값만 표시. 결제 후 `/checkout/:bookingId` 화면은 확정될 때까지 `GET /api/bookings/:id`를 폴링한다. 결제 버튼은 첫 클릭 즉시 잠가 이중 제출을 막는다(결함 #25). 서버도 클라이언트가 보낸 금액·통화를 무시하는지 테스트한다(결함 #23).
+  - 웹훅: PayPal 서명 검증 필수(실패 시 401), `webhook_events(event_id unique)`로 멱등 처리, 처리 실패 시 5xx로 재시도 유도. raw body 파서는 웹훅 라우트에 직접 붙이고 `req.path` 문자열 비교에 의존하지 않는다(#29). 결제사 설정이 빠져 처리할 수 없을 때도 2xx 대신 5xx를 돌려준다(#30). 환불 완료·분쟁(dispute) 이벤트도 받아 예약에 기록하고 호스트에게 알린다.
+  - 로컬 서버 키 격리(#31): `dev-local.mjs`는 server.js를 import하기 전에 `PAYPAL_*`, `XENDIT_*`를 빈 값으로 둔다. sandbox 키로 수동 확인할 때만 명시적 플래그로 싣고, live 키(`PAYPAL_ENV=live`)는 플래그가 있어도 거부한다. 환경 구성 함수를 순수 함수로 빼서 테스트한다. **server.js가 PayPal 키를 읽기 시작하는 커밋보다 먼저** 넣는다.
+  - `payments.provider` 컬럼은 그대로 쓰고, 이전 Stripe 결제 행(`provider='stripe'`)은 건드리지 않는다.
+  - 프론트: 금액은 견적 API 값만 표시. 결제 후 `/checkout/:bookingId` 화면은 확정될 때까지 `GET /api/bookings/:id`를 폴링한다. 결제 버튼은 첫 클릭 즉시 잠가 이중 제출을 막는다(결함 #25). 서버도 클라이언트가 보낸 금액·통화를 무시하는지 테스트한다(결함 #23). P0-5에서 결제 화면을 "Online payment is not available yet" 안내로 바꿔 두었으므로 PayPal 버튼으로 되돌린다. 결제가 없는 동안 막다른 흐름이 되는 문구(BookingEngine의 "Proceed to Payment", VillaDetails의 "Instant booking")도 이때 점검한다.
   - 환불 시 PayPal이 수수료 일부를 돌려주지 않는다. 호스트 화면의 환불 내역에 "게스트 환불액"과 "호스트 순손실(수수료)"을 구분해 보여 준다.
   - 새 환경변수(`PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET`, `PAYPAL_WEBHOOK_ID`, `PAYPAL_ENV=sandbox|live`, 프론트용 `VITE_PAYPAL_CLIENT_ID`)는 `.env.example`에 있다. 자동 테스트는 fake 어댑터만 쓰고, sandbox 키로 하는 확인은 수동으로 한다. live 키로 결제·환불을 호출하는 테스트는 만들지 않는다.
   완료: fake 어댑터로 정상 결제, capture와 웹훅 중복, 금액 불일치, 만료된 홀드에 대한 capture, 서명 실패 테스트. `booking-reviewer` 리뷰 필수.
@@ -252,3 +263,5 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
 - 2026-12-10 · 결제 방향 갱신 · 소유자 결정: PayPal 먼저(USD 청구), Xendit은 계정 준비 후 추가. P3-3을 PayPal 연동으로 재작성, P3-5(Xendit) 신설, D2·D4 갱신. 남은 일: 소유자의 PayPal 비즈니스 계정 개설과 sandbox 키 발급, Xendit 문의.
 - 2026-12-10 · P0-1 · `isBookingConflict`의 `$4`에 `::bigint` 캐스트(예약 생성·가용성 조회 500 해소). db.js의 다른 쿼리에는 같은 패턴 없음. P0-1 테스트 3개 해제 + 제외 ID 분기 테스트 추가, 공동 테스트 2개는 P0-2로 이관. booking-reviewer: 변경 자체 결함 없음. 가려져 있던 결함이 도달 가능해져 #23~#26 추가, P0-5 신설, P1-3·P1-4·P1-5·P3-3·P6-2 보강, 배포 경고 추가 · passed 12 · todo 16 (P3-2 테스트는 P0-2 전까지 todo인 채 통과) · 결제 intent 엔드포인트는 테스트에서 Stripe가 꺼져 있어 쿼리 공유로 추론만 함(P3-3에서 검증). `main`이 아니라 `plan-p0` 브랜치에서 작업.
 - 2026-12-10 · P0-2 · BIGINT(OID 20)를 Number로 받는 파서(`lib/pgTypes.js`, 2^53 이상은 RangeError)를 db.js에 전역 등록하고, 취소 핸들러의 비교를 `booking.guest_id === req.user.id`로 바꿨다(게스트 본인 취소 403 해소). JS의 id 비교는 이곳 하나뿐이었고, 리뷰 수정·삭제는 SQL로 소유자를 비교한다. P0-2 테스트 3개의 todo를 해제하고 테스트를 추가했다: id 타입 API 테스트, 파서 단위 테스트, 파서 예외 시 쿼리 reject 후 pool 재사용 테스트, 리뷰 작성·수정·삭제 소유권 테스트(`tests/reviews.test.js`). `PLAN P3-2` todo 테스트는 예정대로 실패로 바뀌었다(0원 환불인데 `refunded`로 기록). booking-reviewer: 변경 자체에 결함은 없다. 다만 게스트가 결제된 예약을 취소하면 0원 환불에 `refunded`로 기록되는 결함(#7, #8)을 게스트도 일으킬 수 있게 됐다. 그래서 배포 경고에 P3-1·P3-2를 추가하고, #27(이중 환불 경합)·#28(체크인 이후 취소)을 추가하고, #6에 게스트 유발 경로를 적고, P1-4·P3-1·P3-2·P3-4를 보강했다 · passed 22 · todo 14 · 커밋 전. `lib/`가 새 디렉터리라 커밋할 때 함께 포함해야 한다.
+- 2026-12-10 · P0-3 · `JWT_SECRET`이 없거나 공개된 값이면 server.js가 import 시점에 부팅을 멈춘다(`lib/secrets.js`). 웹훅은 비밀값이 없으면 400을 돌려주고, 서명 없이 `req.body`를 쓰던 분기를 지웠다. booking-reviewer: 변경 자체에 결함은 없다. 다만 HEAD 코드로 확인해 보니, 이전에는 `/webhook/`·`/WEBHOOK`으로 보낸 위조 이벤트가 예약을 확정했다(#29). 그래서 세 경로 테스트를 추가했고, 이전 server.js로 돌리면 실패한다. 기존 결함 #30(키 없을 때 200), #31(dev-local이 `.env` 결제 키를 실음)을 추가하고 P0-6을 신설했으며, P3-3을 보강했다 · passed 30 · todo 14 · 커밋 전. 새 파일 `lib/secrets.js`, `tests/secrets.test.js`, `tests/webhook.test.js`를 커밋에 포함해야 한다. 소유자 확인: `.env`에 `JWT_SECRET`이 없거나 자리표시자이면 실서버 실행(`server` 스크립트)이 이제 시작되지 않는다(dev:local은 영향 없음).
+- 2026-12-10 · P0-5 Stripe 제거 · 소유자 지시("Stripe는 안 쓴다, 관련 내용은 다 지워도 된다")로 원래 P0-5(Stripe 통화 고정)와 P0-6(dev-local 결제 키)을 대체했다. P0-6의 내용은 P3-3으로 옮겼다. server.js의 Stripe 클라이언트·결제 엔드포인트 2개·웹훅·환불 헬퍼, 프론트의 카드 입력과 확정 화면, `stripe`/`@stripe/*` 의존성, `.env.example`·테스트 헬퍼의 `STRIPE_*`, `tests/webhook.test.js`를 지웠다. 결제 화면은 "결제 미지원, 날짜 미확보, 미청구" 안내만 보여 준다. 테스트 헬퍼는 `PAYPAL_*`/`XENDIT_*`를 비운다. 제거된 경로 404와 위조 이벤트 미확정 테스트를 추가했다(작성 후 기존 코드에서 실패 확인). booking-reviewer: 변경 자체에 결함은 없다. 지적에 따라 P1-1(#7이 풀리면 0이 아닌 환불액을 응답하지만 돈은 움직이지 않음), P1-4(홀드 남용 상한), P3-2(어댑터 없는 provider는 막는다), P3-3(문구 점검)을 보강했다. #8·#13·#23·#25·#29~#31과 1절 표를 갱신하고 CLAUDE.md의 결제 설명도 고쳤다 · passed 28 · todo 14 · ESLint 48 → 46 · 화면은 직접 확인하지 못함(브라우저 도구 없음, 빌드만 통과) · 커밋 전. 소유자 할 일: `.env`의 `STRIPE_*` 삭제, Stripe 대시보드의 웹훅 엔드포인트 삭제와 키 폐기.
