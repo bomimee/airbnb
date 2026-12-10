@@ -1,0 +1,553 @@
+// PLAN P1-2: forward-only schema migrations. The runner must succeed on an empty
+// database and on one the old boot code built, keep every existing row, and
+// refuse edited or misnumbered history. The server only checks; it never
+// changes the schema on boot.
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import pkg from "pg";
+import { startTestEnv } from "./helpers/testEnv.js";
+import {
+  MIGRATIONS_DIR,
+  describeSchemaProblems,
+  getMigrationStatus,
+  readMigrations,
+  runMigrations,
+} from "../lib/migrations.js";
+import { applyLegacyBootSchema, applyLegacyPropertyTables } from "./fixtures/legacyBootSchema.js";
+
+let env;
+before(async () => {
+  env = await startTestEnv();
+});
+after(() => env?.stop());
+
+const quiet = { log: () => {} };
+
+const withDatabase = async (work) => {
+  const url = await env.createDatabase();
+  const pool = new pkg.Pool({ connectionString: url });
+  try {
+    return await work(pool, url);
+  } finally {
+    await pool.end();
+  }
+};
+
+const migrationDir = async (files) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "sentilow-mig-"));
+  for (const [name, sql] of Object.entries(files)) await writeFile(path.join(dir, name), sql);
+  return dir;
+};
+
+const tablesOf = async (pool) =>
+  (await pool.query("SELECT tablename FROM pg_tables WHERE schemaname = current_schema() ORDER BY 1")).rows.map(
+    (r) => r.tablename,
+  );
+
+const appliedVersions = async (pool) =>
+  (await pool.query("SELECT version FROM schema_migrations ORDER BY version")).rows.map((r) => r.version);
+
+const columnsOf = async (pool) =>
+  (
+    await pool.query(`
+      SELECT table_name, column_name, data_type, character_maximum_length, numeric_precision,
+             numeric_scale, is_nullable, column_default, is_identity
+      FROM information_schema.columns
+      WHERE table_schema = current_schema() AND table_name <> 'schema_migrations'
+      ORDER BY table_name, column_name`)
+  ).rows;
+
+// Constraints and indexes by what they enforce, not by name. The old boot code
+// left a second unique constraint on properties(villa_id) (named
+// properties_villa_id_unique) next to the one CREATE TABLE made; a fresh
+// database has one. Both are dropped from the comparison and checked separately
+// with hasUniqueIndexOnVillaId.
+const isVillaIdUnique = (table, definition) => table === "properties" && /UNIQUE .*\(villa_id\)$/.test(definition);
+
+const constraintsOf = async (pool) =>
+  (
+    await pool.query(`
+      SELECT conrelid::regclass::text AS table_name, contype, pg_get_constraintdef(oid) AS definition
+      FROM pg_constraint
+      WHERE connamespace = current_schema()::regnamespace AND conrelid <> 0
+        AND conrelid::regclass::text <> 'schema_migrations'
+      ORDER BY 1, 2, 3`)
+  ).rows.filter((r) => !isVillaIdUnique(r.table_name, r.definition));
+
+const indexesOf = async (pool) =>
+  (
+    await pool.query(`
+      SELECT tablename AS table_name, regexp_replace(indexdef, 'INDEX \\S+ ON', 'INDEX ON') AS definition
+      FROM pg_indexes
+      WHERE schemaname = current_schema() AND tablename <> 'schema_migrations'
+      ORDER BY 1, 2`)
+  ).rows.filter((r) => !isVillaIdUnique(r.table_name, r.definition));
+
+const schemaOf = async (pool) => ({
+  columns: await columnsOf(pool),
+  constraints: await constraintsOf(pool),
+  indexes: await indexesOf(pool),
+});
+
+const hasUniqueIndexOnVillaId = async (pool) =>
+  (
+    await pool.query(`
+      SELECT EXISTS (
+        SELECT 1 FROM pg_index i
+        JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+        WHERE i.indrelid = 'properties'::regclass AND i.indisunique AND i.indnkeyatts = 1
+          AND i.indpred IS NULL AND a.attname = 'villa_id'
+      ) AS ok`)
+  ).rows[0].ok;
+
+const APP_TABLES = [
+  "availability_blocks",
+  "bookings",
+  "date_pricing",
+  "payments",
+  "properties",
+  "property_photos",
+  "property_sections",
+  "schema_migrations",
+  "users",
+  "villa_configs",
+  "villa_reviews",
+];
+
+test("on an empty database the runner creates the full schema, and a second run changes nothing", async () => {
+  await withDatabase(async (pool) => {
+    const first = await runMigrations(pool, quiet);
+    assert.deepEqual(first.applied, ["001_baseline.sql"]);
+    assert.deepEqual(await tablesOf(pool), APP_TABLES);
+    assert.deepEqual(await appliedVersions(pool), ["001"]);
+    const schema = await schemaOf(pool);
+    assert.ok(await hasUniqueIndexOnVillaId(pool));
+
+    const second = await runMigrations(pool, quiet);
+    assert.deepEqual(second.applied, []);
+    assert.deepEqual(await schemaOf(pool), schema);
+    assert.equal(describeSchemaProblems(await getMigrationStatus(pool)), "");
+  });
+});
+
+// Every row of every table, to prove the migration rewrites nothing.
+const snapshot = async (pool) => {
+  const rows = {};
+  for (const table of await tablesOf(pool)) {
+    if (table === "schema_migrations") continue;
+    rows[table] = (await pool.query(`SELECT * FROM ${table} ORDER BY 1`)).rows;
+  }
+  return rows;
+};
+
+test("on a database the old boot code built, the runner succeeds, keeps every row and matches a fresh schema", async () => {
+  const fresh = await withDatabase(async (pool) => {
+    await runMigrations(pool, quiet);
+    return schemaOf(pool);
+  });
+
+  await withDatabase(async (pool) => {
+    // The old server ran this on every boot; run it twice like two restarts.
+    for (let boot = 0; boot < 2; boot++) {
+      await applyLegacyBootSchema(pool);
+      await applyLegacyPropertyTables(pool);
+    }
+    const user = await pool.query(
+      `INSERT INTO users (email, name, password_hash, role) VALUES ('old@example.test', 'Old Guest', 'x', 'guest') RETURNING id`,
+    );
+    const guestId = user.rows[0].id;
+    await pool.query(`INSERT INTO villa_configs (villa_id, config) VALUES ('sunrise', '{"name":"Sunrise","price":180}')`);
+    const property = await pool.query(
+      `INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('sunrise', 'Sunrise', 180, 4) RETURNING id`,
+    );
+    await pool.query(`INSERT INTO property_sections (property_id, section_key, section_name) VALUES ($1, 'pool', 'Pool')`, [
+      property.rows[0].id,
+    ]);
+    await pool.query(`INSERT INTO property_photos (property_id, image_url, is_cover) VALUES ($1, 'data:image/png;base64,AA', TRUE)`, [
+      property.rows[0].id,
+    ]);
+    const booking = await pool.query(
+      `INSERT INTO bookings (booking_number, villa_id, guest_id, check_in_date, check_out_date, nights,
+         price_per_night, total_amount, payment_status, booking_status)
+       VALUES ('BK-OLD-1', 'sunrise', $1, '2031-07-08', '2031-07-10', 2, 180, 453.20, 'paid', 'confirmed') RETURNING id`,
+      [guestId],
+    );
+    await pool.query(
+      `INSERT INTO payments (booking_id, provider, provider_reference, amount, currency, status)
+       VALUES ($1, 'stripe', 'pi_old', 453.20, 'USD', 'succeeded')`,
+      [booking.rows[0].id],
+    );
+    await pool.query(`INSERT INTO villa_reviews (villa_id, guest_id, guest_name, rating, comment) VALUES ('sunrise', $1, 'Old Guest', 5, 'Lovely')`, [
+      guestId,
+    ]);
+    await pool.query(`INSERT INTO availability_blocks (villa_id, block_date, reason) VALUES ('sunrise', '2031-08-01', 'maintenance')`);
+    await pool.query(
+      `INSERT INTO date_pricing (villa_id, start_date, end_date, price_per_night, label) VALUES ('sunrise', '2031-12-20', '2032-01-05', 250, 'Peak')`,
+    );
+    const before = await snapshot(pool);
+
+    const result = await runMigrations(pool, quiet);
+    assert.deepEqual(result.applied, ["001_baseline.sql"]);
+    assert.deepEqual(await snapshot(pool), before, "the baseline changed existing rows");
+    const upgraded = await schemaOf(pool);
+    assert.deepEqual(upgraded.columns, fresh.columns, "an upgraded database has different columns from a fresh one");
+    assert.deepEqual(upgraded.constraints, fresh.constraints, "an upgraded database has different constraints");
+    assert.deepEqual(upgraded.indexes, fresh.indexes, "an upgraded database has different indexes");
+    assert.ok(await hasUniqueIndexOnVillaId(pool));
+    assert.deepEqual((await runMigrations(pool, quiet)).applied, []);
+  });
+});
+
+test("an older properties table (required slug and host, no villa_id) is upgraded without touching its rows", async () => {
+  await withDatabase(async (pool) => {
+    await applyLegacyBootSchema(pool); // users etc., but not properties
+    const host = await pool.query(`INSERT INTO users (email, name, role) VALUES ('host@example.test', 'Host', 'host') RETURNING id`);
+    await pool.query(`
+      CREATE TABLE properties (
+        id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+        host_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        slug VARCHAR(255) NOT NULL UNIQUE,
+        title VARCHAR(255) NOT NULL,
+        description TEXT NOT NULL,
+        location VARCHAR(255) NOT NULL
+      )`);
+    await pool.query(
+      `INSERT INTO properties (host_id, slug, title, description, location) VALUES ($1, 'old-villa', 'Old Villa', 'Desc', 'Ubud')`,
+      [host.rows[0].id],
+    );
+
+    await runMigrations(pool, quiet);
+
+    const old = await pool.query("SELECT host_id, slug, title, description, location, villa_id, price_per_night, status FROM properties");
+    assert.deepEqual(old.rows, [
+      {
+        host_id: host.rows[0].id,
+        slug: "old-villa",
+        title: "Old Villa",
+        description: "Desc",
+        location: "Ubud",
+        villa_id: null,
+        price_per_night: "0.00",
+        status: "active",
+      },
+    ]);
+    const nullable = await pool.query(`
+      SELECT column_name, is_nullable FROM information_schema.columns
+      WHERE table_schema = current_schema() AND table_name = 'properties'
+        AND column_name IN ('host_id', 'slug', 'title', 'description', 'location')
+      ORDER BY column_name`);
+    assert.deepEqual(
+      nullable.rows.map((r) => [r.column_name, r.is_nullable]),
+      [["description", "YES"], ["host_id", "YES"], ["location", "YES"], ["slug", "YES"], ["title", "YES"]],
+    );
+    assert.ok(await hasUniqueIndexOnVillaId(pool));
+    // The insert the app and the test helpers use now works, including ON CONFLICT (villa_id).
+    await pool.query(`INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('sunset', 'Sunset', 220, 6)`);
+    await pool.query(`INSERT INTO properties (villa_id, title) VALUES ('sunset', 'Again') ON CONFLICT (villa_id) DO NOTHING`);
+  });
+});
+
+test("server.js refuses to boot while a migration is pending, and creates nothing", async () => {
+  const serverUrl = pathToFileURL(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "server.js")).href;
+  const boot = (databaseUrl) => {
+    const cwd = mkdtempSync(path.join(os.tmpdir(), "sentilow-boot-")); // no .env here
+    const childEnv = {
+      ...process.env,
+      DATABASE_URL: databaseUrl,
+      JWT_SECRET: "boot-test-secret",
+      GOOGLE_CLIENT_ID: "",
+      GOOGLE_CLIENT_SECRET: "",
+    };
+    delete childEnv.NODE_TEST_CONTEXT;
+    delete childEnv.PORT;
+    try {
+      return spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "--eval",
+          `const { startServer } = await import(${JSON.stringify(serverUrl)});
+           const server = await startServer(0);
+           server.on("listening", () => process.exit(0));`,
+        ],
+        { cwd, env: childEnv, encoding: "utf8", timeout: 60_000 },
+      );
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  };
+
+  await withDatabase(async (pool, url) => {
+    const refused = boot(url);
+    assert.notEqual(refused.status, 0, "server booted on an unmigrated database");
+    assert.match(refused.stderr, /pending migrations 001_baseline\.sql/);
+    assert.match(refused.stderr, /npm run migrate/);
+    assert.deepEqual(await tablesOf(pool), [], "booting changed the schema");
+
+    await runMigrations(pool, quiet);
+    const started = boot(url);
+    assert.equal(started.status, 0, started.stderr);
+    assert.match(started.stdout, /Server listening/);
+  });
+});
+
+test("an applied migration that was edited stops the runner and the server; line endings alone do not count", async () => {
+  const dir = await migrationDir({ "001_first.sql": "CREATE TABLE t1 (id INT);\n" });
+  await withDatabase(async (pool) => {
+    assert.deepEqual((await runMigrations(pool, { dir, ...quiet })).applied, ["001_first.sql"]);
+
+    // Git on Windows may check the same file out with CRLF.
+    await writeFile(path.join(dir, "001_first.sql"), "CREATE TABLE t1 (id INT);\r\n");
+    assert.deepEqual((await runMigrations(pool, { dir, ...quiet })).applied, []);
+
+    await writeFile(path.join(dir, "001_first.sql"), "CREATE TABLE t1 (id BIGINT);\n");
+    await writeFile(path.join(dir, "002_second.sql"), "CREATE TABLE t2 (id INT);\n");
+    await assert.rejects(runMigrations(pool, { dir, ...quiet }), /edited after they ran: 001_first\.sql/);
+    assert.ok(!(await tablesOf(pool)).includes("t2"), "a later migration ran despite the edited history");
+    assert.match(describeSchemaProblems(await getMigrationStatus(pool, { dir })), /edited after they ran: 001_first\.sql/);
+  });
+});
+
+test("a failing migration is rolled back entirely and the ones after it do not run", async () => {
+  const dir = await migrationDir({
+    "001_ok.sql": "CREATE TABLE ok_table (id INT);\n",
+    "002_broken.sql": "CREATE TABLE half_table (id INT);\nSELECT * FROM no_such_table;\n",
+    "003_after.sql": "CREATE TABLE after_table (id INT);\n",
+  });
+  await withDatabase(async (pool) => {
+    await assert.rejects(runMigrations(pool, { dir, ...quiet }), /002_broken\.sql failed and was rolled back.*no_such_table/s);
+    const tables = await tablesOf(pool);
+    assert.ok(tables.includes("ok_table"));
+    assert.ok(!tables.includes("half_table"), "a failed migration left part of its changes");
+    assert.ok(!tables.includes("after_table"));
+    assert.deepEqual(await appliedVersions(pool), ["001"]);
+
+    // A migration that never applied may still be fixed in place.
+    await writeFile(path.join(dir, "002_broken.sql"), "CREATE TABLE half_table (id INT);\n");
+    assert.deepEqual((await runMigrations(pool, { dir, ...quiet })).applied, ["002_broken.sql", "003_after.sql"]);
+  });
+});
+
+test("a migration numbered below one already applied is refused", async () => {
+  const dir = await migrationDir({ "001_a.sql": "SELECT 1;\n", "003_c.sql": "SELECT 1;\n" });
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir, ...quiet });
+    await writeFile(path.join(dir, "002_b.sql"), "CREATE TABLE late (id INT);\n");
+    await assert.rejects(runMigrations(pool, { dir, ...quiet }), /numbered below one that is already applied: 002_b\.sql/);
+    assert.ok(!(await tablesOf(pool)).includes("late"));
+  });
+});
+
+test("migration files must be named NNN_short_name.sql with unique numbers", async () => {
+  for (const bad of ["1_short.sql", "001-dash.sql", "001_Upper.sql", "001_.sql"]) {
+    const dir = await migrationDir({ [bad]: "SELECT 1;\n" });
+    await assert.rejects(readMigrations(dir), /must look like 001_short_name\.sql/, bad);
+  }
+  const dup = await migrationDir({ "001_a.sql": "SELECT 1;\n", "001_b.sql": "SELECT 1;\n" });
+  await assert.rejects(readMigrations(dup), /share version 001/);
+  const ok = await migrationDir({ "002_b.sql": "SELECT 2;\n", "001_a.sql": "SELECT 1;\n", "README.md": "notes" });
+  assert.deepEqual((await readMigrations(ok)).map((m) => m.file), ["001_a.sql", "002_b.sql"]);
+});
+
+test("two runners at once apply each migration exactly once", async () => {
+  await withDatabase(async (pool) => {
+    const otherPool = new pkg.Pool({ connectionString: pool.options.connectionString });
+    try {
+      const results = await Promise.all([runMigrations(pool, quiet), runMigrations(otherPool, quiet)]);
+      const files = (await readMigrations()).map((m) => m.file);
+      assert.deepEqual(results.flatMap((r) => r.applied).sort(), files);
+      assert.deepEqual(await appliedVersions(pool), files.map((f) => f.slice(0, 3)));
+    } finally {
+      await otherPool.end();
+    }
+  });
+});
+
+test("a database that is ahead of this code (unknown migration) still boots, with a warning from the runner", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, quiet);
+    await pool.query("INSERT INTO schema_migrations (version, name, checksum) VALUES ('999', 'from_newer_code', 'x')");
+    const status = await getMigrationStatus(pool);
+    assert.deepEqual(status.unknown, ["999"]);
+    assert.equal(describeSchemaProblems(status), "");
+    const lines = [];
+    await runMigrations(pool, { log: (line) => lines.push(line) });
+    assert.match(lines.join("\n"), /does not know: 999/);
+  });
+});
+
+// Strips `--` comments so the header text explaining the rules is not flagged.
+const statementsOf = (sql) => sql.replace(/--[^\n]*/g, "");
+
+test("migrations never drop tables or columns, truncate, delete rows, or manage their own transaction", async () => {
+  const files = (await readdir(MIGRATIONS_DIR)).filter((f) => f.endsWith(".sql"));
+  assert.ok(files.length > 0);
+  for (const file of files) {
+    const sql = statementsOf(await readFile(path.join(MIGRATIONS_DIR, file), "utf8"));
+    assert.doesNotMatch(
+      sql,
+      /\bDROP\s+(TABLE|COLUMN|SCHEMA|DATABASE|VIEW|TYPE)\b|\bTRUNCATE\b|\bDELETE\s+FROM\b/i,
+      `${file}: destructive statement. Schema changes are forward-only; data removal needs the owner's approval.`,
+    );
+    assert.doesNotMatch(sql, /^\s*(BEGIN|COMMIT|ROLLBACK|START\s+TRANSACTION)\s*;/im, `${file}: the runner owns the transaction`);
+  }
+});
+
+test("the old schema file that starts with DROP TABLE is gone", async () => {
+  const sqlDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "sql");
+  assert.ok(!(await readdir(sqlDir)).includes("airbnb_like_schema.sql"));
+});
+
+test("tables left by an older schema (bookings with property_id/host_id, no villa_id) stop the baseline, and nothing is kept", async () => {
+  await withDatabase(async (pool) => {
+    // Shape of the bookings table in the deleted old schema file.
+    await pool.query(`
+      CREATE TABLE users (
+        id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+        google_id VARCHAR(100) UNIQUE, email VARCHAR(255) NOT NULL UNIQUE, name VARCHAR(255) NOT NULL,
+        avatar_url VARCHAR(500), role VARCHAR(20) NOT NULL DEFAULT 'guest', password_hash VARCHAR(255),
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE TABLE properties (
+        id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+        host_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE, villa_id VARCHAR(50) NOT NULL UNIQUE,
+        title VARCHAR(255) NOT NULL, description TEXT NOT NULL, location VARCHAR(255) NOT NULL
+      );
+      CREATE TABLE bookings (
+        id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+        booking_number VARCHAR(50) NOT NULL UNIQUE,
+        property_id BIGINT NOT NULL REFERENCES properties(id),
+        guest_id BIGINT NOT NULL REFERENCES users(id),
+        host_id BIGINT NOT NULL REFERENCES users(id),
+        check_in_date DATE NOT NULL, check_out_date DATE NOT NULL,
+        guests INT NOT NULL DEFAULT 1, nights INT NOT NULL DEFAULT 1,
+        price_per_night NUMERIC(10,2) NOT NULL DEFAULT 0.00, total_amount NUMERIC(10,2) NOT NULL DEFAULT 0.00,
+        payment_status VARCHAR(20) NOT NULL DEFAULT 'pending', booking_status VARCHAR(20) NOT NULL DEFAULT 'pending',
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );`);
+    const host = await pool.query(`INSERT INTO users (email, name, role) VALUES ('h@example.test', 'H', 'host') RETURNING id`);
+    const property = await pool.query(
+      `INSERT INTO properties (host_id, villa_id, title, description, location) VALUES ($1, 'sunrise', 'S', 'D', 'L') RETURNING id`,
+      [host.rows[0].id],
+    );
+    await pool.query(
+      `INSERT INTO bookings (booking_number, property_id, guest_id, host_id, check_in_date, check_out_date)
+       VALUES ('BK-8492', $1, $2, $2, '2031-07-08', '2031-07-10')`,
+      [property.rows[0].id, host.rows[0].id],
+    );
+    const before = await snapshot(pool);
+    const tablesBefore = await tablesOf(pool);
+
+    const failure = await runMigrations(pool, quiet).then(
+      () => assert.fail("the baseline accepted a bookings table without villa_id"),
+      (error) => error,
+    );
+    assert.match(failure.message, /001_baseline\.sql failed and was rolled back/);
+    assert.match(failure.message, /bookings\.villa_id is missing/);
+    assert.match(failure.message, /bookings\.property_id is required/);
+    assert.match(failure.message, /bookings\.host_id is required/);
+    assert.match(failure.message, /Nothing was changed/);
+
+    assert.deepEqual(await appliedVersions(pool), []);
+    assert.deepEqual(await tablesOf(pool), [...tablesBefore, "schema_migrations"].sort(), "the failed baseline left tables behind");
+    assert.deepEqual(await snapshot(pool), before);
+    const required = await pool.query(
+      `SELECT is_nullable FROM information_schema.columns
+       WHERE table_schema = current_schema() AND table_name = 'properties' AND column_name = 'host_id'`,
+    );
+    assert.equal(required.rows[0].is_nullable, "NO", "the failed baseline kept its ALTERs");
+    assert.match(describeSchemaProblems(await getMigrationStatus(pool)), /pending migrations 001_baseline\.sql/);
+  });
+});
+
+test("dates and money stored in another type stop the baseline", async () => {
+  await withDatabase(async (pool) => {
+    await applyLegacyBootSchema(pool);
+    await pool.query("ALTER TABLE availability_blocks ALTER COLUMN block_date TYPE TIMESTAMP WITH TIME ZONE");
+    await pool.query("ALTER TABLE payments ALTER COLUMN amount TYPE DOUBLE PRECISION");
+    await assert.rejects(
+      runMigrations(pool, quiet),
+      /availability_blocks\.block_date is timestamp with time zone, expected date.*payments\.amount is double precision, expected numeric/s,
+    );
+  });
+});
+
+test("the baseline's column check lists exactly the columns it creates", async () => {
+  const sql = await readFile(path.join(MIGRATIONS_DIR, "001_baseline.sql"), "utf8");
+  const block = sql.slice(sql.indexOf("WITH expected"), sql.indexOf("actual AS ("));
+  assert.ok(block.length > 0, "column check not found in 001_baseline.sql");
+  const listed = [...block.matchAll(/\('(\w+)', '(\w+)', (?:NULL|'([\w ]+)')\)/g)].map(([, table, column, type]) => ({
+    table,
+    column,
+    type: type ?? null,
+  }));
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, quiet);
+    const actual = await columnsOf(pool);
+    assert.deepEqual(
+      listed.map((c) => `${c.table}.${c.column}`).sort(),
+      actual.map((c) => `${c.table_name}.${c.column_name}`).sort(),
+    );
+    for (const c of listed.filter((l) => l.type)) {
+      const column = actual.find((a) => a.table_name === c.table && a.column_name === c.column);
+      assert.equal(column.data_type, c.type, `${c.table}.${c.column}`);
+    }
+  });
+});
+
+test("a schema_migrations table from another migration tool stops the runner and the server with an explanation", async () => {
+  await withDatabase(async (pool) => {
+    // What the runner on the old `test` branch created.
+    await pool.query("CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())");
+    await pool.query("INSERT INTO schema_migrations (version) VALUES ('001_core_stability'), ('002_property_management')");
+    const expected = /not created by this runner \(columns: version, applied_at; recorded: 001_core_stability, 002_property_management\)/;
+    await assert.rejects(runMigrations(pool, quiet), expected);
+    await assert.rejects(getMigrationStatus(pool), expected);
+    assert.deepEqual(await tablesOf(pool), ["schema_migrations"]);
+  });
+});
+
+test("a migration waiting too long for a table lock gives up and rolls back instead of blocking the live server", async () => {
+  const dir = await migrationDir({ "001_t.sql": "CREATE TABLE t (id INT);\n" });
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir, ...quiet });
+    await writeFile(path.join(dir, "002_alter.sql"), "ALTER TABLE t ADD COLUMN x INT;\n");
+    const reader = await pool.connect();
+    try {
+      await reader.query("BEGIN");
+      await reader.query("SELECT * FROM t"); // a request in flight holds a share lock
+      await assert.rejects(
+        runMigrations(pool, { dir, lockTimeout: "300ms", ...quiet }),
+        /002_alter\.sql failed and was rolled back: .*lock timeout.*run it again/s,
+      );
+      await reader.query("ROLLBACK");
+    } finally {
+      reader.release();
+    }
+    assert.deepEqual((await runMigrations(pool, { dir, ...quiet })).applied, ["002_alter.sql"]);
+  });
+});
+
+// Checksums of migrations that may already be applied somewhere. Editing one of
+// these files (even a comment) makes the production server refuse to boot, so it
+// must fail here, before deploying. Add each new file; change an existing value
+// only if that file was never applied to a shared database (sql/migrations/README.md).
+const PINNED_CHECKSUMS = {
+  "001_baseline.sql": "73e12ad20e582c79bd64eb6ea1d2e6153f07fcc91d9e684b673caf71fd0a8aea",
+};
+
+test("migration files match their pinned checksums, and every file is pinned", async () => {
+  const actual = Object.fromEntries((await readMigrations()).map((m) => [m.file, m.checksum]));
+  assert.deepEqual(
+    actual,
+    PINNED_CHECKSUMS,
+    "sql/migrations changed. An applied migration must not be edited; add a new file instead. " +
+      `For a new file, pin it in PINNED_CHECKSUMS: ${JSON.stringify(actual, null, 2)}`,
+  );
+});

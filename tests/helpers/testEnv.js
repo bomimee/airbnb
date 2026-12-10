@@ -1,5 +1,6 @@
-// Test environment: a throwaway embedded PostgreSQL + the real Express app on an
-// ephemeral port. Nothing here ever touches the database in `.env`.
+// Test environment: a throwaway embedded PostgreSQL with sql/migrations applied
+// + the real Express app on an ephemeral port. Nothing here ever touches the
+// database in `.env`.
 //
 // Usage (one env per test file):
 //   const env = await startTestEnv();
@@ -59,8 +60,7 @@ export const startTestEnv = async () => {
 
   const db = await import("../../db.js");
   const { app } = await import("../../server.js");
-  await db.createTables();
-  await db.createPropertyTables();
+  await db.migrateSchema({ log: () => {} });
 
   const server = app.listen(0, "127.0.0.1");
   await new Promise((resolve) => server.once("listening", resolve));
@@ -135,6 +135,14 @@ export const startTestEnv = async () => {
     return Number(result.rows[0].id);
   };
 
+  // An extra empty database on the same server, for tests that need their own
+  // schema (e.g. migrations). Returns its connection string.
+  const createDatabase = async () => {
+    const name = `scratch_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    await pool.query(`CREATE DATABASE ${name}`);
+    return databaseUrl.replace(/\/sentilow_test$/, `/${name}`);
+  };
+
   const stop = async () => {
     await new Promise((resolve) => server.close(resolve));
     await pool.end();
@@ -143,7 +151,7 @@ export const startTestEnv = async () => {
     await rm(dataDir, { recursive: true, force: true }).catch(() => {});
   };
 
-  return { api, pool, baseUrl, createUser, seedVilla, seedBooking, stop };
+  return { api, pool, baseUrl, databaseUrl, createDatabase, createUser, seedVilla, seedBooking, stop };
 };
 
 // YYYY-MM-DD for "today + n days", where today is the villa's date (Bali), the

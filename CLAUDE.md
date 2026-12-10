@@ -27,14 +27,14 @@
 | `npm run dev:local` | 로컬 임베디드 DB로 API 서버 실행(4000). 계정 `host@local.test` / `guest@local.test`, 비밀번호 `localdev123` |
 | `npm run dev` | 프론트(5173). UI 확인은 `dev:local`과 함께 띄워서 한다 |
 | `npm run lint` | 전체 ESLint 출력(기존 오류 포함) |
+| `npm run migrate` | `.env`의 DB에 [sql/migrations/](sql/migrations/)를 적용(`-- --status`는 조회만). **소유자가 배포 때 실행한다.** 에이전트는 실행하지 않는다(가드가 막는다). 서버는 적용 안 된 마이그레이션이 있으면 부팅을 거부한다 |
 
-테스트는 [tests/helpers/testEnv.js](tests/helpers/testEnv.js)가 파일마다 임시 PostgreSQL을 띄우고 실제 Express 앱을 붙인다. 결제사 호출은 꺼져 있다. 시간대는 발리(`Asia/Makassar`)로 고정된다.
+테스트는 [tests/helpers/testEnv.js](tests/helpers/testEnv.js)가 파일마다 임시 PostgreSQL을 띄우고 마이그레이션을 적용한 뒤 실제 Express 앱을 붙인다. 결제사 호출은 꺼져 있다. 시간대는 발리(`Asia/Makassar`)로 고정된다.
 
 ## 절대 규칙
 
-- **`.env`의 데이터베이스에 접속하지 않는다.** 운영 DB일 수 있고, `server.js`는 부팅할 때 스키마를 바꾼다. `npm run server`/`node server.js` 대신 `npm run dev:local`을 쓴다. `.env`는 읽지도 고치지도 않는다. 새 환경변수는 `.env.example`에 추가하고 사용자에게 알린다.
-- [sql/airbnb_like_schema.sql](sql/airbnb_like_schema.sql)은 `DROP TABLE`로 시작한다. 실행 금지.
-- 스키마 변경은 전진 전용이다. 기존 예약·결제 행을 지우거나 의미를 바꾸는 변경은 사용자 승인 없이 하지 않는다.
+- **`.env`의 데이터베이스에 접속하지 않는다.** 운영 DB일 수 있고, `server.js`는 부팅할 때 데이터를 쓰며(예약 완료 처리 등) `npm run migrate`는 스키마를 바꾼다. `npm run server`/`node server.js`/`npm run migrate` 대신 `npm run dev:local`(로컬 DB, 마이그레이션 자동 적용)과 `npm test`를 쓴다. `.env`는 읽지도 고치지도 않는다. 새 환경변수는 `.env.example`에 추가하고 사용자에게 알린다.
+- 스키마 변경은 전진 전용이다. [sql/migrations/](sql/migrations/)에 다음 번호의 새 파일(`NNN_설명.sql`)로만 하고, 적용된 파일은 고치지 않는다(체크섬이 달라지면 서버가 부팅을 거부한다). `DROP TABLE/COLUMN`, `TRUNCATE`, `DELETE`와 `BEGIN/COMMIT`은 넣지 않는다(테스트가 막는다). 기존 예약·결제 행을 지우거나 의미를 바꾸는 변경은 사용자 승인 없이 하지 않는다. git 기록에 남은 옛 `sql/airbnb_like_schema.sql`은 `DROP TABLE`로 시작하니 되살려 실행하지 않는다.
 - 실제 결제사(PayPal live, Xendit) 키로 결제·환불을 호출하는 코드를 테스트나 스크립트에서 실행하지 않는다.
 - 위 규칙 일부는 [scripts/harness/guard.mjs](scripts/harness/guard.mjs) 훅이 차단한다. 차단되면 우회하지 말고 메시지가 안내하는 방법을 쓴다.
 

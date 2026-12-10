@@ -58,8 +58,8 @@
 17. (T) 로그인 응답에 `password_hash`가 포함된다.
 18. (C) Google OAuth: redirect URI가 `localhost`로 하드코딩(`GOOGLE_REDIRECT_URI` 미사용), `state` 없음, `email_verified` 미확인 상태로 이메일이 같은 기존 계정에 연결, JWT를 URL 쿼리로 전달.
 19. (C) rate limit·helmet 없음, JSON body 100MB, 입력 검증 거의 없음, 호스트 계정을 만드는 방법이 DB 직접 수정뿐.
-20. (C) 서버가 부팅할 때마다 `CREATE TABLE`/`ALTER TABLE`을 실행하고 실패를 무시한다. 마이그레이션 이력 없음. `completePastBookings`는 부팅 때만 돈다. `pending` 예약 만료 없음.
-21. (C) [sql/airbnb_like_schema.sql](../sql/airbnb_like_schema.sql)은 `DROP TABLE ... CASCADE`로 시작하며 현재 스키마와도 다르다. **실행 금지.**
+20. (C) 서버가 부팅할 때마다 `CREATE TABLE`/`ALTER TABLE`을 실행하고 실패를 무시한다. 마이그레이션 이력 없음. (P1-2에서 해소: 스키마는 `sql/migrations/`와 `npm run migrate`로만 바뀌고, 서버는 부팅 때 상태만 확인한다. 아래 나머지는 남음) `completePastBookings`는 부팅 때만 돈다. `pending` 예약 만료 없음.
+21. (C) `sql/airbnb_like_schema.sql`은 `DROP TABLE ... CASCADE`로 시작하며 현재 스키마와도 다르다. **실행 금지.** (P1-2에서 파일 삭제. git 기록에서 되살려 실행하지 않는다)
 22. (C) 프론트: URL 라우팅 없음(새로고침하면 홈, 결제 완료 URL 없음), 빌라 ID 하드코딩, 예약·차단일·리뷰를 localStorage에 캐시, [AppContext.jsx](../src/context/AppContext.jsx) 1,000줄, ESLint 오류 48개.
 
 **P0-1 리뷰에서 추가로 확인 (2026-12-10)**
@@ -90,6 +90,11 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
 33. (C) `completePastBookings`가 "오늘"을 발리 날짜가 아니라 DB의 `CURRENT_DATE`(Neon 기본 UTC)로 판단한다. 완료 처리가 최대 8시간 늦을 수 있지만 일찍 되지는 않는다 → P3-4
 34. (C) 게스트 달력은 차단일이나 예약된 날을 체크아웃 날로 고를 수 없다(버튼 비활성). `[체크인, 체크아웃)` 기준으로는 그날 체크아웃할 수 있다(불변식 2, 프론트만 해당). P1-1 전에는 UTC 동쪽에서 날짜가 밀린 덕에 우연히 고를 수 있었다 → P1-6
 35. (C) 50% 환불을 `Math.round(total * 0.5)`로 달러 단위에서 반올림한다($273 → $137, 불변식 8). #7이 풀리면서 이 계산이 실제로 실행된다. 지금은 돈이 움직이지 않고, 화면도 환불액을 표시하지 않는다 → P3-1
+
+**P1-2 리뷰에서 추가로 확인 (2026-12-10)**
+
+36. (C) `bookings.guest_id`와 `payments.booking_id`가 `ON DELETE CASCADE`다(HEAD 스키마를 기준선에 그대로 옮김). 지금은 사용자·예약을 지우는 코드가 없지만, 계정 삭제가 생기면 그 사용자의 예약과 결제 기록이 함께 사라진다. 계정 삭제·익명화를 만들기 전에 새 마이그레이션으로 `RESTRICT`로 바꾼다 → P5-3
+37. (C) `.env`의 Neon DB가 어떤 코드로 만들어졌는지 모른다. git 기록상 7월 초에는 옛 스키마 파일(villa_id 없는 bookings)로 만든 DB를 썼을 가능성이 있고, `test` 브랜치 러너가 `schema_migrations(version, applied_at)`와 다른 스키마 변경을 남겼을 수도 있다. 001은 이런 형태를 만나면 아무것도 바꾸지 않고 멈추도록 했다. 실제 형태는 소유자가 `npm run migrate`를 실행할 때 드러난다 → P1-2 소유자 할 일
 
 참고: `test` 브랜치에 `createApp({ env, db })` 주입 구조, 인증 복구, 마이그레이션 시도가 남아 있다. main과 갈라져 있어 병합 대상은 아니고, 설계 참고용으로만 본다.
 
@@ -141,15 +146,23 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
   - 주의(P0-5 리뷰): 이 작업으로 `computeRefundPolicy`의 `Invalid Date`(#7)가 저절로 고쳐진다. 그러면 취소 응답에 `refundAmount > 0`이 나오는데 돈은 움직이지 않고 `refunded`만 기록된다(#8). 결제사가 없는 지금은 기존 행과 테스트 시드에서만 일어난다. P1-1을 끝낼 때 `PLAN P3-1`·`PLAN P3-2` todo 테스트의 결과가 어떻게 바뀌는지 진행 로그에 적는다. todo 해제는 P3-1·P3-2에서 한다.
   완료: `PLAN P1-1` 테스트 2개 통과 + `lib/dates.js` 단위 테스트(월말, 연말, 윤년).
   결과: [lib/dates.js](../lib/dates.js)(`isDateString`, `addDays`, `nightsBetween`, `eachNight`, `todayInVillaTz`, 달력용 `firstOfMonth`/`monthGrid`/`monthParts`/`dayOfMonth`)를 서버와 프론트가 같이 쓴다. pg DATE는 [lib/pgTypes.js](../lib/pgTypes.js)의 파서로 `YYYY-MM-DD` 문자열로 받는다. 그 밖의 값(`infinity`, BC, ISO가 아닌 DateStyle)은 쿼리를 실패시킨다. 그래서 차단일 POST는 `YYYY-MM-DD`가 아니면 400을 돌려준다(잘못된 행 하나가 차단일 조회 전체를 500으로 만드는 것을 막는다). 서버의 `calculateStayTotal`·`assertDatesValid`·`computeRefundPolicy`와 db.js의 차단일 조회, 프론트의 `isDateRangeAvailable`·Home 검색·BookingEngine·HostDashboard·AdminContent(PLAN 목록에 없던 호스트 요금/차단 달력, 같은 결함)를 바꿨다. "오늘"은 발리 날짜다. 예약 생성은 날짜를 엄격하게 검증한다(P1-5의 일부, 가용성 조회는 아직). 테스트 헬퍼 `daysFromNow`도 발리 날짜 기준으로 바꿨다. 화면은 브라우저 확장이 연결되지 않아 직접 클릭하지 못했다. 대신 Vite SSR로 세 달력을 고정 데이터로 렌더링해 Asia/Seoul·America/Los_Angeles·UTC에서 선택·범위·차단·예약·요금 칸이 모두 같은 날짜에 나오는지 확인했다.
-- [ ] **P1-2 마이그레이션 체계.** `sql/migrations/NNN_설명.sql` + `schema_migrations` 테이블 + `npm run migrate`. 현재 스키마를 `001_baseline.sql`로 옮기되 **기존 DB에 다시 실행해도 안전**해야 한다(`IF NOT EXISTS`). 서버 부팅 시의 `createTables`/`createPropertyTables`/`ALTER` 반복을 제거하고 테스트 헬퍼도 마이그레이션 러너를 쓰게 바꾼다. `sql/airbnb_like_schema.sql` 삭제. 이후 모든 스키마 변경은 새 마이그레이션 파일로만 한다(전진 전용, DROP 금지).
+- [x] **P1-2 마이그레이션 체계.** `sql/migrations/NNN_설명.sql` + `schema_migrations` 테이블 + `npm run migrate`. 현재 스키마를 `001_baseline.sql`로 옮기되 **기존 DB에 다시 실행해도 안전**해야 한다(`IF NOT EXISTS`). 서버 부팅 시의 `createTables`/`createPropertyTables`/`ALTER` 반복을 제거하고 테스트 헬퍼도 마이그레이션 러너를 쓰게 바꾼다. `sql/airbnb_like_schema.sql` 삭제. 이후 모든 스키마 변경은 새 마이그레이션 파일로만 한다(전진 전용, DROP 금지).
   완료: 빈 DB와 기존 스키마 DB 양쪽에서 러너가 성공하는 테스트.
+  결과: 러너는 [lib/migrations.js](../lib/migrations.js)다. 파일마다 트랜잭션 하나와 `pg_advisory_xact_lock`을 쓰므로 Neon의 transaction 모드 pooler에서도 동시 실행이 안전하다. 체크섬(CRLF·BOM 무시)으로 적용된 파일이 바뀌었는지 확인하고, 번호 역전과 다른 도구가 만든 `schema_migrations`는 거부한다. 테이블 잠금은 5초까지만 기다린다. [001_baseline.sql](../sql/migrations/001_baseline.sql)은 예전 부팅 코드의 최종 형태를 그대로 만든다. 예전 형태의 `properties`(필수 slug, villa_id 없음)는 올려 맞춘다. 끝의 검사는 기존 테이블에 앱이 쓰는 컬럼이 없거나, 날짜·금액 타입이 다르거나, 앱이 채우지 않는 필수 컬럼이 있으면 전체를 롤백한다. `server.js`는 부팅할 때 스키마를 바꾸지 않고 상태만 읽는다. 적용 안 된 파일이나 바뀐 파일이 있으면 부팅을 거부하고, 예약 완료 처리는 listen 전에 끝낸다. `npm run migrate`(`-- --status`)는 소유자용이다. 가드가 에이전트의 실행을 막고, `dev:local`과 테스트 헬퍼는 같은 러너를 쓴다. 규칙은 [sql/migrations/README.md](../sql/migrations/README.md)에 있고, 체크섬은 테스트에 고정했다. 테스트 [tests/migrations.test.js](../tests/migrations.test.js) 18개가 확인하는 것:
+  - 빈 DB와 예전 부팅 코드(원본 그대로 [fixture](../tests/fixtures/legacyBootSchema.js))로 만든 DB에서 러너가 성공한다. 행은 그대로이고, 컬럼·제약·인덱스는 새 DB와 같다.
+  - 예전 properties DB를 올려 맞춘다. 옛 스키마 파일 형태의 bookings와 다른 타입이면 거부한다.
+  - 부팅을 거부하고 스키마를 만들지 않는다.
+  - 수정·실패·번호 역전·이름 규칙·동시 실행·잠금 시간 초과를 처리한다.
+  - DROP을 금지하고 체크섬을 고정한다.
+
+  실제 `.test-tools/dev-db`(예전 부팅 코드로 만든 DB)에서 적용·재실행했고 행 수는 변하지 않았다. **소유자 할 일: 다음에 `.env` DB로 서버를 띄우기 전에 `npm run migrate`를 한 번 실행한다.** 기존 테이블이 다른 형태(예: 옛 스키마 파일로 만든 bookings, `test` 브랜치 러너의 흔적)이면 아무것도 바꾸지 않고 문제 목록과 함께 멈춘다. 그때 어떻게 맞출지 결정해야 한다.
 - [ ] **P1-3 차단일 반영 + 공개 캘린더 API.**
   - 예약 가능 판정을 한 함수로 모은다: 활성 예약(P1-4의 정의) **또는** 차단일과 겹치면 불가.
   - `GET /api/properties/:villaId/calendar?from=YYYY-MM-DD&to=YYYY-MM-DD` (인증 불필요): 날짜별 `{ date, available, price }`. 예약자 정보는 절대 포함하지 않는다. 없는 빌라는 404(기존 `/availability`도 같게, 결함 #24).
   - 차단 API를 기간 단위로 바꾸고(`POST /api/properties/:villaId/blocks { startDate, endDate, reason }`, `DELETE`), 활성 예약이 있는 날짜는 차단 거부(409).
   완료: `PLAN P1-3` 테스트 2개 통과 + 캘린더 응답 테스트(예약일·차단일이 `available:false`, 개인정보 없음).
 - [ ] **P1-4 DB 수준 중복 방지 + 결제 대기 홀드.**
-  - 마이그레이션: `btree_gist` 확장, `bookings`에 `hold_expires_at`, `EXCLUDE USING gist (villa_id WITH =, daterange(check_in_date, check_out_date, '[)') WITH &&) WHERE (booking_status IN ('pending','confirmed'))`. 테스트 DB(PG 18)와 Neon 모두 `btree_gist`를 지원한다. **적용 전 기존 데이터에 겹치는 행이 있는지 검사하는 쿼리를 마이그레이션 주석과 로그에 남긴다.** 검사 대상은 `confirmed`끼리만이 아니라 `pending` 포함 겹침이다. P0-1 이후 `POST /api/bookings`가 호출마다 새 `pending`을 만들고 만료도 없어서, 수동 테스트에 쓰는 DB(D1)에는 겹치는 `pending`이 쌓여 있을 수 있다. 제약 추가 전에 오래된 `pending`을 `cancelled`로 정리하는 단계를 마이그레이션에 넣는다(행 삭제 금지).
+  - 마이그레이션(`sql/migrations/002_...sql`, 규칙은 그 폴더의 README): `btree_gist` 확장, `bookings`에 `hold_expires_at`, `EXCLUDE USING gist (villa_id WITH =, daterange(check_in_date, check_out_date, '[)') WITH &&) WHERE (booking_status IN ('pending','confirmed'))`. 테스트 DB(PG 18)와 Neon 모두 `btree_gist`를 지원한다. **적용 전 기존 데이터에 겹치는 행이 있는지 검사하는 쿼리를 마이그레이션 주석과 로그에 남긴다.** 검사 대상은 `confirmed`끼리만이 아니라 `pending` 포함 겹침이다. P0-1 이후 `POST /api/bookings`가 호출마다 새 `pending`을 만들고 만료도 없어서, 수동 테스트에 쓰는 DB(D1)에는 겹치는 `pending`이 쌓여 있을 수 있다. 제약 추가 전에 오래된 `pending`을 `cancelled`로 정리하는 단계를 마이그레이션에 넣는다(행 삭제 금지).
   - `pending`은 결제 대기 홀드다(기본 15분, 설정값). 만료된 홀드는 정리 작업이 `cancelled`로 바꾼다(P3-4에서 스케줄링, 여기서는 예약 생성 직전에 해당 빌라의 만료 홀드를 정리).
   - 예약 생성은 한 트랜잭션: 빌라 단위 `pg_advisory_xact_lock` → 만료 홀드 정리 → 차단일 검사 → INSERT. 제약 위반(23P01)은 409로 변환.
     BIGINT는 P0-2에서 Number로 파싱하고, 2^53을 넘는 값이면 쿼리가 RangeError로 실패한다. 그래서 `hashtextextended()` 같은 int8 해시값은 `SELECT` 결과 컬럼으로 받지 말고 잠금 함수의 인자로만 쓴다.
@@ -247,7 +260,7 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
 - [ ] **P5-1 인증 누수 수정.** 로그인/회원가입 응답에서 `password_hash` 제거. OAuth: `GOOGLE_REDIRECT_URI` 사용, `state` 검증, `email_verified` 확인 후에만 기존 계정 연결, JWT를 쿼리 대신 일회용 코드 교환 또는 `httpOnly` 쿠키로 전달.
   완료: `PLAN P5-1` 테스트 통과 + OAuth 콜백 테스트(fetch 모킹).
 - [ ] **P5-2 기본 방어.** `helmet`, 인증·조회 엔드포인트 rate limit, JSON body 1MB(이미지 업로드는 P5-4 이후 별도 경로), 모든 쓰기 엔드포인트 zod 검증, 500 응답에 내부 오류 메시지 노출 금지, CORS 운영 도메인 고정.
-- [ ] **P5-3 계정 관리.** 비밀번호 재설정(해시된 일회용 토큰, 30분), 비밀번호 최소 요건, `npm run create-host -- --email ...`(호스트 계정 생성 스크립트), 토큰 무효화를 위한 `token_version`.
+- [ ] **P5-3 계정 관리.** 계정 삭제·익명화를 만들게 되면 먼저 `bookings.guest_id`·`payments.booking_id`의 `ON DELETE CASCADE`를 `RESTRICT`로 바꾼다(#36). 비밀번호 재설정(해시된 일회용 토큰, 30분), 비밀번호 최소 요건, `npm run create-host -- --email ...`(호스트 계정 생성 스크립트), 토큰 무효화를 위한 `token_version`.
 - [ ] **P5-4 이미지 저장소.** base64를 DB에 넣는 방식을 객체 저장소(Cloudflare R2/S3/Cloudinary 중 소유자 선택) 직접 업로드로 교체. DB에는 URL만. 기존 데이터 이관 스크립트(실행은 소유자 승인 후). `/api/villa-configs`의 MB 단위 로그와 응답 축소.
 
 ### P6 — 운영 준비
@@ -256,7 +269,7 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
 - [ ] **P6-2 CI.** GitHub Actions: `npm ci` → `npm run verify`. main 보호.
   - 관찰(2026-12-10, P0-1 중): Windows에서 `npm run verify` 1회가 `smoke.test.js` **파일 단위** `not ok`로 실패했다. 파일 안의 테스트 4개는 모두 통과했고 재실행 2회에서는 재현되지 않았다. 임베디드 PG 기동·종료(`--test-force-exit`, io worker) 쪽 간헐 문제로 추정. CI에서 재현되면 원인을 조사하고, 그 전에는 재실행으로 판정하지 말고 실패 출력을 남긴다.
   - 테스트 파일의 `after(() => env.stop())`를 `env?.stop()`으로 바꿔 부분 실행(`--test-name-pattern`)이 걸러진 파일 때문에 실패하지 않게 한다(결함 #26). CI 전에 끝내야 하고, 작업 루프에서 자주 쓰는 명령이라 더 일찍 해도 된다.
-- [ ] **P6-3 배포.** **출시 전 DB 초기화(D1)**: 사진이 DB에 들어 있는 동안 전체 포맷은 빌라 콘텐츠까지 지운다. 빌라 정보·사진·요금 설정은 남기고 테스트 예약·결제·계정만 지우는 스크립트를 만들고, 실행 전 백업하며, 실행은 소유자가 직접 한다. 초기화 후 `.claude/allow-remote-db` 파일을 지우고 실결제 키로 교체한다. **남기는 시즌 요금(`date_pricing`)과 차단일은 출시 전에 소유자가 호스트 화면에서 날짜를 하나씩 확인하고, 다르면 다시 입력한다.** P1-1 이전 화면에서 입력한 행은 하루 앞당겨 저장됐을 수 있다(#32). 스크립트로 일괄 보정하지 않는다. 호스팅 결정(🔶), 환경변수 목록, HTTPS, DB 연결까지 확인하는 `/api/health`, 구조화 로그, Sentry, Neon 백업·복구 절차 문서, 마이그레이션 배포 순서.
+- [ ] **P6-3 배포.** **출시 전 DB 초기화(D1)**: 사진이 DB에 들어 있는 동안 전체 포맷은 빌라 콘텐츠까지 지운다. 빌라 정보·사진·요금 설정은 남기고 테스트 예약·결제·계정만 지우는 스크립트를 만들고, 실행 전 백업하며, 실행은 소유자가 직접 한다. 초기화 후 `.claude/allow-remote-db` 파일을 지우고 실결제 키로 교체한다. **남기는 시즌 요금(`date_pricing`)과 차단일은 출시 전에 소유자가 호스트 화면에서 날짜를 하나씩 확인하고, 다르면 다시 입력한다.** P1-1 이전 화면에서 입력한 행은 하루 앞당겨 저장됐을 수 있다(#32). 스크립트로 일괄 보정하지 않는다. 호스팅 결정(🔶), 환경변수 목록, HTTPS, DB 연결까지 확인하는 `/api/health`, 구조화 로그, Sentry, Neon 백업·복구 절차 문서, 마이그레이션 배포 순서(P1-2 이후: 새 코드 배포 전 `npm run migrate`. 서버는 적용 안 된 마이그레이션이 있으면 부팅을 거부한다. 마이그레이션은 이전 버전 코드와도 함께 돌 수 있게 추가형으로 쓴다. 서버가 부팅 때 `sql/migrations/`를 읽으므로 배포물에 이 폴더를 포함한다).
 - [ ] **P6-4 정책·법적 페이지.** 취소·환불 정책 페이지를 **설정값에서 생성**해 코드와 문구가 어긋나지 않게 한다(푸터의 "14 days" 포함). 이용약관, 개인정보 처리방침, 하우스 룰.
 - [ ] **P6-5 E2E.** Playwright로 "검색 → 예약 → (가짜 결제) → 조회 → 취소" 한 줄기 테스트를 `dev:local` 위에서 실행.
 
@@ -283,3 +296,4 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
 - 2026-12-10 · P0-5 Stripe 제거 · 소유자 지시("Stripe는 안 쓴다, 관련 내용은 다 지워도 된다")로 원래 P0-5(Stripe 통화 고정)와 P0-6(dev-local 결제 키)을 대체했다. P0-6의 내용은 P3-3으로 옮겼다. server.js의 Stripe 클라이언트·결제 엔드포인트 2개·웹훅·환불 헬퍼, 프론트의 카드 입력과 확정 화면, `stripe`/`@stripe/*` 의존성, `.env.example`·테스트 헬퍼의 `STRIPE_*`, `tests/webhook.test.js`를 지웠다. 결제 화면은 "결제 미지원, 날짜 미확보, 미청구" 안내만 보여 준다. 테스트 헬퍼는 `PAYPAL_*`/`XENDIT_*`를 비운다. 제거된 경로 404와 위조 이벤트 미확정 테스트를 추가했다(작성 후 기존 코드에서 실패 확인). booking-reviewer: 변경 자체에 결함은 없다. 지적에 따라 P1-1(#7이 풀리면 0이 아닌 환불액을 응답하지만 돈은 움직이지 않음), P1-4(홀드 남용 상한), P3-2(어댑터 없는 provider는 막는다), P3-3(문구 점검)을 보강했다. #8·#13·#23·#25·#29~#31과 1절 표를 갱신하고 CLAUDE.md의 결제 설명도 고쳤다 · passed 28 · todo 14 · ESLint 48 → 46 · 화면은 직접 확인하지 못함(브라우저 도구 없음, 빌드만 통과) · 커밋 전. 소유자 할 일: `.env`의 `STRIPE_*` 삭제, Stripe 대시보드의 웹훅 엔드포인트 삭제와 키 폐기.
 - 2026-12-10 · P0-4 · 소유자 확인: Neon 비밀번호는 유출 이후 이미 교체했다. git 기록을 비밀번호 지문으로 대조해 보니, 유출된 값은 하나이고 `.env.example`에 `5c955c7`(07-05)부터 `ca3253d`(12-05)까지 공개 `main`에 있었다. 개발용 Neon 브랜치는 D1로 대체해 만들지 않는다. 저장소는 공개 상태다. 실제 Stripe 키는 기록에 커밋된 적이 없다. 소유자는 `.env`의 `STRIPE_*`를 지웠고, `.env.example`에 넣었던 `JWT_SECRET` 값도 자리표시자로 되돌렸다 · 코드 변경 없음 · 커밋 전.
 - 2026-12-10 · P1-1 · 날짜를 `YYYY-MM-DD` 문자열로 통일했다. 공용 `lib/dates.js`를 만들고, pg DATE를 문자열로 받는 파서를 db.js에 전역 등록했다. 서버의 요금·날짜 검증·환불 계산, 차단일 조회, 프론트 달력 5곳(PLAN 목록 + AdminContent)에서 로컬 자정 `Date` → `toISOString()`을 없앴다. "오늘"은 발리 날짜다. `PLAN P1-1` 테스트 2개 todo 해제. 추가한 테스트: `lib/dates.js` 단위(월말·연말·윤년, 6개 시간대 하위 프로세스에서 결과 동일), DATE 파서, 예약 목록 3곳의 날짜 문자열, 차단일 왕복, 발리 기준 "오늘"과 형식 검증, 시즌 요금 양 끝 포함과 체크아웃 날 제외. 추가한 API 테스트는 이전 server.js/db.js로 돌리면 실패하는 것을 확인했다. todo 테스트 변화: `PLAN P3-1` "free-cancellation window 100%"는 이제 통과한다(#7 해소, todo는 P3-1에서 해제). "host cancels … 100%"는 여전히 실패한다(체크인 1일 전이라 0%). `PLAN P3-2`도 여전히 실패한다(돈은 안 움직이는데 `refunded`로 기록). booking-reviewer: 치명 결함 없음. 지적을 반영해 차단일 POST 날짜 검증(엄격한 파서 때문에 잘못된 행 하나가 차단일 조회 전체를 500으로 만들 수 있었다), 요금 계산에서 배열 생성 제거(상한 없는 숙박 기간 대비), 예전 캐시 항목 필터, `daysFromNow` 발리 기준화를 했다. #32~#35를 추가하고 P1-5·P1-6·P3-1·P3-4·P6-3을 보강했다 · passed 45 · todo 12(그중 1개는 통과 중) · ESLint 46 → 40 · 화면: 브라우저 확장 미연결로 직접 클릭은 못 했다. Vite SSR 렌더링으로 세 달력을 3개 시간대에서 확인했다 · 소유자 확인 필요: 기존 시즌 요금·차단일이 하루 앞당겨 저장됐을 수 있다(#32) · 커밋 전. 새 파일 `lib/dates.js`, `tests/dates.test.js`와 `scripts/harness/lint-baseline.json` 변경을 커밋에 포함해야 한다.
+- 2026-12-10 · P1-2 · 마이그레이션 체계. 러너 `lib/migrations.js`(파일별 트랜잭션, xact advisory lock, 체크섬, 번호 역전·외부 `schema_migrations` 거부, lock_timeout 5s), `sql/migrations/001_baseline.sql`(예전 부팅 스키마 + 예전 properties 보정 + 기존 테이블 형태 검사), `npm run migrate`(`-- --status`), 폴더 README. 부팅 DDL(`createTables`/`createPropertyTables`)과 옛 스키마 파일을 지웠고, 서버는 상태만 확인하고 문제가 있으면 부팅을 거부한다. dev-local·테스트 헬퍼는 러너를 쓰고, 가드는 `.env` DB에 대한 migrate를 막는다(절대 경로·플래그 형태 포함). 테스트 18개(`tests/migrations.test.js`)를 추가했다. 그중 예전 부팅 코드 DB 케이스는 그 코드를 원본 그대로 fixture로 만들었다. booking-reviewer: 치명 결함 없음. 중요 3건을 반영했다: 기존 테이블 형태 검사가 없어 001이 잘못된 스키마에도 적용 기록되던 문제, `test` 브랜치 러너의 `schema_migrations`, 주석만 고쳐도 운영 부팅이 거부되는데 verify가 못 잡던 문제(체크섬 고정). 경미 지적도 반영했다: 제약·인덱스 비교, lock_timeout, 가드 우회 형태, 배포물에 폴더 포함. 비교 강화는 제약 하나를 지운 변형으로 테스트가 실패하는 것을 확인했다. #36(CASCADE → P5-3)과 #37(Neon 형태 미확인)을 추가했다. 실제 `.test-tools/dev-db`에 적용했고 행 수는 그대로다 · passed 63 · todo 11 · ESLint 40 유지 · 소유자 할 일: 다음에 `.env` DB로 서버를 띄우기 전에 `npm run migrate`를 실행한다(형태가 다르면 아무것도 바꾸지 않고 멈춘다).

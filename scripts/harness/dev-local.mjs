@@ -33,8 +33,7 @@ process.env.DATABASE_URL = `postgresql://postgres:postgres@127.0.0.1:${PG_PORT}/
 process.env.JWT_SECRET ||= "local-dev-secret";
 
 const db = await import("../../db.js");
-await db.createTables();
-await db.createPropertyTables();
+await db.migrateSchema(); // local embedded DB only; same runner as `npm run migrate`
 
 const pool = new pkg.Pool({ connectionString: process.env.DATABASE_URL });
 const users = await pool.query("SELECT COUNT(*)::int AS n FROM users");

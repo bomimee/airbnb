@@ -9,6 +9,7 @@
     "lint": "eslint .",
     "preview": "vite preview",
     "server": "node server.js",
+    "migrate": "node scripts/migrate.mjs",
     "test": "node scripts/harness/run-tests.mjs",
     "lint:ratchet": "node scripts/harness/lint-ratchet.mjs",
     "verify": "node scripts/harness/verify.mjs",

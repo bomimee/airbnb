@@ -6,7 +6,6 @@ import dotenv from "dotenv";
 import bcrypt from "bcrypt";
 import jwt from "jsonwebtoken";
 import {
-  createTables,
   getAllVillaConfigs,
   upsertVillaConfigs,
   getUserByEmail,
@@ -24,7 +23,6 @@ import {
   completePastBookings,
   getAllBlockedDates,
   toggleBlockedDate,
-  createPropertyTables,
   getPropertyByVillaId,
   getPropertyPhotos,
   addPropertyPhoto,
@@ -47,8 +45,10 @@ import {
   createVillaReview,
   updateVillaReview,
   deleteVillaReview,
+  getSchemaStatus,
 } from "./db.js";
 import { requireJwtSecret } from "./lib/secrets.js";
+import { describeSchemaProblems } from "./lib/migrations.js";
 import { addDays, isDateString, nightsBetween, todayInVillaTz } from "./lib/dates.js";
 
 dotenv.config();
@@ -878,24 +878,34 @@ app.use((err, req, res, _next) => {
   res.status(500).json({ error: err.message || "Internal server error" });
 });
 
-// Initialises the schema, then listens. Exported so scripts/harness/dev-local.mjs
-// can boot the same server against a local embedded database.
-export const startServer = (port = PORT) =>
-  app.listen(port, async () => {
-    try {
-      await createTables();
-      await createPropertyTables();
+// Checks that the database schema matches sql/migrations (read-only: booting
+// never changes the schema, `npm run migrate` does), runs the boot-time data
+// jobs, then listens. Exported so scripts/harness/dev-local.mjs can boot the same
+// server against a local embedded database.
+export const startServer = async (port = PORT) => {
+  let schemaProblems;
+  try {
+    schemaProblems = describeSchemaProblems(await getSchemaStatus());
+    if (!schemaProblems) {
       await migrateVillaConfigsToNewTables();
       const completed = await completePastBookings();
       if (completed > 0) {
         console.log(`[Bookings] ${completed} past bookings marked as completed`);
       }
-      console.log(`Server listening on http://localhost:${port}`);
-    } catch (error) {
-      console.error("Failed to initialize database:", error);
-      process.exit(1);
     }
+  } catch (error) {
+    console.error("Failed to initialize database:", error);
+    process.exit(1);
+  }
+  if (schemaProblems) {
+    console.error(`Refusing to start:\n${schemaProblems}`);
+    process.exit(1);
+  }
+  const server = app.listen(port, () => {
+    console.log(`Server listening on http://localhost:${server.address().port}`);
   });
+  return server;
+};
 
 export { app };
 
