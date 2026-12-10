@@ -20,13 +20,8 @@ import {
   cancelBookingForHost,
   cancelPendingBooking,
   getBookingById,
-  getPendingBooking,
-  clearPendingBookings,
-  markBookingFailed,
   markBookingRefunded,
   completePastBookings,
-  getPaymentByBookingId,
-  updatePaymentProviderReference,
   getAllBlockedDates,
   toggleBlockedDate,
   createPropertyTables,
@@ -53,12 +48,7 @@ import {
   updateVillaReview,
   deleteVillaReview,
 } from "./db.js";
-import {
-  createPayment,
-  getPaymentByProviderReference,
-  updatePaymentStatus,
-  markBookingPaid,
-} from "./db.js";
+import { requireJwtSecret } from "./lib/secrets.js";
 
 dotenv.config();
 
@@ -66,22 +56,14 @@ const app = express();
 const PORT = process.env.PORT || 4000;
 const ORIGIN = process.env.CORS_ORIGIN || "http://localhost:5173";
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "http://localhost:5173";
-const JWT_SECRET = process.env.JWT_SECRET || "supersecretjwtkey";
+// Throws at import, so the server never boots without a real secret.
+const JWT_SECRET = requireJwtSecret(process.env);
 const SALT_ROUNDS = 10;
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || "";
 const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || "";
-const STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY || "";
-const STRIPE_WEBHOOK_SECRET = process.env.STRIPE_WEBHOOK_SECRET || "";
-import Stripe from "stripe";
-const stripe = STRIPE_SECRET_KEY ? new Stripe(STRIPE_SECRET_KEY) : null;
 
 app.use(cors({ origin: ORIGIN }));
-app.use((req, res, next) => {
-  if (req.path === "/webhook") {
-    return next();
-  }
-  return express.json({ limit: "100mb" })(req, res, next);
-});
+app.use(express.json({ limit: "100mb" }));
 
 const createToken = (user) => {
   return jwt.sign({ userId: user.id, role: user.role }, JWT_SECRET, {
@@ -191,24 +173,6 @@ const computeRefundPolicy = (booking) => {
     };
   }
   return { refundAmount: 0, refundRate: 0 };
-};
-
-const refundPaidBooking = async (payment, refundAmount) => {
-  if (!stripe || !payment || !payment.provider_reference || refundAmount <= 0) {
-    return null;
-  }
-  const ref = payment.provider_reference;
-  const paymentIntentId =
-    ref.startsWith("cs_") ? (await stripe.checkout.sessions.retrieve(ref)).payment_intent
-    : ref.startsWith("pi_") ? ref
-    : null;
-  if (!paymentIntentId) {
-    return null;
-  }
-  return stripe.refunds.create({
-    payment_intent: paymentIntentId,
-    amount: Math.round(refundAmount * 100),
-  });
 };
 
 app.get("/api/health", (req, res) => {
@@ -765,285 +729,6 @@ app.post("/api/bookings", authenticate, async (req, res) => {
   }
 });
 
-// Create a Stripe Checkout Session for a booking (requires authentication)
-app.post(
-  "/api/payments/create-checkout-session",
-  authenticate,
-  async (req, res) => {
-    if (!stripe)
-      return res.status(500).json({ error: "Stripe not configured" });
-    const {
-      villaId,
-      checkInDate,
-      checkOutDate,
-      guests,
-      currency,
-    } = req.body;
-    if (!villaId || !checkInDate || !checkOutDate) {
-      return res.status(400).json({ error: "Missing booking/payment fields" });
-    }
-
-    try {
-      assertDatesValid(checkInDate, checkOutDate);
-
-      const conflict = await isBookingConflict(villaId, checkInDate, checkOutDate);
-      if (conflict) {
-        return res
-          .status(409)
-          .json({ error: "Selected dates are no longer available" });
-      }
-
-      const total = await calculateStayTotal(villaId, checkInDate, checkOutDate);
-
-      // Reuse an existing pending booking for the same stay instead of
-      // creating duplicates on retry, then clear older pending ones.
-      let booking = await getPendingBooking(
-        req.user.id,
-        villaId,
-        checkInDate,
-        checkOutDate,
-      );
-      if (booking) {
-        await cancelPendingBooking(booking.id);
-      }
-      await clearPendingBookings(req.user.id, villaId);
-
-      booking = await createBooking({
-        villaId,
-        guestId: req.user.id,
-        checkInDate,
-        checkOutDate,
-        guests: guests || 1,
-        nights: total.nights,
-        pricePerNight: Math.round(total.nightlyTotal / total.nights),
-        totalAmount: total.totalAmount,
-        paymentStatus: "pending",
-        bookingStatus: "pending",
-      });
-
-      const session = await stripe.checkout.sessions.create({
-        payment_method_types: ["card"],
-        mode: "payment",
-        line_items: [
-          {
-            price_data: {
-              currency: (currency || "usd").toLowerCase(),
-              product_data: { name: `Booking ${booking.booking_number}` },
-              unit_amount: Math.round(Number(total.totalAmount) * 100),
-            },
-            quantity: 1,
-          },
-        ],
-        success_url: `${FRONTEND_ORIGIN}/payment-success?bookingId=${booking.id}`,
-        cancel_url: `${FRONTEND_ORIGIN}/payment-cancel?bookingId=${booking.id}`,
-        metadata: { booking_id: String(booking.id) },
-      });
-
-      // create payment record referencing session
-      await createPayment({
-        bookingId: booking.id,
-        provider: "stripe",
-        provider_reference: session.id,
-        amount: total.totalAmount,
-        currency: currency || "USD",
-        status: "pending",
-      });
-
-      res.json({ url: session.url });
-    } catch (error) {
-      if (error.status) {
-        return res.status(error.status).json({ error: error.message });
-      }
-      console.error("Failed to create checkout session:", error);
-      res.status(500).json({ error: "Failed to create checkout session" });
-    }
-  },
-);
-
-// Create a Stripe PaymentIntent for in-page payment (requires authentication)
-app.post(
-  "/api/payments/create-payment-intent",
-  authenticate,
-  async (req, res) => {
-    if (!stripe)
-      return res.status(500).json({ error: "Stripe not configured" });
-    const {
-      villaId,
-      checkInDate,
-      checkOutDate,
-      guests,
-      currency,
-    } = req.body;
-    if (!villaId || !checkInDate || !checkOutDate) {
-      return res.status(400).json({ error: "Missing booking/payment fields" });
-    }
-
-    try {
-      assertDatesValid(checkInDate, checkOutDate);
-
-      const conflict = await isBookingConflict(villaId, checkInDate, checkOutDate);
-      if (conflict) {
-        return res
-          .status(409)
-          .json({ error: "Selected dates are no longer available" });
-      }
-
-      const total = await calculateStayTotal(villaId, checkInDate, checkOutDate);
-
-      let booking = await getPendingBooking(
-        req.user.id,
-        villaId,
-        checkInDate,
-        checkOutDate,
-      );
-      if (booking) {
-        await cancelPendingBooking(booking.id);
-      }
-      await clearPendingBookings(req.user.id, villaId);
-
-      booking = await createBooking({
-        villaId,
-        guestId: req.user.id,
-        checkInDate,
-        checkOutDate,
-        guests: guests || 1,
-        nights: total.nights,
-        pricePerNight: Math.round(total.nightlyTotal / total.nights),
-        totalAmount: total.totalAmount,
-        paymentStatus: "pending",
-        bookingStatus: "pending",
-      });
-
-      const paymentIntent = await stripe.paymentIntents.create({
-        amount: Math.round(Number(total.totalAmount) * 100),
-        currency: (currency || "usd").toLowerCase(),
-        automatic_payment_methods: { enabled: true },
-        metadata: { booking_id: String(booking.id) },
-      });
-
-      // create payment record referencing PaymentIntent
-      await createPayment({
-        bookingId: booking.id,
-        provider: "stripe",
-        provider_reference: paymentIntent.id,
-        amount: total.totalAmount,
-        currency: currency || "USD",
-        status: "pending",
-      });
-
-      res.json({
-        clientSecret: paymentIntent.client_secret,
-        bookingId: booking.id,
-        priceBreakdown: total,
-      });
-    } catch (error) {
-      if (error.status) {
-        return res.status(error.status).json({ error: error.message });
-      }
-      console.error("Failed to create payment intent:", error);
-      res.status(500).json({ error: "Failed to create payment intent" });
-    }
-  },
-);
-
-// Stripe webhook endpoint
-app.post(
-  "/webhook",
-  express.raw({ type: "application/json" }),
-  async (req, res) => {
-    if (!stripe) return res.status(200).send("Stripe not configured");
-    const sig = req.headers["stripe-signature"];
-    let event;
-    try {
-      if (STRIPE_WEBHOOK_SECRET) {
-        event = stripe.webhooks.constructEvent(
-          req.body,
-          sig,
-          STRIPE_WEBHOOK_SECRET,
-        );
-      } else {
-        event = req.body;
-      }
-    } catch (err) {
-      console.error("Webhook signature verification failed.", err.message);
-      return res.status(400).send(`Webhook Error: ${err.message}`);
-    }
-
-    try {
-      if (
-        event.type === "checkout.session.completed" ||
-        event.type === "payment_intent.succeeded"
-      ) {
-        const obj = event.data.object;
-        const providerRef = obj.id;
-        let payment = await getPaymentByProviderReference(providerRef);
-        const bookingIdFromMetadata = obj.metadata?.booking_id;
-
-        if (payment) {
-          await updatePaymentStatus(payment.id, "succeeded");
-          if (payment.booking_id) {
-            await markBookingPaid(payment.booking_id);
-          }
-        } else if (bookingIdFromMetadata) {
-          // Checkout sessions emit payment_intent.succeeded too, whose id
-          // differs from the stored session reference. Fall back to metadata.
-          const booking = await getBookingById(bookingIdFromMetadata);
-          if (booking) {
-            const paymentByBooking = await getPaymentByBookingId(booking.id);
-            if (paymentByBooking) {
-              await updatePaymentProviderReference(paymentByBooking.id, providerRef);
-              await updatePaymentStatus(paymentByBooking.id, "succeeded");
-              await markBookingPaid(booking.id);
-            } else {
-              await createPayment({
-                bookingId: booking.id,
-                provider: "stripe",
-                provider_reference: providerRef,
-                amount:
-                  ((obj.amount_total || obj.amount) || 0) / 100,
-                status: "succeeded",
-              });
-              await markBookingPaid(booking.id);
-            }
-          }
-        } else {
-          console.log(
-            "Stripe webhook completed without booking metadata; skipping booking update.",
-          );
-        }
-      } else if (event.type === "payment_intent.payment_failed") {
-        const obj = event.data.object;
-        const bookingId = obj.metadata?.booking_id;
-        if (bookingId) {
-          const booking = await getBookingById(bookingId);
-          if (booking && booking.booking_status === "pending") {
-            await markBookingFailed(bookingId);
-            const paymentByBooking = await getPaymentByBookingId(bookingId);
-            if (paymentByBooking) {
-              await updatePaymentStatus(paymentByBooking.id, "failed");
-            }
-            console.log(`Payment failed for booking ${bookingId}; booking cancelled`);
-          }
-        }
-      } else if (event.type === "checkout.session.expired") {
-        const obj = event.data.object;
-        const bookingId = obj.metadata?.booking_id;
-        if (bookingId) {
-          const booking = await getBookingById(bookingId);
-          if (booking && booking.booking_status === "pending") {
-            await cancelPendingBooking(bookingId);
-            console.log(`Checkout expired for booking ${bookingId}; pending booking cancelled`);
-          }
-        }
-      }
-    } catch (err) {
-      console.error("Webhook handling error:", err);
-    }
-
-    res.json({ received: true });
-  },
-);
-
 app.post("/api/bookings/:id/cancel", authenticate, async (req, res) => {
   const bookingId = parseInt(req.params.id, 10);
   if (!bookingId) {
@@ -1079,8 +764,9 @@ app.post("/api/bookings/:id/cancel", authenticate, async (req, res) => {
       const policy = computeRefundPolicy(booking);
       refundAmount = policy.refundAmount;
       refundRate = policy.refundRate;
-      const payment = await getPaymentByBookingId(booking.id);
-      await refundPaidBooking(payment, refundAmount);
+      // No payment provider is connected (Stripe removed in P0-5, PayPal in
+      // P3-3), so no refund is issued here. Recording "refunded" anyway is
+      // defect #8, fixed by P3-2.
       await markBookingRefunded(booking.id);
       await cancelBookingForHost(booking.id);
     } else {

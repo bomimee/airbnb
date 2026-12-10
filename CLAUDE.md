@@ -3,7 +3,7 @@
 발리에서 실제 운영 중인 빌라의 직접 예약 사이트. 게스트의 돈과 숙박 일정이 걸려 있으므로 **중복 예약 0건, 청구·환불 금액 정확**이 다른 모든 것보다 우선한다.
 
 - 프론트: React 19 + Vite ([src/](src/)), 상태는 [src/context/AppContext.jsx](src/context/AppContext.jsx)
-- API: Express 단일 파일 [server.js](server.js), 쿼리는 [db.js](db.js), PostgreSQL(Neon). 결제는 현재 Stripe 코드가 들어 있으나 **PayPal로 교체하고 이후 Xendit을 추가하기로 결정**됐다(PLAN P3-3, P3-5). Stripe 쪽에 새 기능을 얹지 않는다
+- API: Express 단일 파일 [server.js](server.js), 쿼리는 [db.js](db.js), PostgreSQL(Neon). 결제는 **PayPal을 먼저 붙이고(PLAN P3-3) Xendit을 나중에 추가**한다(P3-5). Stripe는 쓰지 않기로 해 코드를 제거했다(P0-5). 그 전까지 결제사가 연결되어 있지 않아 예약이 확정되지 않는다
 - 작업 목록과 현재 결함: **[docs/PLAN.md](docs/PLAN.md)** ← 먼저 읽는다
 
 ## 작업 루프
@@ -35,7 +35,7 @@
 - **`.env`의 데이터베이스에 접속하지 않는다.** 운영 DB일 수 있고, `server.js`는 부팅할 때 스키마를 바꾼다. `npm run server`/`node server.js` 대신 `npm run dev:local`을 쓴다. `.env`는 읽지도 고치지도 않는다. 새 환경변수는 `.env.example`에 추가하고 사용자에게 알린다.
 - [sql/airbnb_like_schema.sql](sql/airbnb_like_schema.sql)은 `DROP TABLE`로 시작한다. 실행 금지.
 - 스키마 변경은 전진 전용이다. 기존 예약·결제 행을 지우거나 의미를 바꾸는 변경은 사용자 승인 없이 하지 않는다.
-- 실제 결제사(PayPal live, Xendit, 기존 Stripe) 키로 결제·환불을 호출하는 코드를 테스트나 스크립트에서 실행하지 않는다.
+- 실제 결제사(PayPal live, Xendit) 키로 결제·환불을 호출하는 코드를 테스트나 스크립트에서 실행하지 않는다.
 - 위 규칙 일부는 [scripts/harness/guard.mjs](scripts/harness/guard.mjs) 훅이 차단한다. 차단되면 우회하지 말고 메시지가 안내하는 방법을 쓴다.
 
 ## 도메인 불변식

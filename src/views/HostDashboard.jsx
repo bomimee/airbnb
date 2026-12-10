@@ -270,7 +270,7 @@ export default function HostDashboard() {
                     marginTop: "4px",
                   }}
                 >
-                  Simulated Stripe Transactions
+                  Confirmed and completed stays
                 </span>
               </div>
               <div
