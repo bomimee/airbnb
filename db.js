@@ -2,6 +2,7 @@ import pkg from "pg";
 import dotenv from "dotenv";
 import { parseBigintAsNumber, parseDateAsString } from "./lib/pgTypes.js";
 import { getMigrationStatus, runMigrations } from "./lib/migrations.js";
+import { eachNight } from "./lib/dates.js";
 
 dotenv.config();
 
@@ -129,70 +130,131 @@ export const getAllBookings = async () => {
   return result.rows;
 };
 
-export const isBookingConflict = async (
-  villaId,
-  checkInDate,
-  checkOutDate,
-  excludeBookingId = null,
-) => {
-  const query = `
-    SELECT 1
-    FROM bookings
-    WHERE villa_id = $1
-      AND booking_status = 'confirmed'
-      AND ($4::bigint IS NULL OR id <> $4::bigint)
-      AND NOT (check_out_date <= $2 OR check_in_date >= $3)
-    LIMIT 1
-  `;
-  const result = await pool.query(query, [
-    villaId,
-    checkInDate,
-    checkOutDate,
-    excludeBookingId,
-  ]);
+// The bookings that hold their nights. The one place this is defined: P1-4
+// adds unexpired pending holds once holds expire and are capped per guest
+// (counting them now would let any account hold the whole calendar).
+const ACTIVE_BOOKING = "booking_status = 'confirmed'";
+
+// Runs `work(client)` in a transaction holding a lock on the villa's nights,
+// so writes that read the nights and then change them do not interleave.
+// Block writes use it now; booking creation must take it too once pending
+// holds count (P1-4). A transaction-level advisory lock, so it also holds
+// behind Neon's transaction-mode pooler. The hash is only ever an argument,
+// never a result column (BIGINT results above 2^53 throw, lib/pgTypes.js),
+// and a single bigint key cannot collide with the migration runner's two
+// int4 keys.
+const withVillaLock = async (villaId, work) => {
+  const client = await pool.connect();
+  let connectionBroken = false;
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`villa-nights:${villaId}`]);
+    const result = await work(client);
+    await client.query("COMMIT");
+    return result;
+  } catch (error) {
+    try {
+      await client.query("ROLLBACK");
+    } catch {
+      connectionBroken = true;
+    }
+    throw error;
+  } finally {
+    client.release(connectionBroken || undefined);
+  }
+};
+
+// Stays and blocks are [start, end) ranges of nights, so two ranges share a
+// night when each starts before the other ends.
+const findBookingConflict = async (db, villaId, checkInDate, checkOutDate, excludeBookingId = null) => {
+  const result = await db.query(
+    `SELECT 1
+     FROM bookings
+     WHERE villa_id = $1
+       AND ${ACTIVE_BOOKING}
+       AND ($4::bigint IS NULL OR id <> $4::bigint)
+       AND check_in_date < $3 AND check_out_date > $2
+     LIMIT 1`,
+    [villaId, checkInDate, checkOutDate, excludeBookingId],
+  );
   return result.rowCount > 0;
 };
 
-export const getBlockedDatesByVillaId = async (villaId) => {
+export const isBookingConflict = (villaId, checkInDate, checkOutDate, excludeBookingId = null) =>
+  findBookingConflict(pool, villaId, checkInDate, checkOutDate, excludeBookingId);
+
+// Every range of nights in [from, to) that cannot be booked: active bookings
+// and host blocks (PLAN P1-3). Only the dates come back, never who holds them,
+// because the public calendar is built from this (invariant 10).
+export const getTakenRanges = async (villaId, from, to) => {
   const result = await pool.query(
-    `SELECT block_date FROM availability_blocks WHERE villa_id = $1 ORDER BY block_date`,
-    [villaId],
+    `SELECT check_in_date AS start_date, check_out_date AS end_date
+       FROM bookings
+      WHERE villa_id = $1 AND ${ACTIVE_BOOKING}
+        AND check_in_date < $3 AND check_out_date > $2
+     UNION ALL
+     SELECT start_date, end_date
+       FROM availability_blocks
+      WHERE villa_id = $1
+        AND start_date < $3 AND end_date > $2
+     ORDER BY start_date`,
+    [villaId, from, to],
   );
-  return result.rows.map((row) => row.block_date);
+  return result.rows;
 };
 
+// Host blocks as the nights they cover, per villa: { villaId: ["YYYY-MM-DD", ...] }.
+// Blocks may overlap; each night is listed once.
 export const getAllBlockedDates = async () => {
   const result = await pool.query(
-    `SELECT villa_id, block_date FROM availability_blocks ORDER BY villa_id, block_date`,
+    `SELECT villa_id, start_date, end_date FROM availability_blocks ORDER BY villa_id, start_date`,
   );
-  const blockedDates = {};
+  const nightsByVilla = new Map();
   for (const row of result.rows) {
-    const villaId = row.villa_id;
-    blockedDates[villaId] = blockedDates[villaId] || [];
-    blockedDates[villaId].push(row.block_date);
+    if (!nightsByVilla.has(row.villa_id)) nightsByVilla.set(row.villa_id, new Set());
+    const nights = nightsByVilla.get(row.villa_id);
+    for (const night of eachNight(row.start_date, row.end_date)) nights.add(night);
   }
+  const blockedDates = {};
+  for (const [villaId, nights] of nightsByVilla) blockedDates[villaId] = [...nights].sort();
   return blockedDates;
 };
 
-export const toggleBlockedDate = async (villaId, blockDate) => {
-  const existing = await pool.query(
-    `SELECT id FROM availability_blocks WHERE villa_id = $1 AND block_date = $2 LIMIT 1`,
-    [villaId, blockDate],
-  );
-  if (existing.rowCount > 0) {
-    await pool.query(
-      `DELETE FROM availability_blocks WHERE villa_id = $1 AND block_date = $2`,
-      [villaId, blockDate],
+// Blocks the nights [startDate, endDate) unless an active booking holds one of
+// them; then returns null and stores nothing (invariant 3).
+export const createBlockUnlessBooked = ({ villaId, startDate, endDate, reason = null }) =>
+  withVillaLock(villaId, async (client) => {
+    if (await findBookingConflict(client, villaId, startDate, endDate)) return null;
+    const result = await client.query(
+      `INSERT INTO availability_blocks (villa_id, start_date, end_date, reason)
+       VALUES ($1, $2, $3, $4)
+       RETURNING id, villa_id, start_date, end_date, reason, created_at`,
+      [villaId, startDate, endDate, reason],
     );
-    return { villaId, blockDate, blocked: false };
-  }
+    return result.rows[0];
+  });
 
-  await pool.query(
-    `INSERT INTO availability_blocks (villa_id, block_date) VALUES ($1, $2)`,
-    [villaId, blockDate],
+// Frees the nights [from, to). A block reaching outside the range keeps its
+// nights there: it is replaced by the pieces before `from` and from `to` on,
+// with the same reason. Under the villa lock: two unblocks cutting the same
+// block at once would otherwise lose one (the second DELETE skips the row the
+// first replaced and cannot see the new pieces). P1-7: this removes blocks of
+// every source and copies only these columns; imported blocks need their own rule.
+export const unblockNights = (villaId, from, to) =>
+  withVillaLock(villaId, (client) =>
+    client.query(
+      `WITH removed AS (
+         DELETE FROM availability_blocks
+          WHERE villa_id = $1 AND start_date < $3 AND end_date > $2
+         RETURNING villa_id, start_date, end_date, reason, created_at
+       )
+       INSERT INTO availability_blocks (villa_id, start_date, end_date, reason, created_at)
+       SELECT villa_id, start_date, $2::date, reason, created_at FROM removed WHERE start_date < $2::date
+       UNION ALL
+       SELECT villa_id, $3::date, end_date, reason, created_at FROM removed WHERE end_date > $3::date`,
+      [villaId, from, to],
+    ),
   );
-  return { villaId, blockDate, blocked: true };
-};
 
 export const createBooking = async ({
   villaId,

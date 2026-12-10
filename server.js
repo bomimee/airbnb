@@ -14,7 +14,6 @@ import {
   createUser,
   getBookingsByUserId,
   getAllBookings,
-  isBookingConflict,
   createBooking,
   cancelBookingForHost,
   cancelPendingBooking,
@@ -22,7 +21,9 @@ import {
   markBookingRefunded,
   completePastBookings,
   getAllBlockedDates,
-  toggleBlockedDate,
+  getTakenRanges,
+  createBlockUnlessBooked,
+  unblockNights,
   getPropertyByVillaId,
   getPropertyPhotos,
   addPropertyPhoto,
@@ -50,6 +51,8 @@ import {
 import { requireJwtSecret } from "./lib/secrets.js";
 import { describeSchemaProblems } from "./lib/migrations.js";
 import { addDays, isDateString, nightsBetween, todayInVillaTz } from "./lib/dates.js";
+import { MAX_BLOCK_NIGHTS, MAX_CALENDAR_NIGHTS, calendarDays, nightRangeError } from "./lib/availability.js";
+import { nightlyRate } from "./lib/pricing.js";
 
 dotenv.config();
 
@@ -102,13 +105,20 @@ const requireRole = (...roles) => (req, res, next) => {
 const CLEANING_FEE = 50;
 const TAX_RATE = 0.12;
 
-const calculateStayTotal = async (villaId, checkInDate, checkOutDate) => {
+// The price of each night of a villa. Booking totals and the public calendar
+// both use it, so the calendar shows what a booking is charged (invariant 4).
+const loadNightlyRates = async (villaId) => {
   const property = await getPropertyByVillaId(villaId);
   if (!property) {
     throw Object.assign(new Error("Property not found"), { status: 404 });
   }
   const basePrice = Number(property.price_per_night) || 0;
-  const pricing = await getDatePricingByVillaId(villaId);
+  const rules = await getDatePricingByVillaId(villaId);
+  return (night) => nightlyRate(night, basePrice, rules);
+};
+
+const calculateStayTotal = async (villaId, checkInDate, checkOutDate) => {
+  const rateFor = await loadNightlyRates(villaId);
 
   const nights = nightsBetween(checkInDate, checkOutDate);
   if (nights < 1) {
@@ -120,10 +130,7 @@ const calculateStayTotal = async (villaId, checkInDate, checkOutDate) => {
   // otherwise allocate millions of strings.
   let nightlyTotal = 0;
   for (let night = checkInDate; night < checkOutDate; night = addDays(night, 1)) {
-    const rule = pricing.find(
-      (p) => night >= p.start_date && night <= p.end_date,
-    );
-    nightlyTotal += rule ? Number(rule.price_per_night) : basePrice;
+    nightlyTotal += rateFor(night);
   }
 
   const cleaningFee = CLEANING_FEE;
@@ -595,29 +602,87 @@ app.get("/api/blocked-dates", authenticate, async (req, res) => {
   }
 });
 
-app.post("/api/blocked-dates", authenticate, async (req, res) => {
-  if (!["host", "admin"].includes(req.user.role)) {
-    return res.status(403).json({ error: "Host access required" });
+// Host blocks cover the nights [startDate, endDate), like stays (PLAN P1-3).
+// Dates are checked strictly: DATE columns are read back as YYYY-MM-DD only
+// (lib/pgTypes.js), so one stored "0050-01-01" or "2031-07-08 BC" would make
+// every later read of the blocks fail.
+app.post("/api/properties/:villaId/blocks", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const { villaId } = req.params;
+  const { startDate, endDate, reason } = req.body || {};
+  const rangeError = nightRangeError(startDate, endDate, MAX_BLOCK_NIGHTS);
+  if (rangeError) {
+    return res.status(400).json({ error: `startDate/endDate: ${rangeError}` });
   }
-
-  const { villaId, date } = req.body;
-  if (!villaId || !date) {
-    return res.status(400).json({ error: "Missing villaId or date" });
-  }
-  // DATE columns are read back strictly as YYYY-MM-DD (lib/pgTypes.js), so a
-  // row like "0050-01-01" or "2031-07-08 BC" would make every read of the
-  // blocks fail. Refuse it on the way in.
-  if (!isDateString(date)) {
-    return res.status(400).json({ error: "date must be a YYYY-MM-DD calendar date" });
+  if (reason != null && (typeof reason !== "string" || reason.length > 500)) {
+    return res.status(400).json({ error: "reason must be text of at most 500 characters" });
   }
 
   try {
-    await toggleBlockedDate(villaId, date);
-    const blockedDates = await getAllBlockedDates();
-    res.json({ blockedDates });
+    const property = await getPropertyByVillaId(villaId);
+    if (!property) {
+      return res.status(404).json({ error: "Property not found" });
+    }
+    // Checked and inserted under the villa lock. Booking creation does not take
+    // that lock yet; it must in P1-4, when pending holds start to count.
+    const block = await createBlockUnlessBooked({ villaId, startDate, endDate, reason: reason?.trim() || null });
+    if (!block) {
+      return res.status(409).json({ error: "These dates include a confirmed booking and cannot be blocked" });
+    }
+    res.status(201).json({ block });
   } catch (error) {
-    console.error("Failed to toggle blocked date:", error);
-    res.status(500).json({ error: "Failed to update blocked dates" });
+    console.error("Failed to block dates:", error);
+    res.status(500).json({ error: "Failed to block dates" });
+  }
+});
+
+// Unblocks the nights [startDate, endDate) given in the query string. Parts of
+// a longer block outside that range stay blocked.
+app.delete("/api/properties/:villaId/blocks", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const { villaId } = req.params;
+  const { startDate, endDate } = req.query;
+  const rangeError = nightRangeError(startDate, endDate);
+  if (rangeError) {
+    return res.status(400).json({ error: `startDate/endDate: ${rangeError}` });
+  }
+
+  try {
+    const property = await getPropertyByVillaId(villaId);
+    if (!property) {
+      return res.status(404).json({ error: "Property not found" });
+    }
+    await unblockNights(villaId, startDate, endDate);
+    res.json({ success: true });
+  } catch (error) {
+    console.error("Failed to unblock dates:", error);
+    res.status(500).json({ error: "Failed to unblock dates" });
+  }
+});
+
+// Public: which nights of [from, to) can be booked, and their price. Says
+// nothing about who booked or why a night is blocked (invariant 10).
+app.get("/api/properties/:villaId/calendar", async (req, res) => {
+  const { villaId } = req.params;
+  const { from, to } = req.query;
+  const rangeError = nightRangeError(from, to, MAX_CALENDAR_NIGHTS);
+  if (rangeError) {
+    return res.status(400).json({ error: `from/to: ${rangeError}` });
+  }
+
+  try {
+    const rateFor = await loadNightlyRates(villaId);
+    const takenRanges = await getTakenRanges(villaId, from, to);
+    res.json({
+      villaId,
+      from,
+      to,
+      days: calendarDays({ from, to, today: todayInVillaTz(), takenRanges, rateFor }),
+    });
+  } catch (error) {
+    if (error.status) {
+      return res.status(error.status).json({ error: error.message });
+    }
+    console.error("Calendar failed:", error);
+    res.status(500).json({ error: "Failed to load calendar" });
   }
 });
 
@@ -693,12 +758,10 @@ app.post("/api/bookings", authenticate, async (req, res) => {
   try {
     assertDatesValid(checkInDate, checkOutDate);
 
-    const conflict = await isBookingConflict(
-      villaId,
-      checkInDate,
-      checkOutDate,
-    );
-    if (conflict) {
+    // Booked or host-blocked nights (P1-3). The check and the insert are not
+    // atomic yet: P1-4 adds the per-villa lock and the database constraint.
+    const taken = await getTakenRanges(villaId, checkInDate, checkOutDate);
+    if (taken.length > 0) {
       return res
         .status(409)
         .json({ error: "Selected dates are no longer available" });
@@ -783,17 +846,24 @@ app.get("/api/properties/:villaId/availability", async (req, res) => {
   const { villaId } = req.params;
   const { checkInDate, checkOutDate } = req.query;
 
-  if (!villaId || !checkInDate || !checkOutDate) {
+  if (!checkInDate || !checkOutDate) {
     return res.status(400).json({ error: "Missing availability query" });
+  }
+  // An inverted range used to answer available:true over a booking (#24).
+  // P1-5 moves this to the shared zod validation.
+  const rangeError = nightRangeError(checkInDate, checkOutDate);
+  if (rangeError) {
+    return res.status(400).json({ error: `checkInDate/checkOutDate: ${rangeError}` });
   }
 
   try {
-    const conflict = await isBookingConflict(
-      villaId,
-      checkInDate,
-      checkOutDate,
-    );
-    res.json({ available: !conflict });
+    const property = await getPropertyByVillaId(villaId);
+    if (!property) {
+      return res.status(404).json({ error: "Property not found" });
+    }
+    // Same rule as the calendar: a past check-in, or any booked or blocked night.
+    const taken = await getTakenRanges(villaId, checkInDate, checkOutDate);
+    res.json({ available: checkInDate >= todayInVillaTz() && taken.length === 0 });
   } catch (error) {
     console.error("Availability check failed:", error);
     res.status(500).json({ error: "Failed to check availability" });

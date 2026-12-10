@@ -154,13 +154,16 @@ test("booking dates come back as plain YYYY-MM-DD strings", async () => {
   assert.equal(hostView.check_in_date, checkIn);
 });
 
+const blockNights = (villaId, startDate, endDate) =>
+  env.api(`/api/properties/${villaId}/blocks`, { token: host.token, body: { startDate, endDate } });
+
 test("a date the host blocks comes back as the same date", async () => {
   // Blocks were read back with toISOString(), one day early east of UTC.
   const villaId = await env.seedVilla();
   const day = daysFromNow(115);
-  const res = await env.api("/api/blocked-dates", { token: host.token, body: { villaId, date: day } });
-  assert.equal(res.status, 200);
-  assert.deepEqual(res.json.blockedDates[villaId], [day]);
+  const res = await blockNights(villaId, day, addDays(day, 1));
+  assert.equal(res.status, 201);
+  assert.equal(res.json.block.start_date, day);
   const list = await env.api("/api/blocked-dates", { token: host.token });
   assert.deepEqual(list.json.blockedDates[villaId], [day]);
 });
@@ -170,8 +173,8 @@ test("a blocked date that is not a plain YYYY-MM-DD is refused and cannot break 
   // every later read of the blocks fail with a 500.
   const villaId = await env.seedVilla();
   for (const date of ["0050-01-01", "10000-01-01", "2031-07-08 BC", "2031-02-30", "today", "20310708"]) {
-    const res = await env.api("/api/blocked-dates", { token: host.token, body: { villaId, date } });
-    assert.equal(res.status, 400, date);
+    assert.equal((await blockNights(villaId, date, "2031-07-10")).status, 400, `start ${date}`);
+    assert.equal((await blockNights(villaId, "2000-01-01", date)).status, 400, `end ${date}`);
   }
   const list = await env.api("/api/blocked-dates", { token: host.token });
   assert.equal(list.status, 200);
@@ -188,26 +191,32 @@ test("'today' for check-in is the villa's date, and dates must be real YYYY-MM-D
   assert.equal((await book(guest.token, villaId, "2031-7-8", "2031-07-10")).status, 400);
 });
 
-// ───────────── Known gaps. Remove `todo` when the PLAN task is done. ─────────────
-
-test("host-blocked dates reject a booking", { todo: "PLAN P1-3" }, async () => {
+test("host-blocked dates reject a booking", async () => {
   const villaId = await env.seedVilla();
   const blocked = daysFromNow(61);
-  const block = await env.api("/api/blocked-dates", { token: host.token, body: { villaId, date: blocked } });
-  assert.equal(block.status, 200);
+  const block = await blockNights(villaId, blocked, addDays(blocked, 1));
+  assert.equal(block.status, 201);
   const res = await book(guest.token, villaId, daysFromNow(60), daysFromNow(63));
   assert.equal(res.status, 409);
+  // The blocked night is 61 only: leaving on 61 or arriving on 62 is fine.
+  assert.equal((await book(guest.token, villaId, daysFromNow(59), daysFromNow(61))).status, 201);
+  assert.equal((await book(guest.token, villaId, daysFromNow(62), daysFromNow(64))).status, 201);
 });
 
-test("availability endpoint reports host-blocked dates as unavailable", { todo: "PLAN P1-3" }, async () => {
+test("availability endpoint reports host-blocked dates as unavailable", async () => {
   const villaId = await env.seedVilla();
   const blocked = daysFromNow(71);
-  await env.api("/api/blocked-dates", { token: host.token, body: { villaId, date: blocked } });
-  const res = await env.api(
-    `/api/properties/${villaId}/availability?checkInDate=${daysFromNow(70)}&checkOutDate=${daysFromNow(73)}`,
-  );
+  await blockNights(villaId, blocked, addDays(blocked, 1));
+  const availability = (checkIn, checkOut) =>
+    env.api(`/api/properties/${villaId}/availability?checkInDate=${checkIn}&checkOutDate=${checkOut}`);
+  const res = await availability(daysFromNow(70), daysFromNow(73));
+  assert.equal(res.status, 200);
   assert.equal(res.json.available, false);
+  assert.equal((await availability(daysFromNow(72), daysFromNow(74))).json.available, true);
+  assert.equal((await availability(daysFromNow(69), daysFromNow(71))).json.available, true);
 });
+
+// ───────────── Known gaps. Remove `todo` when the PLAN task is done. ─────────────
 
 test("two simultaneous requests for the same dates: exactly one wins", { todo: "PLAN P1-4" }, async () => {
   const villaId = await env.seedVilla();

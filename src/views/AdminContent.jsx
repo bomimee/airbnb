@@ -69,6 +69,7 @@ export default function AdminContent() {
     createPropertySection,
     removePropertySection,
     blockedDates,
+    blockedDatesError,
     toggleDateBlock,
     datePricing,
     fetchDatePricing,
@@ -529,6 +530,23 @@ export default function AdminContent() {
             >
               <X size={14} />
             </button>
+          </div>
+        )}
+
+        {calendarMode === "block" && blockedDatesError && (
+          <div
+            role="alert"
+            style={{
+              marginBottom: "16px",
+              padding: "10px 14px",
+              borderRadius: "10px",
+              backgroundColor: "rgba(231, 111, 81, 0.12)",
+              color: "var(--accent)",
+              fontSize: "13px",
+              border: "1px solid rgba(231, 111, 81, 0.2)",
+            }}
+          >
+            {blockedDatesError}
           </div>
         )}
 

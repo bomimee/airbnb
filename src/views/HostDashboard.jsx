@@ -453,7 +453,7 @@ export default function HostDashboard() {
                     border: "1px solid rgba(231, 111, 81, 0.2)",
                   }}
                 >
-                  Failed to load blocked dates: {blockedDatesError}
+                  {blockedDatesError}
                 </div>
               )}
 

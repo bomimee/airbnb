@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { AppContext } from "./AppContextStore";
 import { mergeVillaConfigs } from "../utils/villaHelpers";
-import { eachNight, isDateString } from "../../lib/dates.js";
+import { addDays, eachNight, isDateString } from "../../lib/dates.js";
 
 const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL || "http://localhost:4000";
@@ -59,6 +59,7 @@ export const AppProvider = ({ children }) => {
   });
   const [blockedDatesLoading, setBlockedDatesLoading] = useState(false);
   const [blockedDatesError, setBlockedDatesError] = useState(null);
+  const blockUpdateInFlight = useRef(false);
 
   const [reviews, setReviews] = useState(() => {
     const stored = localStorage.getItem("sentilow_reviews");
@@ -189,13 +190,13 @@ export const AppProvider = ({ children }) => {
           Authorization: `Bearer ${token}`,
         },
       });
-      if (!response.ok) throw new Error("Failed to load blocked dates");
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const payload = await response.json();
       if (payload.blockedDates) {
         saveBlockedDates(payload.blockedDates);
       }
     } catch (error) {
-      setBlockedDatesError(error.message);
+      setBlockedDatesError(`Failed to load blocked dates: ${error.message}`);
       console.warn("Blocked dates sync failed:", error);
     } finally {
       setBlockedDatesLoading(false);
@@ -829,38 +830,61 @@ export const AppProvider = ({ children }) => {
     }
   };
 
+  // Blocks or unblocks one night. Blocks are ranges [startDate, endDate) on the
+  // server (PLAN P1-3). If the server refuses (e.g. 409: the night is booked),
+  // nothing changes here and the reason is shown: the calendar only ever shows
+  // blocks the server stored. One change at a time, so a reload started before
+  // a later change cannot arrive last and show its stale list.
   const toggleDateBlock = async (villaId, dateString) => {
-    if (currentUser && ["host", "admin"].includes(currentUser.role)) {
-      try {
-        const response = await fetch(`${API_BASE_URL}/api/blocked-dates`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${authToken}`,
-          },
-          body: JSON.stringify({ villaId, date: dateString }),
-        });
-        if (response.ok) {
-          const payload = await response.json();
-          if (payload.blockedDates) {
-            saveBlockedDates(payload.blockedDates);
-            return;
-          }
-        }
-      } catch (error) {
-        console.warn("Failed to toggle blocked date on server:", error);
-      }
+    if (!authToken || !currentUser || !["host", "admin"].includes(currentUser.role)) {
+      return;
     }
+    if (blockUpdateInFlight.current) return;
+    blockUpdateInFlight.current = true;
+    try {
+      await updateDateBlock(villaId, dateString);
+    } finally {
+      blockUpdateInFlight.current = false;
+    }
+  };
 
-    const villaBlocks = blockedDates[villaId] || [];
-    let updatedBlocks;
-    if (villaBlocks.includes(dateString)) {
-      updatedBlocks = villaBlocks.filter((d) => d !== dateString);
-    } else {
-      updatedBlocks = [...villaBlocks, dateString].sort();
+  const updateDateBlock = async (villaId, dateString) => {
+    const range = { startDate: dateString, endDate: addDays(dateString, 1) };
+    const isBlocked = (blockedDates[villaId] || []).includes(dateString);
+    const blocksUrl = `${API_BASE_URL}/api/properties/${encodeURIComponent(villaId)}/blocks`;
+    setBlockedDatesError(null);
+    try {
+      const response = isBlocked
+        ? await fetch(`${blocksUrl}?${new URLSearchParams(range)}`, {
+            method: "DELETE",
+            headers: { Authorization: `Bearer ${authToken}` },
+          })
+        : await fetch(blocksUrl, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${authToken}`,
+            },
+            body: JSON.stringify(range),
+          });
+      if (!response.ok) {
+        const payload = await response.json().catch(() => ({}));
+        throw new Error(payload.error || `HTTP ${response.status}`);
+      }
+    } catch (error) {
+      setBlockedDatesError(`Could not update ${dateString}: ${error.message}`);
+      return;
     }
-    const newBlocks = { ...blockedDates, [villaId]: updatedBlocks };
-    saveBlockedDates(newBlocks);
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/blocked-dates`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const payload = await response.json();
+      saveBlockedDates(payload.blockedDates || {});
+    } catch (error) {
+      setBlockedDatesError(`Saved, but failed to reload blocked dates: ${error.message}`);
+    }
   };
 
   const fetchReviews = useCallback(async (villaId) => {

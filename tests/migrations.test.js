@@ -20,6 +20,7 @@ import {
   runMigrations,
 } from "../lib/migrations.js";
 import { applyLegacyBootSchema, applyLegacyPropertyTables } from "./fixtures/legacyBootSchema.js";
+import { addDays } from "../lib/dates.js";
 
 let env;
 before(async () => {
@@ -120,12 +121,21 @@ const APP_TABLES = [
   "villa_reviews",
 ];
 
+const allMigrationFiles = async () => (await readMigrations()).map((m) => m.file);
+
+// A directory holding only 001_baseline.sql, for tests about what the baseline
+// alone does to a database.
+const baselineOnlyDir = async () =>
+  migrationDir({ "001_baseline.sql": await readFile(path.join(MIGRATIONS_DIR, "001_baseline.sql"), "utf8") });
+
 test("on an empty database the runner creates the full schema, and a second run changes nothing", async () => {
   await withDatabase(async (pool) => {
+    const files = await allMigrationFiles();
     const first = await runMigrations(pool, quiet);
-    assert.deepEqual(first.applied, ["001_baseline.sql"]);
+    assert.deepEqual(first.applied, files);
+    assert.equal(files[0], "001_baseline.sql");
     assert.deepEqual(await tablesOf(pool), APP_TABLES);
-    assert.deepEqual(await appliedVersions(pool), ["001"]);
+    assert.deepEqual(await appliedVersions(pool), files.map((f) => f.slice(0, 3)));
     const schema = await schemaOf(pool);
     assert.ok(await hasUniqueIndexOnVillaId(pool));
 
@@ -192,9 +202,22 @@ test("on a database the old boot code built, the runner succeeds, keeps every ro
     );
     const before = await snapshot(pool);
 
-    const result = await runMigrations(pool, quiet);
-    assert.deepEqual(result.applied, ["001_baseline.sql"]);
+    const baseline = await runMigrations(pool, { dir: await baselineOnlyDir(), ...quiet });
+    assert.deepEqual(baseline.applied, ["001_baseline.sql"]);
     assert.deepEqual(await snapshot(pool), before, "the baseline changed existing rows");
+
+    const rest = await runMigrations(pool, quiet);
+    assert.deepEqual(rest.applied, (await allMigrationFiles()).slice(1));
+    const after = await snapshot(pool);
+    // 002 turns each one-night block into the range [block_date, block_date + 1);
+    // every other row stays as it was.
+    assert.deepEqual(
+      after.availability_blocks,
+      before.availability_blocks.map((row) => ({ ...row, start_date: row.block_date, end_date: addDays(row.block_date, 1) })),
+    );
+    assert.equal(after.availability_blocks[0].start_date, "2031-08-01");
+    assert.equal(after.availability_blocks[0].end_date, "2031-08-02");
+    assert.deepEqual({ ...after, availability_blocks: null }, { ...before, availability_blocks: null }, "a migration changed existing rows");
     const upgraded = await schemaOf(pool);
     assert.deepEqual(upgraded.columns, fresh.columns, "an upgraded database has different columns from a fresh one");
     assert.deepEqual(upgraded.constraints, fresh.constraints, "an upgraded database has different constraints");
@@ -488,7 +511,7 @@ test("the baseline's column check lists exactly the columns it creates", async (
     type: type ?? null,
   }));
   await withDatabase(async (pool) => {
-    await runMigrations(pool, quiet);
+    await runMigrations(pool, { dir: await baselineOnlyDir(), ...quiet });
     const actual = await columnsOf(pool);
     assert.deepEqual(
       listed.map((c) => `${c.table}.${c.column}`).sort(),
@@ -540,6 +563,7 @@ test("a migration waiting too long for a table lock gives up and rolls back inst
 // only if that file was never applied to a shared database (sql/migrations/README.md).
 const PINNED_CHECKSUMS = {
   "001_baseline.sql": "73e12ad20e582c79bd64eb6ea1d2e6153f07fcc91d9e684b673caf71fd0a8aea",
+  "002_block_ranges.sql": "1549e71ece1a69e926c3448b095571edbc0e8735e7c0ac875fe3112cc1248cc6",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {

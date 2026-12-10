@@ -19,9 +19,9 @@
 | 빌라 정보·사진 관리 | 호스트 콘텐츠 편집, 사진/섹션 CRUD | 동작. 사진이 base64로 DB에 저장됨 |
 | 기본가·기간별 가격 | `date_pricing` 기간 규칙 추가/삭제 | 부분 동작. 화면 가격과 결제 가격의 출처가 다름 |
 | 성수기/비수기 조정 | 없음 (기간 규칙 수동 입력뿐) | 없음 |
-| 날짜 차단 | 호스트 달력에서 하루씩 토글 | **예약 검증에 반영 안 됨** |
+| 날짜 차단 | 호스트 달력에서 하루씩 토글(서버는 기간 단위) | 예약 검증에 반영(P1-3). 게스트 달력은 아직 서버 기준이 아님(P1-6) |
 | 예약 신청 | `POST /api/bookings`, 결제 intent 생성 | **현재 항상 500** (P0-1) |
-| 중복 예약 방지 | 확정 예약끼리만 앱 코드로 겹침 검사 | 경쟁 조건·차단일·결제 대기 건 무방비 |
+| 중복 예약 방지 | 확정 예약·차단일과 앱 코드로 겹침 검사(P1-3) | 경쟁 조건·결제 대기 건 무방비(P1-4) |
 | 결제 | 없음(Stripe 코드는 P0-5에서 제거) | **예약이 확정되지 않음.** PayPal 연동은 P3-3 |
 | 무료 취소·자동 환불 | 7일/2일 기준 환불 계산(결제사 환불 호출 없음) | **환불액은 계산되지만(P1-1에서 0원 버그 해소) 환불 호출 없이 "환불됨" 표시** |
 | 예약 조회(게스트) | 로그인 후 대시보드 | **본인 예약 취소가 항상 403** (P0-2) |
@@ -37,7 +37,7 @@
 2. (T) `Number(booking.guest_id) === req.user.id` — pg가 BIGINT를 문자열로 돌려주므로 항상 false → 게스트는 자기 예약을 취소할 수 없다(403). [server.js](../server.js) 취소 핸들러
 
 **중복 예약**
-3. (T) 호스트가 막은 날짜(`availability_blocks`)를 서버가 예약 검증에 쓰지 않는다.
+3. (T) 호스트가 막은 날짜(`availability_blocks`)를 서버가 예약 검증에 쓰지 않는다. (P1-3에서 해소)
 4. (T) 겹침 검사와 INSERT 사이에 잠금·제약이 없어 동시 요청 둘 다 성공한다. `pending` 예약은 날짜를 잡지 않아, 두 게스트가 같은 날짜를 각자 결제할 수 있다.
 5. (C) 게스트 달력은 서버 가용성을 모른다. `/api/blocked-dates`는 호스트 전용이고, 게스트 화면은 localStorage 기본값(2026년 7월 하드코딩)과 **자기 예약만**으로 판단한다. [AppContext.jsx:38](../src/context/AppContext.jsx#L38), [AppContext.jsx:713](../src/context/AppContext.jsx#L713)
 6. (C) 웹훅의 `markBookingPaid`는 예약이 이미 취소/만료됐거나 그 사이 다른 확정 예약이 생겼는지 확인하지 않는다. P0-2 이후에는 게스트가 직접 일으킬 수 있다. 게스트가 `pending`을 취소해도 PaymentIntent는 취소되지 않으므로, 결제가 끝나면 웹훅이 취소된 예약을 확정으로 되살린다. 취소 요청이 `pending`을 읽은 직후 웹훅이 먼저 확정하면, `cancelPendingBooking`은 아무 행도 바꾸지 않는데 핸들러는 200을 돌려주고 화면에는 "cancelled"가 표시된다.
@@ -67,7 +67,7 @@
 P0-1로 예약 생성이 동작하면서 그동안 500 뒤에 가려져 있던 결함들이 실제로 일어날 수 있게 됐다(#4, #6, #8, #11, #12 포함).
 
 23. (C) 결제 엔드포인트가 클라이언트가 보낸 `currency`를 청구 통화로 썼다(USD 센트 금액에 `krw`를 붙이면 $1,000 숙박이 약 $70로 청구). Stripe 제거(P0-5)로 해소. PayPal은 서버 견적의 통화만 쓴다 → P3-3
-24. (C) 가용성 엔드포인트는 입력을 검증하지 않는다. 뒤집힌 구간(체크아웃 < 체크인)은 확정 예약과 겹쳐도 `available:true`다. 없는 빌라, 과거 날짜, PG만 해석하는 형식(`today`, `20310708`)도 받는다. 프론트는 현재 이 엔드포인트를 쓰지 않는다. → P1-3, P1-5
+24. (C) 가용성 엔드포인트는 입력을 검증하지 않는다. 뒤집힌 구간(체크아웃 < 체크인)은 확정 예약과 겹쳐도 `available:true`다. 없는 빌라, 과거 날짜, PG만 해석하는 형식(`today`, `20310708`)도 받는다. 프론트는 현재 이 엔드포인트를 쓰지 않는다. → P1-3, P1-5 (P1-3에서 해소: 잘못된 형식·뒤집힌 구간은 400, 없는 빌라는 404, 과거 체크인은 `available:false`)
 25. (C) 결제 화면이 이중 제출을 막지 않아 결제 요청 두 개와 pending 두 건이 생길 수 있었다. Stripe 결제 화면과 함께 제거(P0-5). PayPal 버튼도 첫 클릭에 잠근다 → P3-3
 26. (T) `npm test -- --test-name-pattern=...`로 부분 실행하면 걸러진 테스트 파일이 `after(() => env.stop())`에서 `TypeError`로 실패하고 종료 코드가 1이 된다(`before`가 실행되지 않아 `env`가 없음). → P6-2
 
@@ -95,6 +95,12 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
 
 36. (C) `bookings.guest_id`와 `payments.booking_id`가 `ON DELETE CASCADE`다(HEAD 스키마를 기준선에 그대로 옮김). 지금은 사용자·예약을 지우는 코드가 없지만, 계정 삭제가 생기면 그 사용자의 예약과 결제 기록이 함께 사라진다. 계정 삭제·익명화를 만들기 전에 새 마이그레이션으로 `RESTRICT`로 바꾼다 → P5-3
 37. (C) `.env`의 Neon DB가 어떤 코드로 만들어졌는지 모른다. git 기록상 7월 초에는 옛 스키마 파일(villa_id 없는 bookings)로 만든 DB를 썼을 가능성이 있고, `test` 브랜치 러너가 `schema_migrations(version, applied_at)`와 다른 스키마 변경을 남겼을 수도 있다. 001은 이런 형태를 만나면 아무것도 바꾸지 않고 멈추도록 했다. 실제 형태는 소유자가 `npm run migrate`를 실행할 때 드러난다 → P1-2 소유자 할 일
+
+**P1-3 리뷰에서 추가로 확인 (2026-12-11)**
+
+38. (T) 공개 경로(캘린더, availability, 리뷰 등)의 `villaId`에 NUL 문자가 있으면 PG가 22021 오류를 내고 500이 된다. 부작용은 없다. 원래 있던 패턴이다 → P1-5
+39. (C) 예약 생성은 아직 빌라 잠금을 잡지 않는다. 그래서 예약 요청과 차단 요청이 같은 밤에 동시에 들어오면 둘 다 성공할 수 있다. 지금은 이렇게 생기는 행이 `pending`뿐이고 `pending`을 확정하는 경로가 없어 해가 없다. 하지만 pending이 활성이 되고(P1-4) 결제가 붙으면(P3-3) 차단된 밤에 확정 예약이 생긴다(불변식 3). EXCLUDE 제약은 예약과 차단 사이를 막지 못한다 → P1-4
+40. (C) 호스트의 차단 해제는 출처와 상관없이 겹치는 차단을 모두 지운다. 지금은 차단이 모두 수동이라 문제가 없다. iCal로 가져온 차단(P1-7)이 생기면 다른 채널의 실제 예약까지 풀 수 있다 → P1-7
 
 참고: `test` 브랜치에 `createApp({ env, db })` 주입 구조, 인증 복구, 마이그레이션 시도가 남아 있다. main과 갈라져 있어 병합 대상은 아니고, 설계 참고용으로만 본다.
 
@@ -156,15 +162,17 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
   - DROP을 금지하고 체크섬을 고정한다.
 
   실제 `.test-tools/dev-db`(예전 부팅 코드로 만든 DB)에서 적용·재실행했고 행 수는 변하지 않았다. **소유자 할 일: 다음에 `.env` DB로 서버를 띄우기 전에 `npm run migrate`를 한 번 실행한다.** 기존 테이블이 다른 형태(예: 옛 스키마 파일로 만든 bookings, `test` 브랜치 러너의 흔적)이면 아무것도 바꾸지 않고 문제 목록과 함께 멈춘다. 그때 어떻게 맞출지 결정해야 한다.
-- [ ] **P1-3 차단일 반영 + 공개 캘린더 API.**
+- [x] **P1-3 차단일 반영 + 공개 캘린더 API.**
   - 예약 가능 판정을 한 함수로 모은다: 활성 예약(P1-4의 정의) **또는** 차단일과 겹치면 불가.
   - `GET /api/properties/:villaId/calendar?from=YYYY-MM-DD&to=YYYY-MM-DD` (인증 불필요): 날짜별 `{ date, available, price }`. 예약자 정보는 절대 포함하지 않는다. 없는 빌라는 404(기존 `/availability`도 같게, 결함 #24).
   - 차단 API를 기간 단위로 바꾸고(`POST /api/properties/:villaId/blocks { startDate, endDate, reason }`, `DELETE`), 활성 예약이 있는 날짜는 차단 거부(409).
   완료: `PLAN P1-3` 테스트 2개 통과 + 캘린더 응답 테스트(예약일·차단일이 `available:false`, 개인정보 없음).
+  결과: 차단은 이제 밤의 구간 `[start_date, end_date)`이다([002_block_ranges.sql](../sql/migrations/002_block_ranges.sql)). 기존 1박 행은 `[block_date, +1)`로 채웠고 `block_date`는 더 쓰지 않는다(NULL 허용). **이 마이그레이션은 이전 코드와 같이 돌 수 없다.** [README](../sql/migrations/README.md)의 "하위 호환이 아닌 파일"을 참고한다. 판정 기준은 db.js의 `getTakenRanges` 하나다. 이 함수는 활성 예약과 차단을 합쳐 날짜 구간만 돌려준다. 예약 생성, `/availability`, 캘린더가 모두 이것을 쓴다. "활성 예약"은 db.js의 상수(`ACTIVE_BOOKING`) 한 곳에 정의했고 아직 `confirmed`만이다(pending 포함은 P1-4). 캘린더 가격은 예약 총액과 같은 `loadNightlyRates`/[lib/pricing.js](../lib/pricing.js)에서 나온다. 날짜별 판정은 [lib/availability.js](../lib/availability.js)의 순수 함수다. 범위 검증도 여기 있다: 캘린더 최대 366박, 차단 최대 731박, `/availability`와 캘린더는 잘못된 날짜·뒤집힌 구간이면 400이다. 과거 체크인은 `available:false`이고 없는 빌라는 404다. 차단 해제(`DELETE ...?startDate&endDate`)는 그 밤들만 풀고, 더 긴 차단은 남는 조각으로 나눈다. 차단 생성과 해제는 빌라별 advisory lock(`withVillaLock`) 안에서 한다. 잠금이 없으면 같은 차단을 동시에 자르는 해제 두 개 중 하나가 사라진다(리뷰에서 재현). 옛 토글 `POST /api/blocked-dates`는 지웠고 `GET`은 그대로다(밤 목록). 호스트 달력 두 곳(HostDashboard, AdminContent)은 새 API를 쓴다. 서버가 거부하면 로컬 토글로 넘어가지 않고 이유를 표시하며, 요청은 한 번에 하나만 보낸다. 화면은 브라우저 확장이 연결되지 않아 직접 클릭하지 못했다. 대신 `dev:local`(002가 적용된 기존 개발 DB)에 화면이 보내는 요청 순서를 그대로 보내 확인했다(차단, 다시 불러오기, 캘린더, 게스트 예약 409, 해제).
 - [ ] **P1-4 DB 수준 중복 방지 + 결제 대기 홀드.**
-  - 마이그레이션(`sql/migrations/002_...sql`, 규칙은 그 폴더의 README): `btree_gist` 확장, `bookings`에 `hold_expires_at`, `EXCLUDE USING gist (villa_id WITH =, daterange(check_in_date, check_out_date, '[)') WITH &&) WHERE (booking_status IN ('pending','confirmed'))`. 테스트 DB(PG 18)와 Neon 모두 `btree_gist`를 지원한다. **적용 전 기존 데이터에 겹치는 행이 있는지 검사하는 쿼리를 마이그레이션 주석과 로그에 남긴다.** 검사 대상은 `confirmed`끼리만이 아니라 `pending` 포함 겹침이다. P0-1 이후 `POST /api/bookings`가 호출마다 새 `pending`을 만들고 만료도 없어서, 수동 테스트에 쓰는 DB(D1)에는 겹치는 `pending`이 쌓여 있을 수 있다. 제약 추가 전에 오래된 `pending`을 `cancelled`로 정리하는 단계를 마이그레이션에 넣는다(행 삭제 금지).
+  - 마이그레이션(`sql/migrations/003_...sql`, 002는 P1-3이 썼다. 규칙은 그 폴더의 README): `btree_gist` 확장, `bookings`에 `hold_expires_at`, `EXCLUDE USING gist (villa_id WITH =, daterange(check_in_date, check_out_date, '[)') WITH &&) WHERE (booking_status IN ('pending','confirmed'))`. 테스트 DB(PG 18)와 Neon 모두 `btree_gist`를 지원한다. **적용 전 기존 데이터에 겹치는 행이 있는지 검사하는 쿼리를 마이그레이션 주석과 로그에 남긴다.** 검사 대상은 `confirmed`끼리만이 아니라 `pending` 포함 겹침이다. P0-1 이후 `POST /api/bookings`가 호출마다 새 `pending`을 만들고 만료도 없어서, 수동 테스트에 쓰는 DB(D1)에는 겹치는 `pending`이 쌓여 있을 수 있다. 제약 추가 전에 오래된 `pending`을 `cancelled`로 정리하는 단계를 마이그레이션에 넣는다(행 삭제 금지).
   - `pending`은 결제 대기 홀드다(기본 15분, 설정값). 만료된 홀드는 정리 작업이 `cancelled`로 바꾼다(P3-4에서 스케줄링, 여기서는 예약 생성 직전에 해당 빌라의 만료 홀드를 정리).
   - 예약 생성은 한 트랜잭션: 빌라 단위 `pg_advisory_xact_lock` → 만료 홀드 정리 → 차단일 검사 → INSERT. 제약 위반(23P01)은 409로 변환.
+    잠금은 P1-3이 만든 db.js의 `withVillaLock`을 쓴다(차단 생성·해제가 이미 이 잠금 안에서 돈다). EXCLUDE 제약은 `bookings` 안의 겹침만 잡고 예약과 차단 사이의 겹침은 못 잡는다. 그래서 예약 생성이 같은 잠금을 잡지 않으면 예약과 차단이 같은 밤에 동시에 성공해 불변식 3이 깨진다(P1-3 리뷰, #39). 예약과 차단이 같은 밤에 동시에 들어오면 정확히 하나만 성공하는 테스트를 넣는다. `ACTIVE_BOOKING`에 만료 전 `pending`을 넣으면 `PLAN P1-4` todo 테스트("a guest's unexpired hold takes its nights…", tests/calendar.test.js)가 통과해야 한다.
     BIGINT는 P0-2에서 Number로 파싱하고, 2^53을 넘는 값이면 쿼리가 RangeError로 실패한다. 그래서 `hashtextextended()` 같은 int8 해시값은 `SELECT` 결과 컬럼으로 받지 말고 잠금 함수의 인자로만 쓴다.
   - 같은 게스트의 재시도는 기존 홀드를 재사용한다. 이 흐름(`getPendingBooking`/`clearPendingBookings`)은 Stripe 엔드포인트에만 있었고 P0-5에서 엔드포인트와 함께 지워졌다. db.js 함수는 남아 있다.
   - 홀드 남용 방지(P0-5 리뷰): 지금 `POST /api/bookings`는 결제 경로 없이 남아 있어, 로그인한 누구나 확정도 만료도 되지 않는 `pending`을 무제한으로 만들 수 있다. 지금은 겹침 검사가 `confirmed`만 보므로 무해하다. 그러나 이 작업에서 `pending`이 날짜를 막게 되면 아무 계정이나 달력 전체를 막을 수 있다. 그래서 홀드 만료와 함께 사용자별 활성 홀드 상한(기본 1건, 설정값)을 넣고 테스트한다.
@@ -172,15 +180,19 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
   완료: `PLAN P1-4` 테스트 2개 통과 + 홀드 만료 후 다른 게스트가 예약 가능한지 테스트. **이 작업은 `booking-reviewer` 서브에이전트 리뷰 필수.**
 - [ ] **P1-5 예약 입력 검증.** 인원 ≤ 정원, 최소/최대 숙박일(빌라 설정), 예약 가능 기간(예: 오늘부터 18개월), 날짜 형식 엄격 검증(`YYYY-MM-DD` 정규식 + 실제 날짜). 검증은 `zod` 스키마로 통일하고 이후 엔드포인트도 같은 방식으로 한다. 가용성 조회(`/availability`, P1-3 캘린더)에도 같은 검증을 적용한다. 지금은 뒤집힌 구간이 `available:true`, PG 전용 형식(`today`, `20310708`)이 통과, JS는 받고 PG는 거부하는 날짜(`2031-02-29`)가 400이 아니라 500이다(결함 #24).
   - P1-1에서 `POST /api/bookings`와 차단일 POST는 `isDateString`으로 날짜 형식을 이미 검증한다. zod로 옮길 때 이 동작을 유지한다.
+  - P1-3에서 `/availability`, 캘린더, 차단 API는 `nightRangeError`([lib/availability.js](../lib/availability.js))로 형식·순서·최대 길이를 이미 검증한다(400). zod로 옮길 때 이 동작을 유지한다. #24 중 남은 것은 없다.
+  - `villaId` 형식도 공통으로 검증한다(예: `^[a-z0-9-]{1,50}$`). 지금은 NUL 문자가 든 villaId가 PG 오류(22021)로 500이 된다(#38, 캘린더·availability·리뷰 등 공개 경로 포함).
   - 최대 숙박일 검사는 `calculateStayTotal`보다 먼저 한다(P1-1 리뷰). 지금은 상한이 없어서, 로그인한 누구나 체크아웃 `9999-12-31`로 요청하면 약 290만 박을 순회해 요청 하나가 이벤트 루프를 0.5초쯤 막는다(배열은 만들지 않게 했다).
   완료: `PLAN P1-5` 테스트 통과 + 경계값 테스트.
 - [ ] **P1-6 프론트 가용성을 서버 기준으로.** 게스트 달력·홈 검색이 P1-3 캘린더 API를 쓴다. `sentilow_bookings`, `sentilow_blocked_dates` localStorage 캐시와 하드코딩된 2026-07 차단일·달력 초기 월을 제거. 예약 실패(409) 시 달력을 다시 불러오고 안내 문구 표시.
   - 체크아웃 날짜는 막힌 날(다른 예약의 체크인 날, 차단일)이어도 고를 수 있게 한다. 막혀야 하는 것은 `[체크인, 체크아웃)`의 밤들이다(#34, 불변식 2). 서버는 이미 이렇게 판정한다.
   - P1-1에서 `sentilow_bookings` 캐시에서 `YYYY-MM-DD`가 아닌 항목(예전 타임스탬프)을 버리게 했다. 캐시를 지울 때 이 필터도 함께 지운다.
+  - 캘린더의 `price`는 실제 청구 기준인 `properties.price_per_night`에서 나온다. 다른 화면은 아직 `villa_configs` 가격을 보여 주므로(#11) P2-1 전에 캘린더 가격을 화면에 섞으면 두 가격이 다르게 보일 수 있다. P1-6에서는 `available`만 쓰고, 가격 표시는 P2-1(견적 API)에 맞춘다.
   완료: `npm run dev:local` + `npm run dev`로 게스트 A가 예약한 날짜가 게스트 B(다른 브라우저 프로필)에게 막혀 보이는지 직접 확인하고 진행 로그에 기록.
 - [ ] **P1-7 외부 채널 iCal 동기화 (D5 확정으로 필수).**
   - 내보내기: 빌라별 `GET /ical/:villaId/:secret.ics` — 확정 예약(결제 대기 홀드는 제외)과 호스트 차단일을 VEVENT로 내보낸다. 예약자 정보는 넣지 않는다. secret은 빌라별 무작위 토큰이고 호스트가 재발급할 수 있다.
-  - 가져오기: `external_calendars(villa_id, name, url, last_synced_at, last_error)`. 주기 작업(기본 15분)이 각 URL을 받아 `availability_blocks`에 `source='ical:<id>'`와 외부 UID를 붙여 반영한다. 외부에서 사라진 이벤트는 해당 source의 차단만 해제한다(호스트 수동 차단은 건드리지 않는다). P1-3에서 기간 단위로 바꾼 차단 구조를 쓴다.
+  - 가져오기: `external_calendars(villa_id, name, url, last_synced_at, last_error)`. 주기 작업(기본 15분)이 각 URL을 받아 `availability_blocks`에 `source='ical:<id>'`와 외부 UID를 붙여 반영한다. 외부에서 사라진 이벤트는 해당 source의 차단만 해제한다(호스트 수동 차단은 건드리지 않는다). P1-3에서 기간 단위로 바꾼 차단 구조를 쓴다. 반영은 `withVillaLock` 안에서 한다(예약 생성·차단과 같은 잠금).
+  - P1-3의 `unblockNights`(호스트 해제)는 출처와 상관없이 겹치는 차단을 모두 지우고, 쪼갠 조각에는 정해진 컬럼만 복사한다(#40). `source`/UID 컬럼을 추가할 때 고친다. 호스트 해제는 수동 차단에만 적용하고(가져온 차단은 다른 채널의 실제 예약이다), 쪼갠 조각에도 source/UID를 남긴다.
   - 충돌 처리: 가져온 외부 예약이 이미 확정된 직접 예약과 겹치면 **자동 취소하지 않고** 호스트 대시보드에 경고로 올린다(메일 알림은 P4-3 이후).
   - 호스트 화면: 채널별 URL 등록, 마지막 동기화 시각·오류 표시, "지금 동기화" 버튼, 내보내기 URL 복사. 채널 쪽 반영은 수 분~수 시간 늦으므로 실시간 방지가 아니라는 안내 문구를 넣는다.
   - 파서는 종일 이벤트(`DTSTART;VALUE=DATE`, DTEND는 배타), 시각이 있는 이벤트, 줄 접힘(folding)을 처리한다. 가져오는 URL은 http(s)만 허용하고 사설 IP 대역 요청을 막는다(SSRF).
@@ -298,3 +310,4 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
 - 2026-12-10 · P1-1 · 날짜를 `YYYY-MM-DD` 문자열로 통일했다. 공용 `lib/dates.js`를 만들고, pg DATE를 문자열로 받는 파서를 db.js에 전역 등록했다. 서버의 요금·날짜 검증·환불 계산, 차단일 조회, 프론트 달력 5곳(PLAN 목록 + AdminContent)에서 로컬 자정 `Date` → `toISOString()`을 없앴다. "오늘"은 발리 날짜다. `PLAN P1-1` 테스트 2개 todo 해제. 추가한 테스트: `lib/dates.js` 단위(월말·연말·윤년, 6개 시간대 하위 프로세스에서 결과 동일), DATE 파서, 예약 목록 3곳의 날짜 문자열, 차단일 왕복, 발리 기준 "오늘"과 형식 검증, 시즌 요금 양 끝 포함과 체크아웃 날 제외. 추가한 API 테스트는 이전 server.js/db.js로 돌리면 실패하는 것을 확인했다. todo 테스트 변화: `PLAN P3-1` "free-cancellation window 100%"는 이제 통과한다(#7 해소, todo는 P3-1에서 해제). "host cancels … 100%"는 여전히 실패한다(체크인 1일 전이라 0%). `PLAN P3-2`도 여전히 실패한다(돈은 안 움직이는데 `refunded`로 기록). booking-reviewer: 치명 결함 없음. 지적을 반영해 차단일 POST 날짜 검증(엄격한 파서 때문에 잘못된 행 하나가 차단일 조회 전체를 500으로 만들 수 있었다), 요금 계산에서 배열 생성 제거(상한 없는 숙박 기간 대비), 예전 캐시 항목 필터, `daysFromNow` 발리 기준화를 했다. #32~#35를 추가하고 P1-5·P1-6·P3-1·P3-4·P6-3을 보강했다 · passed 45 · todo 12(그중 1개는 통과 중) · ESLint 46 → 40 · 화면: 브라우저 확장 미연결로 직접 클릭은 못 했다. Vite SSR 렌더링으로 세 달력을 3개 시간대에서 확인했다 · 소유자 확인 필요: 기존 시즌 요금·차단일이 하루 앞당겨 저장됐을 수 있다(#32) · 커밋 전. 새 파일 `lib/dates.js`, `tests/dates.test.js`와 `scripts/harness/lint-baseline.json` 변경을 커밋에 포함해야 한다.
 - 2026-12-10 · P1-2 · 마이그레이션 체계. 러너 `lib/migrations.js`(파일별 트랜잭션, xact advisory lock, 체크섬, 번호 역전·외부 `schema_migrations` 거부, lock_timeout 5s), `sql/migrations/001_baseline.sql`(예전 부팅 스키마 + 예전 properties 보정 + 기존 테이블 형태 검사), `npm run migrate`(`-- --status`), 폴더 README. 부팅 DDL(`createTables`/`createPropertyTables`)과 옛 스키마 파일을 지웠고, 서버는 상태만 확인하고 문제가 있으면 부팅을 거부한다. dev-local·테스트 헬퍼는 러너를 쓰고, 가드는 `.env` DB에 대한 migrate를 막는다(절대 경로·플래그 형태 포함). 테스트 18개(`tests/migrations.test.js`)를 추가했다. 그중 예전 부팅 코드 DB 케이스는 그 코드를 원본 그대로 fixture로 만들었다. booking-reviewer: 치명 결함 없음. 중요 3건을 반영했다: 기존 테이블 형태 검사가 없어 001이 잘못된 스키마에도 적용 기록되던 문제, `test` 브랜치 러너의 `schema_migrations`, 주석만 고쳐도 운영 부팅이 거부되는데 verify가 못 잡던 문제(체크섬 고정). 경미 지적도 반영했다: 제약·인덱스 비교, lock_timeout, 가드 우회 형태, 배포물에 폴더 포함. 비교 강화는 제약 하나를 지운 변형으로 테스트가 실패하는 것을 확인했다. #36(CASCADE → P5-3)과 #37(Neon 형태 미확인)을 추가했다. 실제 `.test-tools/dev-db`에 적용했고 행 수는 그대로다 · passed 63 · todo 11 · ESLint 40 유지 · 소유자 할 일: 다음에 `.env` DB로 서버를 띄우기 전에 `npm run migrate`를 실행한다(형태가 다르면 아무것도 바꾸지 않고 멈춘다).
 - 2026-12-10 · 작업 방식 · 소유자 지시로 작업이 끝나면 자동 커밋하고 `/loop /next-task`로 다음 작업을 이어 간다. CLAUDE.md 작업 루프 7번과 `.claude/commands/next-task.md`(커밋 절차, 중단 조건)를 바꿨다. 푸시는 요청할 때만.
+- 2026-12-11 · P1-3 · 차단일을 밤 구간 `[start_date, end_date)`로 바꿨다(`002_block_ranges.sql`, 기존 1박 행은 그대로 채움). 예약 생성·`/availability`·공개 캘린더(`GET /api/properties/:villaId/calendar`)가 같은 `getTakenRanges`(활성 예약 + 차단, 날짜만)로 판정한다. 캘린더 가격과 예약 총액은 같은 함수(`lib/pricing.js`)에서 나온다. 차단 API는 `POST`/`DELETE /api/properties/:villaId/blocks`다. 예약된 밤은 409이고, 해제하면 긴 차단을 조각으로 나눈다. 옛 토글 POST는 지웠다. `/availability`는 잘못된 입력에 400, 없는 빌라에 404, 과거 체크인에 false를 준다(#24). 호스트 달력은 새 API를 쓰고, 실패해도 로컬 토글로 넘어가지 않는다. `PLAN P1-3` 테스트 2개 todo를 해제했다. 추가한 테스트: `tests/calendar.test.js` 20개(그중 P1-4 todo 1개), `tests/availability.test.js` 순수 함수 5개, 마이그레이션 테스트를 002에 맞춰 고쳤다(기존 차단 행 보정 확인, 기준선 검사는 001만). booking-reviewer: 치명 결함은 없다. pending·잠금·제약을 P1-4로 미루는 것은 확정 경로가 없는 지금은 안전하다는 판단이다. 반영한 것: 동시 해제 두 건 중 하나가 사라지는 경합(재현됨)을 빌라 advisory lock으로 막았고 테스트를 넣었다. 호스트 달력 요청을 한 번에 하나로 했다. 과거 체크인 availability 테스트, P1-4 todo 테스트, README에 002 비호환 안내를 넣었다. #38~#40을 추가하고 P1-4(같은 잠금, 파일 번호 003), P1-5(villaId 검증), P1-6(가격 출처), P1-7(출처별 해제)을 보강했다 · passed 89 · todo 10 · ESLint 40 유지 · 화면: 브라우저 확장 미연결로 클릭은 못 했다. `dev:local`(002 적용된 개발 DB)에 화면의 요청 순서를 보내 확인했다 · 소유자 할 일: 다음 `npm run migrate` 때 002가 함께 적용된다. 이전 코드로 띄운 서버가 있으면 먼저 멈춘다.

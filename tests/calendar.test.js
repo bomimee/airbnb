@@ -1,0 +1,335 @@
+// PLAN P1-3: host blocks are ranges of nights, bookings and blocks decide
+// availability in one place, and a public calendar shows which nights are free
+// without saying anything about who booked them (CLAUDE.md invariants 2, 3, 10).
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { startTestEnv, daysFromNow } from "./helpers/testEnv.js";
+import { todayInVillaTz, addDays } from "../lib/dates.js";
+
+let env;
+let guest;
+let host;
+before(async () => {
+  env = await startTestEnv();
+  guest = await env.createUser({ name: "Private Guestname" });
+  host = await env.createUser({ role: "host" });
+});
+after(() => env?.stop());
+
+const book = (token, villaId, checkInDate, checkOutDate) =>
+  env.api("/api/bookings", { token, body: { villaId, checkInDate, checkOutDate, guests: 2 } });
+
+const block = (villaId, startDate, endDate, { token = host.token, reason } = {}) =>
+  env.api(`/api/properties/${villaId}/blocks`, { token, body: { startDate, endDate, reason } });
+
+const unblock = (villaId, startDate, endDate, { token = host.token } = {}) =>
+  env.api(`/api/properties/${villaId}/blocks?startDate=${startDate}&endDate=${endDate}`, { method: "DELETE", token });
+
+const calendar = (villaId, from, to) => env.api(`/api/properties/${villaId}/calendar?from=${from}&to=${to}`);
+
+const blockedNights = async (villaId) => {
+  const res = await env.api("/api/blocked-dates", { token: host.token });
+  assert.equal(res.status, 200);
+  return res.json.blockedDates[villaId] ?? [];
+};
+
+const availableByDate = (res) => Object.fromEntries(res.json.days.map((d) => [d.date, d.available]));
+
+// ───────────── Public calendar ─────────────
+
+test("calendar: booked and blocked nights are unavailable, checkout and block-end days are free", async () => {
+  const villaId = await env.seedVilla();
+  await env.seedBooking({ villaId, guestId: guest.id, checkIn: daysFromNow(20), checkOut: daysFromNow(23) });
+  assert.equal((await block(villaId, daysFromNow(25), daysFromNow(27))).status, 201);
+
+  const res = await calendar(villaId, daysFromNow(19), daysFromNow(28));
+  assert.equal(res.status, 200);
+  assert.equal(res.json.from, daysFromNow(19));
+  assert.equal(res.json.to, daysFromNow(28));
+  assert.deepEqual(res.json.days.map((d) => d.date), Array.from({ length: 9 }, (_, i) => daysFromNow(19 + i)));
+  const available = availableByDate(res);
+  assert.equal(available[daysFromNow(19)], true);
+  assert.equal(available[daysFromNow(20)], false);
+  assert.equal(available[daysFromNow(22)], false);
+  assert.equal(available[daysFromNow(23)], true, "checkout day is a possible check-in");
+  assert.equal(available[daysFromNow(24)], true);
+  assert.equal(available[daysFromNow(25)], false);
+  assert.equal(available[daysFromNow(26)], false);
+  assert.equal(available[daysFromNow(27)], true, "a block's end date is not blocked");
+});
+
+test("calendar reveals nothing about bookings or blocks beyond available/price", async () => {
+  const villaId = await env.seedVilla();
+  const bookingId = await env.seedBooking({ villaId, guestId: guest.id, checkIn: daysFromNow(30), checkOut: daysFromNow(32) });
+  const { rows } = await env.pool.query("SELECT booking_number FROM bookings WHERE id = $1", [bookingId]);
+  await block(villaId, daysFromNow(33), daysFromNow(34), { reason: "Owner family visit" });
+
+  const res = await calendar(villaId, daysFromNow(29), daysFromNow(35));
+  assert.deepEqual(Object.keys(res.json).sort(), ["days", "from", "to", "villaId"]);
+  for (const day of res.json.days) assert.deepEqual(Object.keys(day).sort(), ["available", "date", "price"]);
+  for (const secret of [guest.email, "Private Guestname", rows[0].booking_number, "Owner family visit", "confirmed", "guest_id"]) {
+    assert.ok(!res.text.includes(secret), `calendar response leaks ${secret}`);
+  }
+});
+
+test("calendar needs no login, and cancelled bookings free their nights", async () => {
+  const villaId = await env.seedVilla();
+  await env.seedBooking({
+    villaId,
+    guestId: guest.id,
+    checkIn: daysFromNow(40),
+    checkOut: daysFromNow(42),
+    bookingStatus: "cancelled",
+  });
+  const res = await calendar(villaId, daysFromNow(40), daysFromNow(42));
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.json.days.map((d) => d.available), [true, true]);
+});
+
+test("calendar: nights before the villa's today are unavailable, today is available", async () => {
+  const villaId = await env.seedVilla();
+  const today = todayInVillaTz();
+  const res = await calendar(villaId, addDays(today, -2), addDays(today, 2));
+  assert.deepEqual(res.json.days.map((d) => d.available), [false, false, true, true]);
+});
+
+test("calendar prices are what a booking of those nights is charged", async () => {
+  const villaId = await env.seedVilla({ price: 100 });
+  const peak = await env.api(`/api/properties/${villaId}/pricing`, {
+    token: host.token,
+    body: { startDate: daysFromNow(51), endDate: daysFromNow(52), pricePerNight: 250, label: "Peak" },
+  });
+  assert.equal(peak.status, 201);
+
+  const res = await calendar(villaId, daysFromNow(50), daysFromNow(54));
+  assert.deepEqual(res.json.days.map((d) => d.price), [100, 250, 250, 100]);
+
+  const created = await book(guest.token, villaId, daysFromNow(50), daysFromNow(54));
+  assert.equal(created.status, 201);
+  const nightsTotal = res.json.days.reduce((sum, d) => sum + d.price, 0);
+  assert.equal(created.json.priceBreakdown.nightlyTotal, nightsTotal);
+});
+
+test("calendar and availability: unknown villa is 404", async () => {
+  assert.equal((await calendar("no-such-villa", daysFromNow(1), daysFromNow(3))).status, 404);
+  const res = await env.api(
+    `/api/properties/no-such-villa/availability?checkInDate=${daysFromNow(1)}&checkOutDate=${daysFromNow(3)}`,
+  );
+  assert.equal(res.status, 404);
+});
+
+test("calendar rejects missing, malformed, inverted and over-long ranges with 400", async () => {
+  const villaId = await env.seedVilla();
+  for (const query of [
+    "",
+    `from=${daysFromNow(1)}`,
+    `to=${daysFromNow(1)}`,
+    `from=today&to=${daysFromNow(3)}`,
+    `from=20310708&to=20310710`,
+    `from=2031-02-29&to=2031-03-02`,
+    `from=${daysFromNow(5)}&to=${daysFromNow(5)}`,
+    `from=${daysFromNow(5)}&to=${daysFromNow(3)}`,
+    `from=${daysFromNow(1)}&to=${daysFromNow(1 + 367)}`,
+    `from=${daysFromNow(1)}&from=${daysFromNow(2)}&to=${daysFromNow(3)}`,
+  ]) {
+    const res = await env.api(`/api/properties/${villaId}/calendar?${query}`);
+    assert.equal(res.status, 400, query);
+  }
+  assert.equal((await calendar(villaId, daysFromNow(1), daysFromNow(1 + 366))).status, 200);
+});
+
+test("availability: a check-in before the villa's today is not available, today is", async () => {
+  const villaId = await env.seedVilla();
+  const today = todayInVillaTz();
+  const availability = (checkIn, checkOut) =>
+    env.api(`/api/properties/${villaId}/availability?checkInDate=${checkIn}&checkOutDate=${checkOut}`);
+  assert.equal((await availability(addDays(today, -1), addDays(today, 2))).json.available, false);
+  assert.equal((await availability(today, addDays(today, 2))).json.available, true);
+});
+
+test("availability rejects malformed and inverted ranges with 400 instead of answering", async () => {
+  // An inverted range used to come back available:true even over a booking (#24).
+  const villaId = await env.seedVilla();
+  await env.seedBooking({ villaId, guestId: guest.id, checkIn: daysFromNow(60), checkOut: daysFromNow(63) });
+  for (const [checkIn, checkOut] of [
+    [daysFromNow(62), daysFromNow(61)],
+    [daysFromNow(61), daysFromNow(61)],
+    ["today", daysFromNow(61)],
+    ["2031-02-30", "2031-03-02"],
+  ]) {
+    const res = await env.api(`/api/properties/${villaId}/availability?checkInDate=${checkIn}&checkOutDate=${checkOut}`);
+    assert.equal(res.status, 400, `${checkIn}..${checkOut}`);
+  }
+});
+
+// ───────────── Host blocks ─────────────
+
+test("a block covers [startDate, endDate): bookings may end on its first night and start on its end date", async () => {
+  const villaId = await env.seedVilla();
+  const created = await block(villaId, daysFromNow(70), daysFromNow(73), { reason: "maintenance" });
+  assert.equal(created.status, 201);
+  assert.equal(created.json.block.start_date, daysFromNow(70));
+  assert.equal(created.json.block.end_date, daysFromNow(73));
+  assert.deepEqual(await blockedNights(villaId), [daysFromNow(70), daysFromNow(71), daysFromNow(72)]);
+
+  assert.equal((await book(guest.token, villaId, daysFromNow(72), daysFromNow(74))).status, 409);
+  assert.equal((await book(guest.token, villaId, daysFromNow(68), daysFromNow(71))).status, 409);
+  assert.equal((await book(guest.token, villaId, daysFromNow(68), daysFromNow(75))).status, 409, "a stay spanning the block");
+  assert.equal((await book(guest.token, villaId, daysFromNow(68), daysFromNow(70))).status, 201);
+  assert.equal((await book(guest.token, villaId, daysFromNow(73), daysFromNow(75))).status, 201);
+});
+
+test("blocking nights that hold a confirmed booking is refused with 409 and stores nothing", async () => {
+  const villaId = await env.seedVilla();
+  await env.seedBooking({ villaId, guestId: guest.id, checkIn: daysFromNow(80), checkOut: daysFromNow(83) });
+
+  assert.equal((await block(villaId, daysFromNow(82), daysFromNow(84))).status, 409);
+  assert.equal((await block(villaId, daysFromNow(79), daysFromNow(81))).status, 409);
+  assert.equal((await block(villaId, daysFromNow(75), daysFromNow(90))).status, 409);
+  assert.deepEqual(await blockedNights(villaId), []);
+
+  // The checkout day and the night before check-in are not booked.
+  assert.equal((await block(villaId, daysFromNow(83), daysFromNow(84))).status, 201);
+  assert.equal((await block(villaId, daysFromNow(79), daysFromNow(80))).status, 201);
+  assert.deepEqual(await blockedNights(villaId), [daysFromNow(79), daysFromNow(83)]);
+});
+
+test("unblocking a range frees exactly those nights and keeps the rest of a longer block", async () => {
+  const villaId = await env.seedVilla();
+  assert.equal((await block(villaId, daysFromNow(90), daysFromNow(95), { reason: "renovation" })).status, 201);
+
+  const res = await unblock(villaId, daysFromNow(92), daysFromNow(93));
+  assert.equal(res.status, 200);
+  assert.deepEqual(await blockedNights(villaId), [daysFromNow(90), daysFromNow(91), daysFromNow(93), daysFromNow(94)]);
+  const { rows } = await env.pool.query(
+    "SELECT start_date, end_date, reason FROM availability_blocks WHERE villa_id = $1 ORDER BY start_date",
+    [villaId],
+  );
+  assert.deepEqual(rows, [
+    { start_date: daysFromNow(90), end_date: daysFromNow(92), reason: "renovation" },
+    { start_date: daysFromNow(93), end_date: daysFromNow(95), reason: "renovation" },
+  ]);
+
+  assert.equal((await book(guest.token, villaId, daysFromNow(92), daysFromNow(93))).status, 201);
+
+  // Unblocking across both pieces and beyond them, then again: nothing left, still 200.
+  assert.equal((await unblock(villaId, daysFromNow(85), daysFromNow(100))).status, 200);
+  assert.deepEqual(await blockedNights(villaId), []);
+  assert.equal((await unblock(villaId, daysFromNow(85), daysFromNow(100))).status, 200);
+});
+
+test("two unblocks cutting the same block at once both take effect", async () => {
+  // Without a per-villa lock the second DELETE skips the row the first one
+  // replaced and never sees the new pieces, so one unblock was silently lost.
+  for (let round = 0; round < 5; round++) {
+    const villaId = await env.seedVilla();
+    assert.equal((await block(villaId, daysFromNow(140), daysFromNow(150))).status, 201);
+    const results = await Promise.all([
+      unblock(villaId, daysFromNow(142), daysFromNow(143)),
+      unblock(villaId, daysFromNow(146), daysFromNow(147)),
+    ]);
+    assert.deepEqual(results.map((r) => r.status), [200, 200]);
+    assert.deepEqual(
+      await blockedNights(villaId),
+      [140, 141, 143, 144, 145, 147, 148, 149].map(daysFromNow),
+      `round ${round}`,
+    );
+  }
+});
+
+test("overlapping blocks count once, and unblocking clears every block on those nights", async () => {
+  const villaId = await env.seedVilla();
+  await block(villaId, daysFromNow(110), daysFromNow(113));
+  await block(villaId, daysFromNow(112), daysFromNow(115));
+  assert.deepEqual(await blockedNights(villaId), [110, 111, 112, 113, 114].map(daysFromNow));
+  await unblock(villaId, daysFromNow(112), daysFromNow(113));
+  assert.deepEqual(await blockedNights(villaId), [110, 111, 113, 114].map(daysFromNow));
+});
+
+test("blocks are per villa", async () => {
+  const blocked = await env.seedVilla();
+  const other = await env.seedVilla();
+  await block(blocked, daysFromNow(120), daysFromNow(122));
+  assert.equal((await book(guest.token, other, daysFromNow(120), daysFromNow(122))).status, 201);
+  await unblock(other, daysFromNow(120), daysFromNow(122));
+  assert.deepEqual(await blockedNights(blocked), [daysFromNow(120), daysFromNow(121)]);
+});
+
+test("block endpoints: host only (401 without login, 403 for a guest)", async () => {
+  const villaId = await env.seedVilla();
+  assert.equal((await block(villaId, daysFromNow(130), daysFromNow(131), { token: null })).status, 401);
+  assert.equal((await block(villaId, daysFromNow(130), daysFromNow(131), { token: guest.token })).status, 403);
+  await block(villaId, daysFromNow(130), daysFromNow(131));
+  assert.equal((await unblock(villaId, daysFromNow(130), daysFromNow(131), { token: null })).status, 401);
+  assert.equal((await unblock(villaId, daysFromNow(130), daysFromNow(131), { token: guest.token })).status, 403);
+  assert.deepEqual(await blockedNights(villaId), [daysFromNow(130)]);
+});
+
+test("block endpoints: unknown villa 404, bad input 400", async () => {
+  const villaId = await env.seedVilla();
+  assert.equal((await block("no-such-villa", daysFromNow(1), daysFromNow(2))).status, 404);
+  assert.equal((await unblock("no-such-villa", daysFromNow(1), daysFromNow(2))).status, 404);
+
+  for (const [startDate, endDate] of [
+    [undefined, daysFromNow(2)],
+    [daysFromNow(1), undefined],
+    ["0050-01-01", "0050-01-02"],
+    ["2031-07-08 BC", "2031-07-09"],
+    ["2031-02-30", "2031-03-02"],
+    ["today", daysFromNow(2)],
+    ["20310708", "20310709"],
+    [daysFromNow(5), daysFromNow(5)],
+    [daysFromNow(5), daysFromNow(4)],
+    [daysFromNow(1), daysFromNow(1 + 732)], // longer than two years
+  ]) {
+    assert.equal((await block(villaId, startDate, endDate)).status, 400, `block ${startDate}..${endDate}`);
+  }
+  for (const [startDate, endDate] of [
+    ["today", daysFromNow(2)],
+    [daysFromNow(5), daysFromNow(4)],
+  ]) {
+    assert.equal((await unblock(villaId, startDate, endDate)).status, 400, `unblock ${startDate}..${endDate}`);
+  }
+  for (const reason of [42, { text: "x" }, "x".repeat(501)]) {
+    assert.equal((await block(villaId, daysFromNow(1), daysFromNow(2), { reason })).status, 400, `reason ${reason}`);
+  }
+  assert.equal((await block(villaId, daysFromNow(1), daysFromNow(1 + 731))).status, 201);
+  assert.equal((await unblock(villaId, daysFromNow(1), daysFromNow(1 + 731))).status, 200);
+  assert.deepEqual(await blockedNights(villaId), []);
+});
+
+test("the database refuses a block without a range of at least one night", async () => {
+  const villaId = await env.seedVilla();
+  const insert = (columns, values) =>
+    env.pool.query(`INSERT INTO availability_blocks (villa_id, ${columns}) VALUES ($1, ${values})`, [villaId]);
+  await assert.rejects(insert("start_date, end_date", "'2031-07-08', '2031-07-08'"), /check constraint/);
+  await assert.rejects(insert("start_date, end_date", "'2031-07-09', '2031-07-08'"), /check constraint/);
+  // What the pre-P1-3 toggle wrote: one date, no range. It must fail loudly
+  // rather than store a block nothing reads.
+  await assert.rejects(insert("block_date", "'2031-07-08'"), /null value in column "start_date"/);
+});
+
+test("the old one-date toggle endpoint is gone", async () => {
+  const villaId = await env.seedVilla();
+  const res = await env.api("/api/blocked-dates", { token: host.token, body: { villaId, date: daysFromNow(1) } });
+  assert.equal(res.status, 404);
+});
+
+// ───────────── Known gaps. Remove `todo` when the PLAN task is done. ─────────────
+
+test("a guest's unexpired hold takes its nights in the calendar, availability and host blocks", { todo: "PLAN P1-4" }, async () => {
+  // Until P1-4 only confirmed bookings hold nights: pending holds neither
+  // expire nor are capped yet, so counting them would let any account hold
+  // the whole calendar.
+  const villaId = await env.seedVilla();
+  const held = await book(guest.token, villaId, daysFromNow(160), daysFromNow(162));
+  assert.equal(held.status, 201);
+  assert.equal(held.json.booking.booking_status, "pending");
+
+  assert.deepEqual((await calendar(villaId, daysFromNow(160), daysFromNow(162))).json.days.map((d) => d.available), [false, false]);
+  const availability = await env.api(
+    `/api/properties/${villaId}/availability?checkInDate=${daysFromNow(161)}&checkOutDate=${daysFromNow(163)}`,
+  );
+  assert.equal(availability.json.available, false);
+  assert.equal((await block(villaId, daysFromNow(161), daysFromNow(162))).status, 409);
+});
