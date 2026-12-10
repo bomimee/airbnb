@@ -1057,7 +1057,8 @@ app.post("/api/bookings/:id/cancel", authenticate, async (req, res) => {
     }
 
     const isHostOrAdmin = ["host", "admin"].includes(req.user.role);
-    const isOwner = Number(booking.guest_id) === req.user.id;
+    // Both come from BIGINT columns, which db.js parses as Numbers.
+    const isOwner = booking.guest_id === req.user.id;
     if (!isOwner && !isHostOrAdmin) {
       return res.status(403).json({ error: "Not authorized to cancel this booking" });
     }

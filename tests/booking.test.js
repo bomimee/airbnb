@@ -74,6 +74,30 @@ test("conflict check can exclude one booking by id (number or pg BIGINT string)"
   assert.equal(await isBookingConflict(villaId, checkIn, checkOut, bookingId + 1000), true);
 });
 
+test("ids come back from the API as numbers, so ownership checks compare like with like", async () => {
+  // pg returns BIGINT as a string by default; `"5" === 5` is what made every
+  // guest cancellation a 403.
+  const villaId = await env.seedVilla();
+  const me = await env.api("/api/auth/me", { token: guest.token });
+  assert.equal(me.json.user.id, guest.id);
+
+  const created = await book(guest.token, villaId, daysFromNow(90), daysFromNow(92));
+  assert.equal(created.status, 201);
+  assert.equal(typeof created.json.booking.id, "number");
+  assert.equal(created.json.booking.guest_id, guest.id);
+
+  const mine = await env.api("/api/bookings/me", { token: guest.token });
+  const listed = mine.json.bookings.find((b) => b.id === created.json.booking.id);
+  assert.ok(listed, "the new booking is listed under the guest's own bookings by numeric id");
+});
+
+test("a BIGINT too large for a Number rejects the query and leaves the pool usable", async () => {
+  // The parser is registered globally in db.js, so this pool uses it too.
+  await assert.rejects(env.pool.query("SELECT 9007199254740993::bigint AS id"), RangeError);
+  const next = await env.pool.query("SELECT 42::bigint AS id");
+  assert.equal(next.rows[0].id, 42);
+});
+
 // ───────────── Known gaps. Remove `todo` when the PLAN task is done. ─────────────
 
 test("host-blocked dates reject a booking", { todo: "PLAN P1-3" }, async () => {

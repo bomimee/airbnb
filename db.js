@@ -1,9 +1,13 @@
 import pkg from "pg";
 import dotenv from "dotenv";
+import { parseBigintAsNumber } from "./lib/pgTypes.js";
 
 dotenv.config();
 
-const { Pool } = pkg;
+const { Pool, types } = pkg;
+
+// Ids are BIGINT; read them as Numbers so `booking.guest_id === req.user.id` works.
+types.setTypeParser(types.builtins.INT8, parseBigintAsNumber);
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
