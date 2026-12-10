@@ -1,6 +1,6 @@
 import pkg from "pg";
 import dotenv from "dotenv";
-import { parseBigintAsNumber } from "./lib/pgTypes.js";
+import { parseBigintAsNumber, parseDateAsString } from "./lib/pgTypes.js";
 
 dotenv.config();
 
@@ -8,6 +8,8 @@ const { Pool, types } = pkg;
 
 // Ids are BIGINT; read them as Numbers so `booking.guest_id === req.user.id` works.
 types.setTypeParser(types.builtins.INT8, parseBigintAsNumber);
+// Calendar dates (check-in, check-out, blocks) stay "YYYY-MM-DD" strings.
+types.setTypeParser(types.builtins.DATE, parseDateAsString);
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
@@ -233,7 +235,7 @@ export const getBlockedDatesByVillaId = async (villaId) => {
     `SELECT block_date FROM availability_blocks WHERE villa_id = $1 ORDER BY block_date`,
     [villaId],
   );
-  return result.rows.map((row) => row.block_date.toISOString().split("T")[0]);
+  return result.rows.map((row) => row.block_date);
 };
 
 export const getAllBlockedDates = async () => {
@@ -244,7 +246,7 @@ export const getAllBlockedDates = async () => {
   for (const row of result.rows) {
     const villaId = row.villa_id;
     blockedDates[villaId] = blockedDates[villaId] || [];
-    blockedDates[villaId].push(row.block_date.toISOString().split("T")[0]);
+    blockedDates[villaId].push(row.block_date);
   }
   return blockedDates;
 };

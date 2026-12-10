@@ -49,6 +49,7 @@ import {
   deleteVillaReview,
 } from "./db.js";
 import { requireJwtSecret } from "./lib/secrets.js";
+import { addDays, isDateString, nightsBetween, todayInVillaTz } from "./lib/dates.js";
 
 dotenv.config();
 
@@ -109,24 +110,23 @@ const calculateStayTotal = async (villaId, checkInDate, checkOutDate) => {
   const basePrice = Number(property.price_per_night) || 0;
   const pricing = await getDatePricingByVillaId(villaId);
 
-  const checkIn = new Date(`${checkInDate}T00:00:00`);
-  const checkOut = new Date(`${checkOutDate}T00:00:00`);
-  const nights = Math.max(
-    1,
-    Math.round((checkOut.getTime() - checkIn.getTime()) / (1000 * 60 * 60 * 24)),
-  );
+  const nights = nightsBetween(checkInDate, checkOutDate);
+  if (nights < 1) {
+    throw Object.assign(new Error("Check-out date must be after check-in date"), { status: 400 });
+  }
 
+  // Nights of [checkIn, checkOut). Walked one at a time, not collected into an
+  // array: there is no maximum stay yet (P1-5), so a far checkout date would
+  // otherwise allocate millions of strings.
   let nightlyTotal = 0;
-  for (let i = 0; i < nights; i++) {
-    const day = new Date(checkIn.getTime() + i * (1000 * 60 * 60 * 24));
-    const dayStr = day.toISOString().slice(0, 10);
+  for (let night = checkInDate; night < checkOutDate; night = addDays(night, 1)) {
     const rule = pricing.find(
-      (p) => dayStr >= p.start_date && dayStr <= p.end_date,
+      (p) => night >= p.start_date && night <= p.end_date,
     );
     nightlyTotal += rule ? Number(rule.price_per_night) : basePrice;
   }
 
-  const cleaningFee = nights > 0 ? CLEANING_FEE : 0;
+  const cleaningFee = CLEANING_FEE;
   const serviceTax = Math.round(nightlyTotal * TAX_RATE);
   return {
     nights,
@@ -138,31 +138,23 @@ const calculateStayTotal = async (villaId, checkInDate, checkOutDate) => {
 };
 
 const assertDatesValid = (checkInDate, checkOutDate) => {
-  const checkIn = new Date(`${checkInDate}T00:00:00`);
-  const checkOut = new Date(`${checkOutDate}T00:00:00`);
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  if (
-    !checkInDate ||
-    !checkOutDate ||
-    Number.isNaN(checkIn.getTime()) ||
-    Number.isNaN(checkOut.getTime())
-  ) {
+  if (!isDateString(checkInDate) || !isDateString(checkOutDate)) {
     throw Object.assign(new Error("Invalid dates"), { status: 400 });
   }
-  if (checkIn < today) {
+  // YYYY-MM-DD strings compare in date order. "Today" is the villa's (Bali).
+  if (checkInDate < todayInVillaTz()) {
     throw Object.assign(new Error("Check-in date cannot be in the past"), { status: 400 });
   }
-  if (checkOut <= checkIn) {
+  if (checkOutDate <= checkInDate) {
     throw Object.assign(new Error("Check-out date must be after check-in date"), { status: 400 });
   }
 };
 
 const computeRefundPolicy = (booking) => {
-  const checkIn = new Date(`${booking.check_in_date}T00:00:00`);
-  const daysUntil = Math.ceil(
-    (checkIn.getTime() - Date.now()) / (1000 * 60 * 60 * 24),
-  );
+  // Calendar days from today at the villa to check-in. Before P1-1 the DATE
+  // column arrived as a Date object, this came out NaN and every refund was 0
+  // (defect #7). Policy values and who cancels are P3-1.
+  const daysUntil = nightsBetween(todayInVillaTz(), booking.check_in_date);
   if (daysUntil > 7) {
     return { refundAmount: Number(booking.total_amount), refundRate: 1 };
   }
@@ -611,6 +603,12 @@ app.post("/api/blocked-dates", authenticate, async (req, res) => {
   const { villaId, date } = req.body;
   if (!villaId || !date) {
     return res.status(400).json({ error: "Missing villaId or date" });
+  }
+  // DATE columns are read back strictly as YYYY-MM-DD (lib/pgTypes.js), so a
+  // row like "0050-01-01" or "2031-07-08 BC" would make every read of the
+  // blocks fail. Refuse it on the way in.
+  if (!isDateString(date)) {
+    return res.status(400).json({ error: "date must be a YYYY-MM-DD calendar date" });
   }
 
   try {

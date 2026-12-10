@@ -27,6 +27,13 @@ import {
   Lock,
   Unlock,
 } from "lucide-react";
+import {
+  dayOfMonth,
+  firstOfMonth,
+  monthGrid,
+  monthParts,
+  todayInVillaTz,
+} from "../../lib/dates.js";
 
 const VILLA_IDS = ["sunrise", "sunset"];
 const VILLA_LABELS = { sunrise: "Sunrise Villa", sunset: "Sunset Villa" };
@@ -84,7 +91,8 @@ export default function AdminContent() {
   const galleryInputRef = useRef(null);
   const spaceInputRefs = useRef({});
 
-  const [calendarDate, setCalendarDate] = useState(new Date());
+  // First day of the month on display (YYYY-MM-DD), starting at the villa's month.
+  const [calendarMonth, setCalendarMonth] = useState(() => firstOfMonth(todayInVillaTz()));
   const [calendarMode, setCalendarMode] = useState("block");
   const [pricingRange, setPricingRange] = useState({ start: null, end: null });
   const [pricingDraft, setPricingDraft] = useState({ price: "", label: "" });
@@ -527,17 +535,17 @@ export default function AdminContent() {
         {/* Month Navigation */}
         <div className="flex align-center justify-between" style={{ marginBottom: "16px" }}>
           <button
-            onClick={() => setCalendarDate(new Date(calendarDate.getFullYear(), calendarDate.getMonth() - 1, 1))}
+            onClick={() => setCalendarMonth(firstOfMonth(calendarMonth, -1))}
             className="btn btn-secondary"
             style={{ padding: "4px 8px", borderRadius: "6px" }}
           >
             &larr;
           </button>
           <strong style={{ fontSize: "14.5px" }}>
-            {calendarDate.getFullYear()}년 {calendarDate.getMonth() + 1}월
+            {monthParts(calendarMonth).year}년 {monthParts(calendarMonth).month}월
           </strong>
           <button
-            onClick={() => setCalendarDate(new Date(calendarDate.getFullYear(), calendarDate.getMonth() + 1, 1))}
+            onClick={() => setCalendarMonth(firstOfMonth(calendarMonth, 1))}
             className="btn btn-secondary"
             style={{ padding: "4px 8px", borderRadius: "6px" }}
           >
@@ -565,43 +573,24 @@ export default function AdminContent() {
 
         {/* Days Grid */}
         {(() => {
-          const year = calendarDate.getFullYear();
-          const month = calendarDate.getMonth();
-          const firstDayIndex = new Date(year, month, 1).getDay();
-          const totalDays = new Date(year, month + 1, 0).getDate();
-          const prevMonthDays = new Date(year, month, 0).getDate();
-          const days = [];
-          for (let i = firstDayIndex - 1; i >= 0; i--) {
-            days.push({ date: new Date(year, month - 1, prevMonthDays - i), isCurrentMonth: false });
-          }
-          for (let i = 1; i <= totalDays; i++) {
-            days.push({ date: new Date(year, month, i), isCurrentMonth: true });
-          }
-          const remainingDays = 42 - days.length;
-          for (let i = 1; i <= remainingDays; i++) {
-            days.push({ date: new Date(year, month + 1, i), isCurrentMonth: false });
-          }
-
+          // Days are YYYY-MM-DD strings, which compare in date order.
+          const days = monthGrid(calendarMonth);
           const villaBlocks = blockedDates[activeVilla] || [];
           const villaPricing = datePricing[activeVilla] || [];
-          const today = new Date();
-          today.setHours(0, 0, 0, 0);
+          const today = todayInVillaTz();
 
-          const isDateBlocked = (d) => villaBlocks.includes(d.toISOString().split("T")[0]);
-          const getPricingForDate = (d) => {
-            const ds = d.toISOString().split("T")[0];
-            return villaPricing.find((p) => ds >= p.start_date && ds <= p.end_date);
-          };
-          const isInRange = (d) => {
+          const isDateBlocked = (ds) => villaBlocks.includes(ds);
+          const getPricingForDate = (ds) =>
+            villaPricing.find((p) => ds >= p.start_date && ds <= p.end_date);
+          const isInRange = (ds) => {
             if (!pricingRange.start || !pricingRange.end) return false;
-            const ds = d.toISOString().split("T")[0];
             return ds >= pricingRange.start && ds <= pricingRange.end;
           };
-          const isSelectedStart = (d) => pricingRange.start === d.toISOString().split("T")[0];
+          const isSelectedStart = (ds) => pricingRange.start === ds;
 
           const handleDayClick = (day) => {
-            const ds = day.date.toISOString().split("T")[0];
-            if (day.date < today) return;
+            const ds = day.date;
+            if (ds < today) return;
 
             if (calendarMode === "block") {
               toggleDateBlock(activeVilla, ds);
@@ -620,7 +609,7 @@ export default function AdminContent() {
 
           return (
             <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: "4px", textAlign: "center" }}>
-              {days.map((day, idx) => {
+              {days.map((day) => {
                 const blocked = isDateBlocked(day.date);
                 const pricing = getPricingForDate(day.date);
                 const inRange = isInRange(day.date);
@@ -651,7 +640,7 @@ export default function AdminContent() {
 
                 return (
                   <button
-                    key={idx}
+                    key={day.date}
                     onClick={() => handleDayClick(day)}
                     disabled={past}
                     style={{
@@ -671,7 +660,7 @@ export default function AdminContent() {
                       position: "relative",
                     }}
                   >
-                    <span>{day.date.getDate()}</span>
+                    <span>{dayOfMonth(day.date)}</span>
                     {pricing && day.isCurrentMonth && !blocked && (
                       <span style={{ fontSize: "9px", lineHeight: 1, marginTop: "1px" }}>
                         ${pricing.price_per_night}

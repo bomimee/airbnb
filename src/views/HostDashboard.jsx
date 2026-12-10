@@ -10,6 +10,7 @@ import {
   LayoutDashboard,
   Edit3,
 } from "lucide-react";
+import { dayOfMonth, firstOfMonth, monthGrid, monthParts } from "../../lib/dates.js";
 
 export default function HostDashboard() {
   const {
@@ -25,10 +26,10 @@ export default function HostDashboard() {
   const [activeTab, setActiveTab] = useState("dashboard");
   const [activeVillaTab, setActiveVillaTab] = useState("sunrise");
 
-  // Date blocker states
-  const [calendarDate, setCalendarDate] = useState(new Date(2026, 6, 1)); // July 2026 for consistency
-  const month = calendarDate.getMonth();
-  const year = calendarDate.getFullYear();
+  // Date blocker state: the first day of the month on display (YYYY-MM-DD).
+  // The hard-coded July 2026 start is removed in P1-6.
+  const [calendarMonth, setCalendarMonth] = useState("2026-07-01");
+  const { year, month: monthNumber } = monthParts(calendarMonth);
 
   if (!currentUser || !["host", "admin"].includes(currentUser.role)) {
     return (
@@ -98,65 +99,27 @@ export default function HostDashboard() {
   ];
   const weekdays = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
 
-  const getDaysInMonth = () => {
-    const firstDayIndex = new Date(year, month, 1).getDay();
-    const totalDays = new Date(year, month + 1, 0).getDate();
-    const days = [];
-
-    // Pad previous month
-    const prevMonthDays = new Date(year, month, 0).getDate();
-    for (let i = firstDayIndex - 1; i >= 0; i--) {
-      days.push({
-        date: new Date(year, month - 1, prevMonthDays - i),
-        isCurrentMonth: false,
-      });
-    }
-
-    // Current month days
-    for (let i = 1; i <= totalDays; i++) {
-      days.push({
-        date: new Date(year, month, i),
-        isCurrentMonth: true,
-      });
-    }
-
-    // Pad next month
-    const remainingDays = 42 - days.length;
-    for (let i = 1; i <= remainingDays; i++) {
-      days.push({
-        date: new Date(year, month + 1, i),
-        isCurrentMonth: false,
-      });
-    }
-
-    return days;
-  };
-
+  // Calendar days are YYYY-MM-DD strings (lib/dates.js).
   const handleDateClick = (day) => {
-    const dateString = day.date.toISOString().split("T")[0];
-    toggleDateBlock(activeVillaTab, dateString);
+    toggleDateBlock(activeVillaTab, day.date);
   };
 
   const isBlocked = (date) => {
-    const dateString = date.toISOString().split("T")[0];
     const villaBlocks = blockedDates[activeVillaTab] || [];
-    return villaBlocks.includes(dateString);
+    return villaBlocks.includes(date);
   };
 
-  const isBooked = (date) => {
-    const dateString = date.toISOString().split("T")[0];
-    const villaBookings = bookings.filter(
-      (b) => b.villaId === activeVillaTab && b.status === "Confirmed",
+  // A stay occupies [checkIn, checkOut).
+  const isBooked = (date) =>
+    bookings.some(
+      (b) =>
+        b.villaId === activeVillaTab &&
+        b.status === "Confirmed" &&
+        date >= b.checkIn &&
+        date < b.checkOut,
     );
 
-    return villaBookings.some((b) => {
-      const start = new Date(b.checkIn);
-      const end = new Date(b.checkOut);
-      return date >= start && date < end;
-    });
-  };
-
-  const days = getDaysInMonth();
+  const days = monthGrid(calendarMonth);
 
   return (
     <div
@@ -500,17 +463,17 @@ export default function HostDashboard() {
                 style={{ marginBottom: "16px" }}
               >
                 <button
-                  onClick={() => setCalendarDate(new Date(year, month - 1, 1))}
+                  onClick={() => setCalendarMonth(firstOfMonth(calendarMonth, -1))}
                   className="btn btn-secondary"
                   style={{ padding: "4px 8px", borderRadius: "6px" }}
                 >
                   &larr;
                 </button>
                 <strong style={{ fontSize: "14.5px" }}>
-                  {monthNames[month]} {year}
+                  {monthNames[monthNumber - 1]} {year}
                 </strong>
                 <button
-                  onClick={() => setCalendarDate(new Date(year, month + 1, 1))}
+                  onClick={() => setCalendarMonth(firstOfMonth(calendarMonth, 1))}
                   className="btn btn-secondary"
                   style={{ padding: "4px 8px", borderRadius: "6px" }}
                 >
@@ -545,7 +508,7 @@ export default function HostDashboard() {
                   textAlign: "center",
                 }}
               >
-                {days.map((day, idx) => {
+                {days.map((day) => {
                   const booked = isBooked(day.date);
                   const blocked = isBlocked(day.date);
 
@@ -568,7 +531,7 @@ export default function HostDashboard() {
 
                   return (
                     <button
-                      key={idx}
+                      key={day.date}
                       onClick={() => !booked && handleDateClick(day)}
                       disabled={booked}
                       style={{
@@ -593,7 +556,7 @@ export default function HostDashboard() {
                             : "Click to Block Date"
                       }
                     >
-                      {day.date.getDate()}
+                      {dayOfMonth(day.date)}
                     </button>
                   );
                 })}

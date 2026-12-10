@@ -1,6 +1,7 @@
 import React, { useContext, useState } from "react";
 import { AppContext } from "../context/AppContextStore";
 import { getCoverFromPhotos } from "../utils/villaHelpers";
+import { isDateString, todayInVillaTz } from "../../lib/dates.js";
 import {
   Calendar,
   Users,
@@ -46,22 +47,18 @@ export default function Home({ onOpenAuth }) {
     e.preventDefault();
     setSearchError("");
 
-    if (!checkIn || !checkOut) {
+    if (!isDateString(checkIn) || !isDateString(checkOut)) {
       setSearchError("Please select both Check-In and Check-Out dates.");
       return;
     }
 
-    const start = new Date(checkIn);
-    const end = new Date(checkOut);
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
-    if (start < today) {
+    // YYYY-MM-DD strings compare in date order. "Today" is the villa's date.
+    if (checkIn < todayInVillaTz()) {
       setSearchError("Check-in date cannot be in the past.");
       return;
     }
 
-    if (start >= end) {
+    if (checkIn >= checkOut) {
       setSearchError("Check-out date must be after check-in.");
       return;
     }

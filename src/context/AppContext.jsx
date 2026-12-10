@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { AppContext } from "./AppContextStore";
 import { mergeVillaConfigs } from "../utils/villaHelpers";
+import { eachNight, isDateString } from "../../lib/dates.js";
 
 const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL || "http://localhost:4000";
@@ -33,7 +34,13 @@ export const AppProvider = ({ children }) => {
 
   const [bookings, setBookings] = useState(() => {
     const stored = localStorage.getItem("sentilow_bookings");
-    return stored ? JSON.parse(stored) : [];
+    // Entries cached before P1-1 hold timestamps ("...T16:00:00.000Z"), which
+    // do not compare correctly with YYYY-MM-DD dates. The cache goes in P1-6.
+    return stored
+      ? JSON.parse(stored).filter(
+          (b) => isDateString(b.checkIn) && isDateString(b.checkOut),
+        )
+      : [];
   });
   const [blockedDates, setBlockedDates] = useState(() => {
     const stored = localStorage.getItem("sentilow_blocked_dates");
@@ -716,15 +723,14 @@ export const AppProvider = ({ children }) => {
     checkOut,
     excludeBookingId = null,
   ) => {
-    if (!checkIn || !checkOut) return false;
-    const start = new Date(checkIn);
-    const end = new Date(checkOut);
+    // Dates are YYYY-MM-DD strings, which compare in date order.
+    if (!isDateString(checkIn) || !isDateString(checkOut)) return false;
+    if (checkIn >= checkOut) return false;
 
-    if (start >= end) return false;
-
-    const dates = getDatesInRange(start, end);
     const villaBlocks = blockedDates[villaId] || [];
-    const hasBlockedDate = dates.some((d) => villaBlocks.includes(d));
+    const hasBlockedDate = eachNight(checkIn, checkOut).some((d) =>
+      villaBlocks.includes(d),
+    );
     if (hasBlockedDate) return false;
 
     const activeBookings = bookings.filter(
@@ -734,25 +740,10 @@ export const AppProvider = ({ children }) => {
         b.id !== excludeBookingId,
     );
 
-    for (const booking of activeBookings) {
-      const bStart = new Date(booking.checkIn);
-      const bEnd = new Date(booking.checkOut);
-      if (start < bEnd && end > bStart) {
-        return false;
-      }
-    }
-
-    return true;
-  };
-
-  const getDatesInRange = (startDate, endDate) => {
-    const date = new Date(startDate.getTime());
-    const dates = [];
-    while (date < endDate) {
-      dates.push(date.toISOString().split("T")[0]);
-      date.setDate(date.getDate() + 1);
-    }
-    return dates;
+    // Stays are [checkIn, checkOut): back-to-back stays do not overlap.
+    return !activeBookings.some(
+      (booking) => checkIn < booking.checkOut && checkOut > booking.checkIn,
+    );
   };
 
   const createBooking = async (bookingData) => {

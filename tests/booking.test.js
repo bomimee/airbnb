@@ -1,6 +1,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { startTestEnv, daysFromNow } from "./helpers/testEnv.js";
+import { addDays, todayInVillaTz } from "../lib/dates.js";
 
 let env;
 let guest;
@@ -133,6 +134,60 @@ test("the removed Stripe endpoints are gone and a forged payment event confirms 
   assert.equal(payments.rows.length, 0);
 });
 
+test("booking dates come back as plain YYYY-MM-DD strings", async () => {
+  // pg used to hand DATE columns over as local-midnight Dates, which JSON turned
+  // into "...T16:00:00.000Z" of the previous day in Bali (defect #12).
+  const villaId = await env.seedVilla();
+  const checkIn = daysFromNow(110);
+  const checkOut = daysFromNow(112);
+  const res = await book(guest.token, villaId, checkIn, checkOut);
+  assert.equal(res.json.booking.check_in_date, checkIn);
+  assert.equal(res.json.booking.check_out_date, checkOut);
+
+  const mine = await env.api("/api/bookings/me", { token: guest.token });
+  const listed = mine.json.bookings.find((b) => b.id === res.json.booking.id);
+  assert.equal(listed.check_in_date, checkIn);
+  assert.equal(listed.check_out_date, checkOut);
+
+  const all = await env.api("/api/bookings", { token: host.token });
+  const hostView = all.json.bookings.find((b) => b.id === res.json.booking.id);
+  assert.equal(hostView.check_in_date, checkIn);
+});
+
+test("a date the host blocks comes back as the same date", async () => {
+  // Blocks were read back with toISOString(), one day early east of UTC.
+  const villaId = await env.seedVilla();
+  const day = daysFromNow(115);
+  const res = await env.api("/api/blocked-dates", { token: host.token, body: { villaId, date: day } });
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.json.blockedDates[villaId], [day]);
+  const list = await env.api("/api/blocked-dates", { token: host.token });
+  assert.deepEqual(list.json.blockedDates[villaId], [day]);
+});
+
+test("a blocked date that is not a plain YYYY-MM-DD is refused and cannot break the block list", async () => {
+  // DATE values are read back strictly, so one stored "0050-01-01" would make
+  // every later read of the blocks fail with a 500.
+  const villaId = await env.seedVilla();
+  for (const date of ["0050-01-01", "10000-01-01", "2031-07-08 BC", "2031-02-30", "today", "20310708"]) {
+    const res = await env.api("/api/blocked-dates", { token: host.token, body: { villaId, date } });
+    assert.equal(res.status, 400, date);
+  }
+  const list = await env.api("/api/blocked-dates", { token: host.token });
+  assert.equal(list.status, 200);
+  assert.equal(list.json.blockedDates[villaId], undefined);
+});
+
+test("'today' for check-in is the villa's date, and dates must be real YYYY-MM-DD", async () => {
+  const villaId = await env.seedVilla();
+  const today = todayInVillaTz();
+  assert.equal((await book(guest.token, villaId, today, addDays(today, 1))).status, 201);
+  assert.equal((await book(guest.token, villaId, addDays(today, -1), addDays(today, 3))).status, 400);
+  // JS Date rolls 02-30 over to March; PostgreSQL rejects it (used to be a 500).
+  assert.equal((await book(guest.token, villaId, "2031-02-30", "2031-03-03")).status, 400);
+  assert.equal((await book(guest.token, villaId, "2031-7-8", "2031-07-10")).status, 400);
+});
+
 // ───────────── Known gaps. Remove `todo` when the PLAN task is done. ─────────────
 
 test("host-blocked dates reject a booking", { todo: "PLAN P1-3" }, async () => {
@@ -177,11 +232,4 @@ test("guest count above villa capacity is rejected", { todo: "PLAN P1-5" }, asyn
   const villaId = await env.seedVilla({ capacity: 4 });
   const res = await book(guest.token, villaId, daysFromNow(100), daysFromNow(102), 9);
   assert.equal(res.status, 400);
-});
-
-test("booking dates come back as plain YYYY-MM-DD strings", { todo: "PLAN P1-1" }, async () => {
-  const villaId = await env.seedVilla();
-  const checkIn = daysFromNow(110);
-  const res = await book(guest.token, villaId, checkIn, daysFromNow(112));
-  assert.equal(res.json.booking.check_in_date, checkIn);
 });

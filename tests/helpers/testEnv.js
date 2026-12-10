@@ -13,6 +13,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import EmbeddedPostgres from "embedded-postgres";
 import pkg from "pg";
+import { addDays, todayInVillaTz } from "../../lib/dates.js";
 
 const getFreePort = () =>
   new Promise((resolve, reject) => {
@@ -145,9 +146,7 @@ export const startTestEnv = async () => {
   return { api, pool, baseUrl, createUser, seedVilla, seedBooking, stop };
 };
 
-// YYYY-MM-DD for "today + n days", computed in UTC to stay timezone-neutral.
-export const daysFromNow = (n) => {
-  const d = new Date();
-  d.setUTCDate(d.getUTCDate() + n);
-  return d.toISOString().slice(0, 10);
-};
+// YYYY-MM-DD for "today + n days", where today is the villa's date (Bali), the
+// same "today" the server uses. The UTC date is a day behind it from 00:00 to
+// 08:00 Bali time, which would shift boundary tests (e.g. "7 days before").
+export const daysFromNow = (n) => addDays(todayInVillaTz(), n);
