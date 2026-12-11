@@ -243,21 +243,46 @@ export const getTakenRanges = async (villaId, from, to, db = pool, { openHoldsOf
   return result.rows;
 };
 
-// Host blocks as the nights they cover, per villa: { villaId: ["YYYY-MM-DD", ...] }.
-// Blocks may overlap; each night is listed once.
+// Blocks as the nights they cover, per villa. Blocks may overlap; each night
+// is listed once.
+//   blockedDates:  the host's own blocks, { villaId: ["YYYY-MM-DD", ...] }
+//   importedDates: nights imported from other channels (PLAN P1-7), with the
+//                  channel names, { villaId: { "YYYY-MM-DD": "Airbnb" } }
 export const getAllBlockedDates = async () => {
   const result = await pool.query(
-    `SELECT villa_id, start_date, end_date FROM availability_blocks ORDER BY villa_id, start_date`,
+    `SELECT b.villa_id, b.start_date, b.end_date, b.source, c.name AS channel
+       FROM availability_blocks b
+       LEFT JOIN external_calendars c ON b.source = 'ical:' || c.id
+      ORDER BY b.villa_id, b.source, b.start_date`,
   );
-  const nightsByVilla = new Map();
+  // Overlapping ranges of one villa and source are merged first, so a feed of
+  // many overlapping long stays is not expanded night by night once per stay.
+  const ranges = [];
   for (const row of result.rows) {
-    if (!nightsByVilla.has(row.villa_id)) nightsByVilla.set(row.villa_id, new Set());
-    const nights = nightsByVilla.get(row.villa_id);
-    for (const night of eachNight(row.start_date, row.end_date)) nights.add(night);
+    const last = ranges.at(-1);
+    if (last && last.villa_id === row.villa_id && last.source === row.source && row.start_date <= last.end_date) {
+      if (row.end_date > last.end_date) last.end_date = row.end_date;
+    } else {
+      ranges.push({ ...row });
+    }
   }
   const blockedDates = {};
-  for (const [villaId, nights] of nightsByVilla) blockedDates[villaId] = [...nights].sort();
-  return blockedDates;
+  const importedDates = {};
+  for (const row of ranges) {
+    for (const night of eachNight(row.start_date, row.end_date)) {
+      if (row.source === "manual") {
+        (blockedDates[row.villa_id] ??= new Set()).add(night);
+      } else {
+        const channels = ((importedDates[row.villa_id] ??= {})[night] ??= new Set());
+        channels.add(row.channel ?? "another channel");
+      }
+    }
+  }
+  for (const villaId of Object.keys(blockedDates)) blockedDates[villaId] = [...blockedDates[villaId]].sort();
+  for (const nights of Object.values(importedDates)) {
+    for (const night of Object.keys(nights)) nights[night] = [...nights[night]].sort().join(", ");
+  }
+  return { blockedDates, importedDates };
 };
 
 // Blocks the nights [startDate, endDate) unless an active booking (a confirmed
@@ -276,27 +301,252 @@ export const createBlockUnlessBooked = ({ villaId, startDate, endDate, reason = 
     return result.rows[0];
   });
 
-// Frees the nights [from, to). A block reaching outside the range keeps its
-// nights there: it is replaced by the pieces before `from` and from `to` on,
-// with the same reason. Under the villa lock: two unblocks cutting the same
-// block at once would otherwise lose one (the second DELETE skips the row the
-// first replaced and cannot see the new pieces). P1-7: this removes blocks of
-// every source and copies only these columns; imported blocks need their own rule.
+// Frees the host's own blocks on the nights [from, to). A block reaching
+// outside the range keeps its nights there: it is replaced by the pieces
+// before `from` and from `to` on, with the same reason and source. Under the
+// villa lock: two unblocks cutting the same block at once would otherwise lose
+// one (the second DELETE skips the row the first replaced and cannot see the
+// new pieces).
+// Blocks imported from other channels stay (#40): they are bookings made
+// there, and the next sync removes them once the channel drops them.
+// Returns { importedKept: true } when such a block still covers one of the nights.
 export const unblockNights = (villaId, from, to) =>
-  withLocks([villaLock(villaId)], (client) =>
-    client.query(
+  withLocks([villaLock(villaId)], async (client) => {
+    await client.query(
       `WITH removed AS (
          DELETE FROM availability_blocks
-          WHERE villa_id = $1 AND start_date < $3 AND end_date > $2
-         RETURNING villa_id, start_date, end_date, reason, created_at
+          WHERE villa_id = $1 AND source = 'manual' AND start_date < $3 AND end_date > $2
+         RETURNING villa_id, start_date, end_date, reason, created_at, source, external_uid
        )
-       INSERT INTO availability_blocks (villa_id, start_date, end_date, reason, created_at)
-       SELECT villa_id, start_date, $2::date, reason, created_at FROM removed WHERE start_date < $2::date
+       INSERT INTO availability_blocks (villa_id, start_date, end_date, reason, created_at, source, external_uid)
+       SELECT villa_id, start_date, $2::date, reason, created_at, source, external_uid FROM removed WHERE start_date < $2::date
        UNION ALL
-       SELECT villa_id, $3::date, end_date, reason, created_at FROM removed WHERE end_date > $3::date`,
+       SELECT villa_id, $3::date, end_date, reason, created_at, source, external_uid FROM removed WHERE end_date > $3::date`,
       [villaId, from, to],
-    ),
+    );
+    const imported = await client.query(
+      `SELECT 1 FROM availability_blocks
+        WHERE villa_id = $1 AND source <> 'manual' AND start_date < $3 AND end_date > $2
+        LIMIT 1`,
+      [villaId, from, to],
+    );
+    return { importedKept: imported.rowCount > 0 };
+  });
+
+// ───────────── Channel calendars, iCal (PLAN P1-7) ─────────────
+
+export const MAX_CALENDARS_PER_VILLA = 10;
+
+// availability_blocks.source of the blocks imported from one calendar.
+const sourceOfCalendar = (calendarId) => `ical:${calendarId}`;
+
+// The token in the villa's export URL. `newToken` is stored first if the villa
+// has none yet.
+export const ensureIcalExportToken = async (villaId, newToken) => {
+  await pool.query(
+    `INSERT INTO ical_exports (villa_id, token) VALUES ($1, $2) ON CONFLICT (villa_id) DO NOTHING`,
+    [villaId, newToken],
   );
+  return getIcalExportToken(villaId);
+};
+
+export const getIcalExportToken = async (villaId) => {
+  const result = await pool.query("SELECT token FROM ical_exports WHERE villa_id = $1", [villaId]);
+  return result.rows[0]?.token ?? null;
+};
+
+// The old URL stops working at once.
+export const replaceIcalExportToken = async (villaId, newToken) => {
+  const result = await pool.query(
+    `INSERT INTO ical_exports (villa_id, token) VALUES ($1, $2)
+     ON CONFLICT (villa_id) DO UPDATE SET token = EXCLUDED.token, updated_at = NOW()
+     RETURNING token`,
+    [villaId, newToken],
+  );
+  return result.rows[0].token;
+};
+
+// What the villa's own feed shows: confirmed stays and the host's own blocks
+// that end after `today`. Pending holds are left out, and so are blocks
+// imported from other channels (each channel has its own bookings already,
+// and sending them back would echo them). Only kinds, ids and dates.
+export const getExportRanges = async (villaId, today) => {
+  const result = await pool.query(
+    `SELECT 'booking' AS kind, id, check_in_date AS start_date, check_out_date AS end_date
+       FROM bookings
+      WHERE villa_id = $1 AND booking_status = 'confirmed' AND check_out_date > $2
+     UNION ALL
+     SELECT 'block', id, start_date, end_date
+       FROM availability_blocks
+      WHERE villa_id = $1 AND source = 'manual' AND end_date > $2
+     ORDER BY start_date, kind, id`,
+    [villaId, today],
+  );
+  return result.rows;
+};
+
+const CALENDAR_COLUMNS = `c.id, c.villa_id, c.name, c.url, c.last_synced_at, c.last_error, c.created_at,
+  (SELECT COUNT(*)::int FROM availability_blocks b
+    WHERE b.villa_id = c.villa_id AND b.source = 'ical:' || c.id) AS imported_stays`;
+
+export const listExternalCalendars = async (villaId) => {
+  const result = await pool.query(
+    `SELECT ${CALENDAR_COLUMNS} FROM external_calendars c WHERE c.villa_id = $1 ORDER BY c.created_at, c.id`,
+    [villaId],
+  );
+  return result.rows;
+};
+
+export const listAllExternalCalendars = async () => {
+  const result = await pool.query(`SELECT ${CALENDAR_COLUMNS} FROM external_calendars c ORDER BY c.id`);
+  return result.rows;
+};
+
+export const getExternalCalendar = async (villaId, calendarId) => {
+  const result = await pool.query(
+    `SELECT ${CALENDAR_COLUMNS} FROM external_calendars c WHERE c.villa_id = $1 AND c.id = $2`,
+    [villaId, calendarId],
+  );
+  return result.rows[0] ?? null;
+};
+
+// 409 past MAX_CALENDARS_PER_VILLA or for a URL the villa already has.
+export const createExternalCalendar = ({ villaId, name, url }) =>
+  withLocks([villaLock(villaId)], async (client) => {
+    const count = await client.query("SELECT COUNT(*)::int AS n FROM external_calendars WHERE villa_id = $1", [villaId]);
+    if (count.rows[0].n >= MAX_CALENDARS_PER_VILLA) {
+      throw conflict(`A villa can have at most ${MAX_CALENDARS_PER_VILLA} channel calendars`);
+    }
+    try {
+      const result = await client.query(
+        `INSERT INTO external_calendars (villa_id, name, url) VALUES ($1, $2, $3) RETURNING id`,
+        [villaId, name, url],
+      );
+      return result.rows[0].id;
+    } catch (error) {
+      if (error.code === "23505") throw conflict("This calendar address is already added");
+      throw error;
+    }
+  });
+
+// Removes the calendar and the nights imported from it (they open again,
+// unless something else holds them). Null when the villa has no such calendar.
+export const deleteExternalCalendar = (villaId, calendarId) =>
+  withLocks([villaLock(villaId)], async (client) => {
+    const removed = await client.query(
+      "DELETE FROM external_calendars WHERE villa_id = $1 AND id = $2 RETURNING id",
+      [villaId, calendarId],
+    );
+    if (removed.rowCount === 0) return null;
+    const blocks = await client.query(
+      "DELETE FROM availability_blocks WHERE villa_id = $1 AND source = $2",
+      [villaId, sourceOfCalendar(calendarId)],
+    );
+    return { removedStays: blocks.rowCount };
+  });
+
+// The database clock. A sync takes it before fetching, and stores it as
+// last_synced_at, so a sync that fetched earlier never overwrites a later one.
+export const databaseNow = async () => (await pool.query("SELECT clock_timestamp() AS now")).rows[0].now;
+
+// Not over a sync that fetched later and succeeded.
+export const recordCalendarSyncError = (calendarId, message, fetchedAt) =>
+  pool.query(
+    `UPDATE external_calendars SET last_error = $2
+      WHERE id = $1 AND (last_synced_at IS NULL OR last_synced_at <= $3)`,
+    [calendarId, message, fetchedAt],
+  );
+
+// Makes the calendar's imported blocks exactly `stays` ([{ uid, start, end }]),
+// under the villa lock that booking creation and host blocks take:
+//   - its blocks no longer in the feed are deleted (only this calendar's);
+//   - new ones are inserted, unchanged ones stay as they are;
+//   - pending holds on those nights whose payment has not started are
+//     cancelled: the nights are sold on the other channel, and a guest who paid
+//     now would be double booked. A hold whose capture is in progress and a
+//     confirmed booking are never cancelled here: they show up for the host as
+//     conflicts (getImportConflicts);
+//   - last_synced_at becomes fetchedAt and last_error is cleared.
+// Returns null and changes nothing when the calendar is gone or a sync that
+// fetched later was applied first. A feed with no stays at all, while this
+// calendar still blocks nights after `today`, changes nothing either unless
+// `releaseAll`: it returns { held: n } (n such blocks). A channel that answers
+// with an empty calendar by mistake would otherwise open every night it sold.
+export const applyCalendarImport = ({ villaId, calendarId, stays, fetchedAt, today, releaseAll = false }) =>
+  withLocks([villaLock(villaId)], async (client) => {
+    const calendar = await client.query(
+      `SELECT id FROM external_calendars
+        WHERE id = $1 AND villa_id = $2 AND (last_synced_at IS NULL OR last_synced_at <= $3)
+        FOR UPDATE`,
+      [calendarId, villaId, fetchedAt],
+    );
+    if (calendar.rowCount === 0) return null;
+    const source = sourceOfCalendar(calendarId);
+    if (stays.length === 0 && !releaseAll) {
+      const current = await client.query(
+        "SELECT COUNT(*)::int AS n FROM availability_blocks WHERE villa_id = $1 AND source = $2 AND end_date > $3",
+        [villaId, source, today],
+      );
+      if (current.rows[0].n > 0) return { held: current.rows[0].n };
+    }
+    await cancelHoldsThatLapsed(client, villaId);
+
+    const feed = [villaId, source, stays.map((s) => s.uid), stays.map((s) => s.start), stays.map((s) => s.end)];
+    const removed = await client.query(
+      `DELETE FROM availability_blocks b
+        WHERE b.villa_id = $1 AND b.source = $2
+          AND NOT EXISTS (
+            SELECT 1 FROM unnest($3::text[], $4::date[], $5::date[]) AS s(uid, start_date, end_date)
+             WHERE s.uid = b.external_uid AND s.start_date = b.start_date AND s.end_date = b.end_date)`,
+      feed,
+    );
+    const added = await client.query(
+      `INSERT INTO availability_blocks (villa_id, start_date, end_date, source, external_uid)
+       SELECT $1, s.start_date, s.end_date, $2, s.uid
+         FROM unnest($3::text[], $4::date[], $5::date[]) AS s(uid, start_date, end_date)
+        WHERE NOT EXISTS (
+          SELECT 1 FROM availability_blocks b
+           WHERE b.villa_id = $1 AND b.source = $2 AND b.external_uid = s.uid
+             AND b.start_date = s.start_date AND b.end_date = s.end_date)`,
+      feed,
+    );
+    const holds = await client.query(
+      `UPDATE bookings SET booking_status = 'cancelled', updated_at = NOW()
+        WHERE villa_id = $1 AND booking_status = 'pending' AND NOT ${CAPTURE_IN_PROGRESS}
+          AND EXISTS (
+            SELECT 1 FROM availability_blocks b
+             WHERE b.villa_id = $1 AND b.source = $2
+               AND b.start_date < bookings.check_out_date AND b.end_date > bookings.check_in_date)`,
+      [villaId, source],
+    );
+    await client.query(
+      "UPDATE external_calendars SET last_synced_at = $2, last_error = NULL WHERE id = $1",
+      [calendarId, fetchedAt],
+    );
+    return { stays: stays.length, added: added.rowCount, removed: removed.rowCount, holdsCancelled: holds.rowCount };
+  });
+
+// Direct bookings (confirmed, or a hold whose payment is in progress) that
+// share nights with a booking imported from another channel: a double booking
+// for the host to resolve. Nothing is cancelled for it automatically. For the
+// host only: it carries booking numbers. Stays that ended by `today` are left out.
+export const getImportConflicts = async (today) => {
+  const result = await pool.query(
+    `SELECT bk.id AS booking_id, bk.booking_number, bk.villa_id, bk.booking_status,
+            bk.check_in_date, bk.check_out_date, c.id AS calendar_id, c.name AS channel,
+            GREATEST(bk.check_in_date, b.start_date) AS start_date,
+            LEAST(bk.check_out_date, b.end_date) AS end_date
+       FROM availability_blocks b
+       JOIN external_calendars c ON b.source = 'ical:' || c.id
+       JOIN bookings bk ON bk.villa_id = b.villa_id
+            AND bk.check_in_date < b.end_date AND bk.check_out_date > b.start_date
+      WHERE ${ACTIVE_BOOKING} -- bookings' columns: the other two tables have none of these names
+        AND bk.check_out_date > $1
+      ORDER BY bk.check_in_date, bk.id, c.id, start_date`,
+    [today],
+  );
+  return result.rows;
+};
 
 // hold_seconds_left comes from the database clock, so the checkout's countdown
 // does not depend on the guest's clock.
@@ -394,14 +644,19 @@ export const withTransaction = (work) => withLocks([], work);
 // other holds take. The booking row is locked too, so the guest's own cancel
 // (which takes no advisory lock, #42) waits as well. booking.hold_live: still
 // pending and its hold ahead by the clock now, not when the transaction began
-// (it may have waited for the locks). Throws if the booking does not exist.
+// (it may have waited for the locks). booking.nights_blocked: a block covers
+// one of its nights, e.g. a booking imported from another channel after the
+// hold was made (P1-7). Throws if the booking does not exist.
 export const withBookingLocked = async (bookingId, work) => {
   const owner = await pool.query("SELECT guest_id, villa_id FROM bookings WHERE id = $1", [bookingId]);
   if (owner.rowCount === 0) throw new Error(`Booking ${bookingId} not found`);
   const { guest_id: guestId, villa_id: villaId } = owner.rows[0];
   return withLocks([guestLock(guestId), villaLock(villaId)], async (client) => {
     const result = await client.query(
-      `SELECT *, (booking_status = 'pending' AND hold_expires_at > clock_timestamp()) AS hold_live
+      `SELECT *, (booking_status = 'pending' AND hold_expires_at > clock_timestamp()) AS hold_live,
+              EXISTS (SELECT 1 FROM availability_blocks ab
+                       WHERE ab.villa_id = bookings.villa_id
+                         AND ab.start_date < bookings.check_out_date AND ab.end_date > bookings.check_in_date) AS nights_blocked
          FROM bookings WHERE id = $1 FOR UPDATE`,
       [bookingId],
     );

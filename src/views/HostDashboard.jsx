@@ -1,6 +1,7 @@
 import React, { useContext, useState } from "react";
 import { AppContext } from "../context/AppContextStore";
 import AdminContent from "./AdminContent";
+import ChannelCalendars, { ChannelConflictBanner } from "../components/ChannelCalendars";
 import {
   TrendingUp,
   DollarSign,
@@ -18,6 +19,7 @@ export default function HostDashboard() {
     bookings,
     bookingsStatus,
     blockedDates,
+    importedDates,
     blockedDatesLoading,
     blockedDatesError,
     toggleDateBlock,
@@ -109,6 +111,12 @@ export default function HostDashboard() {
     const villaBlocks = blockedDates[activeVillaTab] || [];
     return villaBlocks.includes(date);
   };
+
+  // The channel names of a night imported from other channels' calendars
+  // (PLAN P1-7), or undefined. Those are bookings there: not unblockable here.
+  const importedFrom = (date) => (importedDates[activeVillaTab] || {})[date];
+
+  const villaNames = { sunrise: "Sunrise Villa", sunset: "Sunset Villa" };
 
   // A stay occupies [checkIn, checkOut).
   const isBooked = (date) =>
@@ -202,6 +210,8 @@ export default function HostDashboard() {
         <AdminContent />
       ) : (
         <>
+          <ChannelConflictBanner villaNames={villaNames} />
+
           {/* Analytics Grid */}
           <div
             className="grid grid-cols-3 gap-3"
@@ -512,6 +522,9 @@ export default function HostDashboard() {
                 {days.map((day) => {
                   const booked = isBooked(day.date);
                   const blocked = isBlocked(day.date);
+                  const channel = importedFrom(day.date);
+                  // A night only another channel holds cannot be changed here.
+                  const locked = booked || (channel && !blocked);
 
                   let bg = "transparent";
                   let color = "var(--neutral-dark)";
@@ -525,6 +538,10 @@ export default function HostDashboard() {
                     bg = "rgba(231, 111, 81, 0.15)";
                     color = "var(--accent)";
                     border = "1px solid var(--accent)";
+                  } else if (channel) {
+                    bg = "rgba(37, 99, 235, 0.12)";
+                    color = "#1D4ED8";
+                    border = "1px dashed #2563EB";
                   } else if (blocked) {
                     bg = "var(--primary)";
                     color = "var(--neutral-white)";
@@ -533,8 +550,8 @@ export default function HostDashboard() {
                   return (
                     <button
                       key={day.date}
-                      onClick={() => !booked && handleDateClick(day)}
-                      disabled={booked}
+                      onClick={() => !locked && handleDateClick(day)}
+                      disabled={locked}
                       style={{
                         height: "36px",
                         display: "flex",
@@ -545,13 +562,17 @@ export default function HostDashboard() {
                         border: border,
                         borderRadius: "var(--border-radius-sm)",
                         fontSize: "13px",
-                        cursor: booked ? "not-allowed" : "pointer",
+                        cursor: locked ? "not-allowed" : "pointer",
                         transition: "all 0.15s ease",
                       }}
                       className={`host-calendar-day ${booked ? "booked" : "avail"}`}
                       title={
                         booked
                           ? "Booked by Guest"
+                          : channel
+                            ? blocked
+                              ? `Booked on ${channel}, also blocked by you (click to remove your block)`
+                              : `Booked on ${channel} (imported; cancel it on that channel)`
                           : blocked
                             ? "Blocked for Maintenance (Click to Unblock)"
                             : "Click to Block Date"
@@ -598,6 +619,18 @@ export default function HostDashboard() {
                     }}
                   />{" "}
                   Guest Booked
+                </span>
+                <span className="flex align-center gap-1">
+                  <span
+                    style={{
+                      width: "10px",
+                      height: "10px",
+                      backgroundColor: "rgba(37, 99, 235, 0.12)",
+                      border: "1px dashed #2563EB",
+                      borderRadius: "2px",
+                    }}
+                  />{" "}
+                  Other Channel
                 </span>
                 <span className="flex align-center gap-1">
                   <span
@@ -777,6 +810,8 @@ export default function HostDashboard() {
               </div>
             </div>
           </div>
+
+          <ChannelCalendars villaId={activeVillaTab} villaName={villaNames[activeVillaTab] || activeVillaTab} />
         </>
       )}
     </div>

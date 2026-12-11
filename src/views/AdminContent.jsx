@@ -69,6 +69,7 @@ export default function AdminContent() {
     createPropertySection,
     removePropertySection,
     blockedDates,
+    importedDates,
     blockedDatesError,
     toggleDateBlock,
     datePricing,
@@ -594,6 +595,8 @@ export default function AdminContent() {
           // Days are YYYY-MM-DD strings, which compare in date order.
           const days = monthGrid(calendarMonth);
           const villaBlocks = blockedDates[activeVilla] || [];
+          // Nights booked on other channels (PLAN P1-7): not unblockable here.
+          const villaImported = importedDates[activeVilla] || {};
           const villaPricing = datePricing[activeVilla] || [];
           const today = todayInVillaTz();
 
@@ -611,6 +614,7 @@ export default function AdminContent() {
             if (ds < today) return;
 
             if (calendarMode === "block") {
+              if (villaImported[ds] && !isDateBlocked(ds)) return;
               toggleDateBlock(activeVilla, ds);
             } else {
               if (!pricingRange.start || (pricingRange.start && pricingRange.end)) {
@@ -629,6 +633,7 @@ export default function AdminContent() {
             <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: "4px", textAlign: "center" }}>
               {days.map((day) => {
                 const blocked = isDateBlocked(day.date);
+                const channel = villaImported[day.date];
                 const pricing = getPricingForDate(day.date);
                 const inRange = isInRange(day.date);
                 const selStart = isSelectedStart(day.date);
@@ -643,6 +648,9 @@ export default function AdminContent() {
                 } else if (blocked) {
                   bg = "var(--primary)";
                   color = "#fff";
+                } else if (channel) {
+                  bg = "rgba(37, 99, 235, 0.08)";
+                  color = "#1D4ED8";
                 } else if (selStart) {
                   bg = "var(--secondary)";
                   color = "#fff";
@@ -661,6 +669,7 @@ export default function AdminContent() {
                     key={day.date}
                     onClick={() => handleDayClick(day)}
                     disabled={past}
+                    title={channel ? `Booked on ${channel} (imported; cancel it on that channel)` : undefined}
                     style={{
                       height: "44px",
                       display: "flex",
@@ -669,7 +678,11 @@ export default function AdminContent() {
                       justifyContent: "center",
                       backgroundColor: bg,
                       color: color,
-                      border: selStart ? "2px solid var(--secondary)" : "1px solid transparent",
+                      border: selStart
+                        ? "2px solid var(--secondary)"
+                        : channel && !blocked && day.isCurrentMonth
+                          ? "1px dashed #2563EB"
+                          : "1px solid transparent",
                       borderRadius: "var(--border-radius-sm)",
                       fontSize: "13px",
                       fontWeight,

@@ -61,6 +61,9 @@ export const AppProvider = ({ children }) => {
   // tell "no bookings" from "not loaded".
   const [bookingsStatus, setBookingsStatus] = useState("idle");
   const [blockedDates, setBlockedDates] = useState({});
+  // Nights imported from other channels' calendars (PLAN P1-7), with the
+  // channel names: { villaId: { "YYYY-MM-DD": "Airbnb" } }. Not the host's to unblock.
+  const [importedDates, setImportedDates] = useState({});
   const [blockedDatesLoading, setBlockedDatesLoading] = useState(false);
   const [blockedDatesError, setBlockedDatesError] = useState(null);
   const blockUpdateInFlight = useRef(false);
@@ -200,6 +203,7 @@ export const AppProvider = ({ children }) => {
       const payload = await response.json();
       if (payload.blockedDates) {
         setBlockedDates(payload.blockedDates);
+        setImportedDates(payload.importedDates || {});
       }
     } catch (error) {
       setBlockedDatesError(`Failed to load blocked dates: ${error.message}`);
@@ -910,9 +914,14 @@ export const AppProvider = ({ children }) => {
             },
             body: JSON.stringify(range),
           });
+      const payload = await response.json().catch(() => ({}));
       if (!response.ok) {
-        const payload = await response.json().catch(() => ({}));
         throw new Error(payload.error || `HTTP ${response.status}`);
+      }
+      if (payload.importedKept) {
+        setBlockedDatesError(
+          `${dateString} stays blocked: it is booked on another channel. Cancel it there; the next sync frees it here.`,
+        );
       }
     } catch (error) {
       setBlockedDatesError(`Could not update ${dateString}: ${error.message}`);
@@ -925,10 +934,16 @@ export const AppProvider = ({ children }) => {
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const payload = await response.json();
       setBlockedDates(payload.blockedDates || {});
+      setImportedDates(payload.importedDates || {});
     } catch (error) {
       setBlockedDatesError(`Saved, but failed to reload blocked dates: ${error.message}`);
     }
   };
+
+  // After a channel calendar is added, synced or removed (HostDashboard).
+  const reloadBlockedDates = useCallback(async () => {
+    if (authToken) await fetchBlockedDates(authToken);
+  }, [authToken, fetchBlockedDates]);
 
   const fetchReviews = useCallback(async (villaId) => {
     try {
@@ -1061,7 +1076,10 @@ export const AppProvider = ({ children }) => {
         logout,
         bookings,
         bookingsStatus,
+        apiBaseUrl: API_BASE_URL,
         blockedDates,
+        importedDates,
+        reloadBlockedDates,
         blockedDatesLoading,
         blockedDatesError,
         toggleDateBlock,

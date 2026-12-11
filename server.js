@@ -1,4 +1,5 @@
 import path from "node:path";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import express from "express";
 import cors from "cors";
@@ -49,6 +50,16 @@ import {
   getSchemaStatus,
   getBookingForPayment,
   hasSucceededPayment,
+  ensureIcalExportToken,
+  getIcalExportToken,
+  replaceIcalExportToken,
+  getExportRanges,
+  listExternalCalendars,
+  listAllExternalCalendars,
+  getExternalCalendar,
+  createExternalCalendar,
+  deleteExternalCalendar,
+  getImportConflicts,
 } from "./db.js";
 import { requireJwtSecret } from "./lib/secrets.js";
 import { describeSchemaProblems } from "./lib/migrations.js";
@@ -58,13 +69,19 @@ import { nightlyRate } from "./lib/pricing.js";
 import { bookingWindowEnd, stayRuleError, stayRulesOf } from "./lib/stayRules.js";
 import { paypalAdapterFromEnv, PaymentProviderError } from "./lib/payments/paypal.js";
 import { captureOrderForBooking, createOrderForBooking, handleWebhookEvent, retryUnsentRefunds } from "./lib/payments/checkout.js";
+import { buildCalendar, exportUid, icalTimestamp } from "./lib/ical.js";
+import { checkFeedUrl, FeedError } from "./lib/icalFetch.js";
+import { EMPTY_FEED_HELD, startCalendarSyncSchedule, SYNC_INTERVAL_MINUTES, syncExternalCalendar } from "./lib/channelSync.js";
 import {
   availabilityQuerySchema,
   blockRequestSchema,
   bookingParamSchema,
   bookingRequestSchema,
+  calendarParamSchema,
   calendarQuerySchema,
+  calendarSyncSchema,
   checkInput,
+  externalCalendarSchema,
   MAX_STAY_NIGHTS,
   paypalCaptureSchema,
   unblockQuerySchema,
@@ -702,8 +719,8 @@ app.get("/api/blocked-dates", authenticate, async (req, res) => {
   }
 
   try {
-    const blockedDates = await getAllBlockedDates();
-    res.json({ blockedDates });
+    const { blockedDates, importedDates } = await getAllBlockedDates();
+    res.json({ blockedDates, importedDates });
   } catch (error) {
     console.error("Failed to fetch blocked dates:", error);
     res.status(500).json({ error: "Failed to fetch blocked dates" });
@@ -741,7 +758,8 @@ app.post("/api/properties/:villaId/blocks", authenticate, requireRole("host", "a
 });
 
 // Unblocks the nights [startDate, endDate) given in the query string. Parts of
-// a longer block outside that range stay blocked.
+// a longer block outside that range stay blocked, and so do nights imported
+// from another channel (importedKept: true when one of them is in the range).
 app.delete("/api/properties/:villaId/blocks", authenticate, requireRole("host", "admin"), async (req, res) => {
   const { villaId } = req.params;
   const input = validInput(res, unblockQuerySchema, req.query);
@@ -753,11 +771,193 @@ app.delete("/api/properties/:villaId/blocks", authenticate, requireRole("host", 
     if (!property) {
       return res.status(404).json({ error: "Property not found" });
     }
-    await unblockNights(villaId, startDate, endDate);
-    res.json({ success: true });
+    const { importedKept } = await unblockNights(villaId, startDate, endDate);
+    res.json({ success: true, importedKept });
   } catch (error) {
     console.error("Failed to unblock dates:", error);
     res.status(500).json({ error: "Failed to unblock dates" });
+  }
+});
+
+// ───────────── Channel calendars, iCal (PLAN P1-7) ─────────────
+
+const EXPORT_TOKEN_PATTERN = /^[A-Za-z0-9_-]{32}$/;
+const newExportToken = () => randomBytes(24).toString("base64url");
+const exportPathOf = (villaId, token) => `/ical/${encodeURIComponent(villaId)}/${token}.ics`;
+const sameToken = (expected, given) =>
+  typeof expected === "string" &&
+  expected.length === given.length &&
+  timingSafeEqual(Buffer.from(expected), Buffer.from(given));
+
+const notFoundText = (res) => res.status(404).type("text/plain").send("Not found");
+
+// Public, for other channels to import: the villa's confirmed stays and the
+// host's own blocks as all-day "Not available" events. Nothing about guests or
+// bookings (invariant 10). The token is the only key; a wrong one is the same
+// 404 as an unknown villa.
+app.get("/ical/:villaId/:token.ics", async (req, res) => {
+  const { villaId, token } = req.params;
+  res.set("Cache-Control", "no-store");
+  res.set("X-Robots-Tag", "noindex");
+  if (!EXPORT_TOKEN_PATTERN.test(token)) return notFoundText(res);
+  try {
+    const stored = await getIcalExportToken(villaId);
+    if (!sameToken(stored, token)) return notFoundText(res);
+    const property = await getPropertyByVillaId(villaId);
+    if (!property) return notFoundText(res);
+    const ranges = (await getExportRanges(villaId, todayInVillaTz())).map((range) => ({
+      uid: exportUid(token, range.kind, range.id),
+      start: range.start_date,
+      end: range.end_date,
+    }));
+    res
+      .type("text/calendar; charset=utf-8")
+      .send(buildCalendar({ name: `${property.title || villaId} - Sentilow`, ranges, stamp: icalTimestamp() }));
+  } catch (error) {
+    console.error("iCal export failed:", error.message);
+    res.status(500).type("text/plain").send("Calendar unavailable");
+  }
+});
+
+const calendarView = (calendar) => ({
+  id: calendar.id,
+  name: calendar.name,
+  url: calendar.url,
+  lastSyncedAt: calendar.last_synced_at,
+  lastError: calendar.last_error,
+  importedStays: calendar.imported_stays,
+  // The last feed was empty and is held back until the host releases it.
+  needsConfirmation: calendar.last_error === EMPTY_FEED_HELD,
+});
+
+const conflictView = (conflict) => ({
+  bookingId: conflict.booking_id,
+  bookingNumber: conflict.booking_number,
+  villaId: conflict.villa_id,
+  bookingStatus: conflict.booking_status,
+  checkIn: conflict.check_in_date,
+  checkOut: conflict.check_out_date,
+  calendarId: conflict.calendar_id,
+  channel: conflict.channel,
+  overlapStart: conflict.start_date,
+  overlapEnd: conflict.end_date,
+});
+
+// The villa's export path, its channel calendars and the direct bookings that
+// clash with an imported one.
+app.get("/api/properties/:villaId/ical", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const { villaId } = req.params;
+  try {
+    if (!(await getPropertyByVillaId(villaId))) return res.status(404).json({ error: "Property not found" });
+    const token = await ensureIcalExportToken(villaId, newExportToken());
+    const calendars = await listExternalCalendars(villaId);
+    const conflicts = (await getImportConflicts(todayInVillaTz())).filter((c) => c.villa_id === villaId);
+    res.json({
+      exportPath: exportPathOf(villaId, token),
+      syncIntervalMinutes: SYNC_INTERVAL_MINUTES,
+      calendars: calendars.map(calendarView),
+      conflicts: conflicts.map(conflictView),
+    });
+  } catch (error) {
+    console.error("Failed to load channel calendars:", error.message);
+    res.status(500).json({ error: "Failed to load channel calendars" });
+  }
+});
+
+// Every villa's clashes and the channel calendars whose last sync failed (or
+// is held back), for the dashboard's warning: a calendar that stopped syncing
+// leaves its nights as they were, which the host must know about.
+app.get("/api/ical/conflicts", authenticate, requireRole("host", "admin"), async (req, res) => {
+  try {
+    const conflicts = await getImportConflicts(todayInVillaTz());
+    const failing = (await listAllExternalCalendars()).filter((c) => c.last_error);
+    res.json({
+      conflicts: conflicts.map(conflictView),
+      failingCalendars: failing.map((c) => ({ villaId: c.villa_id, ...calendarView(c) })),
+    });
+  } catch (error) {
+    console.error("Failed to load channel conflicts:", error.message);
+    res.status(500).json({ error: "Failed to load channel conflicts" });
+  }
+});
+
+// A new export URL; the old one stops working.
+app.post("/api/properties/:villaId/ical/export-token", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const { villaId } = req.params;
+  try {
+    if (!(await getPropertyByVillaId(villaId))) return res.status(404).json({ error: "Property not found" });
+    const token = await replaceIcalExportToken(villaId, newExportToken());
+    res.json({ exportPath: exportPathOf(villaId, token) });
+  } catch (error) {
+    console.error("Failed to replace the export link:", error.message);
+    res.status(500).json({ error: "Failed to replace the export link" });
+  }
+});
+
+const syncOutcomeView = (outcome) =>
+  outcome.ok
+    ? { ok: true, result: outcome.result }
+    : { ok: false, error: outcome.error, needsConfirmation: Boolean(outcome.needsConfirmation) };
+
+// Adds a channel calendar and imports it once right away. The calendar is kept
+// even if that first import fails (the error shows on it).
+app.post("/api/properties/:villaId/ical/calendars", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const { villaId } = req.params;
+  const input = validInput(res, externalCalendarSchema, req.body);
+  if (!input) return;
+  let url;
+  try {
+    url = checkFeedUrl(input.url).href;
+  } catch (error) {
+    return res.status(400).json({ error: `url: ${error instanceof FeedError ? error.message : "not a calendar address"}` });
+  }
+  try {
+    if (!(await getPropertyByVillaId(villaId))) return res.status(404).json({ error: "Property not found" });
+    const calendarId = await createExternalCalendar({ villaId, name: input.name, url });
+    const sync = syncOutcomeView(await syncExternalCalendar(await getExternalCalendar(villaId, calendarId)));
+    res.status(201).json({ calendar: calendarView(await getExternalCalendar(villaId, calendarId)), sync });
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error("Failed to add a channel calendar:", error.message);
+    res.status(500).json({ error: "Failed to add the channel calendar" });
+  }
+});
+
+app.delete("/api/properties/:villaId/ical/calendars/:calendarId", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const { villaId } = req.params;
+  const input = validInput(res, calendarParamSchema, { calendarId: req.params.calendarId });
+  if (!input) return;
+  try {
+    const removed = await deleteExternalCalendar(villaId, input.calendarId);
+    if (!removed) return res.status(404).json({ error: "Channel calendar not found" });
+    res.json({ success: true, removedStays: removed.removedStays });
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error("Failed to remove a channel calendar:", error.message);
+    res.status(500).json({ error: "Failed to remove the channel calendar" });
+  }
+});
+
+// "Sync now". A feed that cannot be fetched, read or saved is a 502 and
+// changes nothing. An empty feed while the calendar still blocks nights is a
+// 409 (needsConfirmation) and changes nothing, unless { releaseAll: true }.
+app.post("/api/properties/:villaId/ical/calendars/:calendarId/sync", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const { villaId } = req.params;
+  const input = validInput(res, calendarParamSchema, { calendarId: req.params.calendarId });
+  if (!input) return;
+  const options = validInput(res, calendarSyncSchema, req.body ?? {});
+  if (!options) return;
+  try {
+    const calendar = await getExternalCalendar(villaId, input.calendarId);
+    if (!calendar) return res.status(404).json({ error: "Channel calendar not found" });
+    const outcome = syncOutcomeView(await syncExternalCalendar(calendar, { releaseAll: options.releaseAll === true }));
+    const after = await getExternalCalendar(villaId, input.calendarId);
+    const status = outcome.ok ? 200 : outcome.needsConfirmation ? 409 : 502;
+    res.status(status).json({ ...outcome, calendar: after && calendarView(after) });
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error("Channel calendar sync failed:", error.message);
+    res.status(500).json({ error: "Failed to sync the channel calendar" });
   }
 });
 
@@ -998,6 +1198,7 @@ const CAPTURE_ANSWERS = {
   payment_not_found: [404, { error: "Payment not found" }],
   already_paid: [409, { error: "This booking is already paid. This payment was not taken.", code: "ALREADY_PAID" }],
   hold_expired: [409, { error: "Your hold on these dates ended before the payment went through. You have not been charged.", code: "HOLD_EXPIRED" }],
+  dates_taken: [409, { error: "These dates were just booked on another channel. You have not been charged.", code: "DATES_TAKEN" }],
   restart: [422, { error: "PayPal could not use that payment method. Please choose another one.", code: "PAYMENT_METHOD_DECLINED" }],
   declined: [422, { error: "PayPal declined this payment. You have not been charged.", code: "PAYMENT_DECLINED" }],
   not_approved: [409, { error: "The payment has not been approved in PayPal yet.", code: "ORDER_NOT_APPROVED" }],
@@ -1253,6 +1454,8 @@ export const startServer = async (port = PORT) => {
   const server = app.listen(port, () => {
     console.log(`Server listening on http://localhost:${server.address().port}`);
   });
+  // Other channels' calendars, every SYNC_INTERVAL_MINUTES (PLAN P1-7).
+  startCalendarSyncSchedule();
   return server;
 };
 

@@ -111,6 +111,8 @@ const APP_TABLES = [
   "availability_blocks",
   "bookings",
   "date_pricing",
+  "external_calendars",
+  "ical_exports",
   "payments",
   "properties",
   "property_photos",
@@ -225,9 +227,16 @@ test("on a database the old boot code built, the runner succeeds, keeps every ro
     assert.deepEqual(rest.applied, (await allMigrationFiles()).slice(1));
     const after = await snapshot(pool);
     // 002 turns each one-night block into the range [block_date, block_date + 1).
+    // 006 marks every existing block as the host's own (P1-7).
     assert.deepEqual(
       after.availability_blocks,
-      before.availability_blocks.map((row) => ({ ...row, start_date: row.block_date, end_date: addDays(row.block_date, 1) })),
+      before.availability_blocks.map((row) => ({
+        ...row,
+        start_date: row.block_date,
+        end_date: addDays(row.block_date, 1),
+        source: "manual",
+        external_uid: null,
+      })),
     );
     assert.equal(after.availability_blocks[0].start_date, "2031-08-01");
     assert.equal(after.availability_blocks[0].end_date, "2031-08-02");
@@ -719,6 +728,7 @@ const PINNED_CHECKSUMS = {
   "003_booking_holds.sql": "a4d695a7a3546214bf1110152730dc8c489bb2abd8e45b790a8f67dc41a78a36",
   "004_stay_rules.sql": "a8001bcabbb8b2288edd128ca48514223f53d2689450e3109cda3a14b2cb3244",
   "005_paypal_checkout.sql": "3587d94e2f87e9096156a66d3d7509fa2baa2bdb5f7f414e19fda49a5f5867d2",
+  "006_ical_sync.sql": "4d0c523ac13ede76f809050fa37099d6aabfca92c47b83c4c32b504503240ff6",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {
