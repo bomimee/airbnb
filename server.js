@@ -60,8 +60,11 @@ import {
   createExternalCalendar,
   deleteExternalCalendar,
   getImportConflicts,
+  takeRateLimitSlot,
 } from "./db.js";
 import { requireJwtSecret } from "./lib/secrets.js";
+import { limitSubjectOf, trustProxySetting } from "./lib/clientAddress.js";
+import { MAX_SIGNUPS_PER_IP_PER_HOUR } from "./lib/holds.js";
 import { describeSchemaProblems } from "./lib/migrations.js";
 import { addDays, nightsBetween, todayInVillaTz } from "./lib/dates.js";
 import { calendarDays } from "./lib/availability.js";
@@ -91,6 +94,19 @@ import {
 dotenv.config();
 
 const app = express();
+// req.ip is the guest's address behind TRUST_PROXY proxies (P1-8). Throws at
+// import for a setting that would let guests choose their own address.
+app.set("trust proxy", trustProxySetting(process.env.TRUST_PROXY));
+// Behind a proxy without TRUST_PROXY every guest has the proxy's address and
+// they all share one sign-up limit: said once in the log.
+let proxyWarningLogged = false;
+app.use((req, res, next) => {
+  if (!proxyWarningLogged && req.headers["x-forwarded-for"] && !app.get("trust proxy")) {
+    proxyWarningLogged = true;
+    console.warn("[proxy] Requests arrive through a proxy (X-Forwarded-For) but TRUST_PROXY is not set: every guest shares the proxy's address. Set TRUST_PROXY (see .env.example).");
+  }
+  next();
+});
 const PORT = process.env.PORT || 4000;
 const ORIGIN = process.env.CORS_ORIGIN || "http://localhost:5173";
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "http://localhost:5173";
@@ -159,6 +175,31 @@ app.post("/api/webhooks/paypal", express.raw({ type: () => true, limit: "1mb" })
 });
 
 app.use(express.json({ limit: "100mb" }));
+
+// A 429 with Retry-After, in seconds.
+const sendTooMany = (res, retryAfterSeconds, body) => {
+  res.set("Retry-After", String(retryAfterSeconds));
+  return res.status(429).json({ ...body, retryAfterSeconds });
+};
+
+// One account created from this request's address (P1-8). Taken just before
+// the account is made; null when allowed, else the seconds until it would be.
+let unknownAddressLogged = false;
+const signupRefusedFor = async (req) => {
+  const subject = limitSubjectOf(req.ip);
+  if (subject === "unknown" && !unknownAddressLogged) {
+    unknownAddressLogged = true;
+    console.warn("[proxy] A guest's address could not be read; such guests share one sign-up limit. Check TRUST_PROXY and the proxy's X-Forwarded-For.");
+  }
+  const slot = await takeRateLimitSlot({
+    bucket: "signup-ip",
+    subject,
+    limit: MAX_SIGNUPS_PER_IP_PER_HOUR,
+    windowMinutes: 60,
+  });
+  return slot.allowed ? null : slot.retryAfterSeconds;
+};
+const TOO_MANY_SIGNUPS = "Too many accounts were created from your network in the last hour. Please try again later.";
 
 const createToken = (user) => {
   return jwt.sign({ userId: user.id, role: user.role }, JWT_SECRET, {
@@ -309,6 +350,10 @@ app.post("/api/auth/register", async (req, res) => {
     if (existing) {
       return res.status(409).json({ error: "Email already registered" });
     }
+    const retryAfterSeconds = await signupRefusedFor(req);
+    if (retryAfterSeconds) {
+      return sendTooMany(res, retryAfterSeconds, { error: TOO_MANY_SIGNUPS, code: "TOO_MANY_SIGNUPS" });
+    }
 
     const passwordHash = await bcrypt.hash(password, SALT_ROUNDS);
     const user = await createUser({ name, email, password_hash: passwordHash });
@@ -411,6 +456,11 @@ app.get("/auth/google/callback", async (req, res) => {
       user = await getUserByEmail(email);
     }
     if (!user) {
+      const retryAfterSeconds = await signupRefusedFor(req);
+      if (retryAfterSeconds) {
+        res.set("Retry-After", String(retryAfterSeconds));
+        return res.status(429).send(TOO_MANY_SIGNUPS);
+      }
       user = await createUser({ name, email, google_id: googleId });
     }
 
@@ -1089,8 +1139,14 @@ app.post("/api/bookings", authenticate, async (req, res) => {
 
     res.status(reused ? 200 : 201).json({ booking, priceBreakdown: total });
   } catch (error) {
+    // 409 HOLD_ENDED and 429 TOO_MANY_HOLDS say when to try again (P1-8).
+    if (error.retryAfterSeconds) res.set("Retry-After", String(error.retryAfterSeconds));
     if (error.status) {
-      return res.status(error.status).json({ error: error.message });
+      return res.status(error.status).json({
+        error: error.message,
+        ...(error.code ? { code: error.code } : {}),
+        ...(error.retryAfterSeconds ? { retryAfterSeconds: error.retryAfterSeconds } : {}),
+      });
     }
     console.error("Failed to create booking:", error);
     res.status(500).json({ error: "Failed to create booking" });

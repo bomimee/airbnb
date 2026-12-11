@@ -16,12 +16,14 @@ let nextDay = 20;
 before(async () => {
   env = await startTestEnv();
   server = await import("../server.js");
-  guest = await env.createUser();
   host = await env.createUser({ role: "host" });
   villaId = await env.seedVilla({ price: 100 });
 });
 after(() => env?.stop());
-beforeEach(() => {
+// A new guest for each test: one account may start only MAX_HOLDS_PER_HOUR
+// holds an hour (P1-8), and these tests hold many stays.
+beforeEach(async () => {
+  guest = await env.createUser();
   paypal = createFakePayPal();
   server.setPaymentAdapter(paypal);
 });
@@ -374,22 +376,36 @@ test("only the booking's guest pays; ids and order ids are checked", async () =>
   assert.equal(callsOf("captureOrder").length, 0);
 });
 
-test("a hold about to end gets no order; asking for the stay again gives a fresh hold", async () => {
+test("a hold about to end gets no order; asking for the stay again extends it once (P1-8)", async () => {
+  // As if `minutes` passed: every hold time of the guest moves back.
+  const elapse = (minutes) =>
+    env.pool.query("UPDATE bookings SET hold_expires_at = hold_expires_at - make_interval(mins => $2) WHERE guest_id = $1", [guest.id, minutes]);
   const booking = await hold();
-  await env.pool.query("UPDATE bookings SET hold_expires_at = NOW() + INTERVAL '2 minutes' WHERE id = $1", [booking.id]);
+  await elapse(13);
   const late = await order(booking);
   assert.equal(late.status, 409);
   assert.equal(late.json.code, "HOLD_ENDING");
   assert.equal(callsOf("createOrder").length, 0);
 
-  const again = await env.api("/api/bookings", {
-    token: guest.token,
-    body: { villaId, checkInDate: booking.check_in_date, checkOutDate: booking.check_out_date, guests: 2 },
-  });
+  const askAgain = () =>
+    env.api("/api/bookings", {
+      token: guest.token,
+      body: { villaId, checkInDate: booking.check_in_date, checkOutDate: booking.check_out_date, guests: 2 },
+    });
+  const again = await askAgain();
   assert.equal(again.status, 201, "a new hold, not the old one back");
   assert.notEqual(again.json.booking.id, booking.id);
+  assert.equal(again.json.booking.hold_extended, true);
+  assert.ok(again.json.booking.hold_seconds_left > 9 * 60 && again.json.booking.hold_seconds_left <= 10 * 60, again.text);
   assert.equal((await bookingRow(booking.id)).booking_status, "cancelled");
   assert.equal((await order(again.json.booking)).status, 201);
+
+  // Only once: coming back late again keeps the end, which is too close to pay.
+  await elapse(8);
+  const third = await askAgain();
+  assert.equal(third.status, 201, third.text);
+  assert.ok(third.json.booking.hold_seconds_left <= 2 * 60, third.text);
+  assert.equal((await order(third.json.booking)).json.code, "HOLD_ENDING");
 
   // A confirmed booking is not waiting for payment.
   const paid = await hold();

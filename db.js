@@ -3,7 +3,13 @@ import dotenv from "dotenv";
 import { parseBigintAsNumber, parseDateAsString } from "./lib/pgTypes.js";
 import { getMigrationStatus, runMigrations } from "./lib/migrations.js";
 import { eachNight } from "./lib/dates.js";
-import { HOLD_MINUTES, MAX_HOLDS_PER_GUEST, MIN_MINUTES_LEFT_TO_PAY } from "./lib/holds.js";
+import {
+  MAX_HOLDS_PER_GUEST,
+  MAX_HOLDS_PER_HOUR,
+  MIN_MINUTES_LEFT_TO_PAY,
+  nextHoldTerms,
+  REHOLD_WINDOW_MINUTES,
+} from "./lib/holds.js";
 
 dotenv.config();
 
@@ -113,6 +119,33 @@ export const createUser = async ({
   return result.rows[0];
 };
 
+// ───────────── Rate limits (PLAN P1-8; P5-2 builds on this) ─────────────
+
+// Events older than this are deleted: no limit looks back further.
+const RATE_LIMIT_KEEP_HOURS = 24;
+
+// Counts `subject`'s events in `bucket` over the last `windowMinutes` and, when
+// there are fewer than `limit`, records one more. Under a lock on the bucket
+// and subject, so concurrent requests (on any server instance) cannot both
+// take the last slot. Returns { allowed: true } or
+// { allowed: false, retryAfterSeconds }.
+export const takeRateLimitSlot = ({ bucket, subject, limit, windowMinutes }) =>
+  withLocks([`rate:${bucket}:${subject}`], async (client) => {
+    const window = await client.query(
+      `SELECT COUNT(*)::int AS n,
+              EXTRACT(EPOCH FROM MIN(created_at) + make_interval(mins => $3) - clock_timestamp())::float8 AS seconds_to_slot
+         FROM rate_limit_events
+        WHERE bucket = $1 AND subject = $2 AND created_at > clock_timestamp() - make_interval(mins => $3)`,
+      [bucket, subject, windowMinutes],
+    );
+    if (window.rows[0].n >= limit) {
+      return { allowed: false, retryAfterSeconds: Math.max(1, Math.ceil(window.rows[0].seconds_to_slot)) };
+    }
+    await client.query("INSERT INTO rate_limit_events (bucket, subject) VALUES ($1, $2)", [bucket, subject]);
+    await client.query("DELETE FROM rate_limit_events WHERE created_at < NOW() - make_interval(hours => $1)", [RATE_LIMIT_KEEP_HOURS]);
+    return { allowed: true };
+  });
+
 export const getBookingsByUserId = async (userId) => {
   const result = await pool.query(
     `SELECT id, booking_number, villa_id, check_in_date, check_out_date, guests, nights, price_per_night, total_amount, payment_status, booking_status, created_at
@@ -184,6 +217,10 @@ const withLocks = async (keys, work) => {
 };
 
 const conflict = (message) => Object.assign(new Error(message), { status: 409 });
+const inMinutes = (seconds) => {
+  const minutes = Math.max(1, Math.ceil(seconds / 60));
+  return `${minutes} minute${minutes === 1 ? "" : "s"}`;
+};
 
 // Pending bookings of the villa whose hold lapsed become cancelled (kept, not
 // deleted). Call under the villa lock before writing nights: the exclusion
@@ -557,7 +594,7 @@ const CAPTURE_IN_PROGRESS =
 
 const BOOKING_COLUMNS =
   "id, booking_number, villa_id, guest_id, check_in_date, check_out_date, guests, nights, " +
-  "price_per_night, total_amount, payment_status, booking_status, hold_expires_at, created_at, " +
+  "price_per_night, total_amount, payment_status, booking_status, hold_expires_at, hold_extended, created_at, " +
   "EXTRACT(EPOCH FROM hold_expires_at - clock_timestamp())::float8 AS hold_seconds_left";
 
 // Makes a payment hold: a pending booking that keeps [checkInDate, checkOutDate)
@@ -569,11 +606,18 @@ const BOOKING_COLUMNS =
 //      while it has at least MIN_MINUTES_LEFT_TO_PAY left. A hold closer to its
 //      end is cancelled and replaced by a fresh one, so a guest who comes back
 //      late can still pay (P3-3, #42);
-//   3. the guest's other live holds beyond MAX_HOLDS_PER_GUEST - 1 are
+//   3. a guest who started MAX_HOLDS_PER_HOUR holds in the last hour gets a
+//      429 (P1-8);
+//   4. the guest's own holds on any of these nights that are live or ended
+//      less than REHOLD_WINDOW_MINUTES ago set the new hold's end
+//      (nextHoldTerms, P1-8): it keeps the earliest of the nights' ends, gets
+//      the one extension, or is a 409 while a night's end has passed. Asking
+//      again, with other guests or other dates, never makes a hold last longer;
+//   5. the guest's other live holds beyond MAX_HOLDS_PER_GUEST - 1 are
 //      released, oldest first;
-//   4. a booked or blocked night is a 409, and everything above rolls back,
+//   6. a booked or blocked night is a 409, and everything above rolls back,
 //      so a failed request leaves the guest's existing hold alone;
-//   5. insert. The exclusion constraint is the last line: 23P01 is a 409 too.
+//   7. insert. The exclusion constraint is the last line: 23P01 is a 409 too.
 // Amounts come from the server's quote (invariant 4) and are stored with the
 // booking (invariant 5).
 export const createBookingHold = ({ villaId, guestId, checkInDate, checkOutDate, guests, nights, pricePerNight, totalAmount }) =>
@@ -591,6 +635,68 @@ export const createBookingHold = ({ villaId, guestId, checkInDate, checkOutDate,
       [guestId, villaId, checkInDate, checkOutDate, guests, totalAmount, MIN_MINUTES_LEFT_TO_PAY],
     );
     if (existing.rowCount > 0) return { booking: existing.rows[0], reused: true };
+
+    const started = await client.query(
+      `SELECT COUNT(*)::int AS n,
+              EXTRACT(EPOCH FROM MIN(created_at) + INTERVAL '1 hour' - clock_timestamp())::float8 AS seconds_to_slot
+         FROM bookings
+        WHERE guest_id = $1 AND created_at > clock_timestamp() - INTERVAL '1 hour'`,
+      [guestId],
+    );
+    if (started.rows[0].n >= MAX_HOLDS_PER_HOUR) {
+      const retryAfterSeconds = Math.max(1, Math.ceil(started.rows[0].seconds_to_slot));
+      throw Object.assign(new Error(`You have started too many bookings in the last hour. Please try again in ${inMinutes(retryAfterSeconds)}.`), {
+        status: 429,
+        code: "TOO_MANY_HOLDS",
+        retryAfterSeconds,
+      });
+    }
+
+    // This guest's recent holds on these nights (P1-8): live, released by
+    // another request or by a cancel, or lapsed less than the window ago, and
+    // never paid for (a payment PayPal took, even if refunded since, is not
+    // abuse). Each night is held until the latest of the holds on it ends; the
+    // new hold keeps the earliest of those ends.
+    const recent = await client.query(
+      `WITH recent AS (
+         SELECT check_in_date, check_out_date, hold_expires_at, hold_extended
+           FROM bookings
+          WHERE guest_id = $1 AND villa_id = $2 AND check_in_date < $4 AND check_out_date > $3
+            AND booking_status IN ('pending', 'cancelled') AND payment_status = 'pending'
+            AND hold_expires_at > clock_timestamp() - make_interval(mins => $5)
+            AND NOT EXISTS (
+              SELECT 1 FROM payments p
+               WHERE p.booking_id = bookings.id
+                 AND (p.provider_capture_id IS NOT NULL OR p.status IN ('succeeded', 'refunded')))
+       ), nights AS (
+         SELECT night, MAX(r.hold_expires_at) AS ends_at
+           FROM generate_series($3::date, $4::date - 1, INTERVAL '1 day') AS night
+           JOIN recent r ON r.check_in_date <= night AND r.check_out_date > night
+          GROUP BY night
+       )
+       SELECT MIN(ends_at) AS ends_at,
+              EXTRACT(EPOCH FROM MIN(ends_at) - clock_timestamp())::float8 AS seconds_left,
+              EXTRACT(EPOCH FROM MAX(ends_at) - clock_timestamp())::float8 AS latest_end_seconds_left,
+              (SELECT BOOL_OR(hold_extended) FROM recent) AS extended
+         FROM nights`,
+      [guestId, villaId, checkInDate, checkOutDate, REHOLD_WINDOW_MINUTES],
+    );
+    const previous = recent.rows[0].ends_at
+      ? {
+          secondsLeft: recent.rows[0].seconds_left,
+          latestEndSecondsLeft: recent.rows[0].latest_end_seconds_left,
+          extended: recent.rows[0].extended,
+        }
+      : null;
+    const terms = nextHoldTerms(previous);
+    if (terms.ended) {
+      throw Object.assign(
+        new Error(
+          `Your hold on these dates has ended. So that other guests can book them too, you can hold them again in ${inMinutes(terms.retryAfterSeconds)}.`,
+        ),
+        { status: 409, code: "HOLD_ENDED", retryAfterSeconds: terms.retryAfterSeconds },
+      );
+    }
 
     // The guest's own hold on these exact nights that is about to end: replaced,
     // unless PayPal is still processing a payment for it (that one comes back above).
@@ -622,10 +728,24 @@ export const createBookingHold = ({ villaId, guestId, checkInDate, checkOutDate,
       const result = await client.query(
         `INSERT INTO bookings (
            booking_number, villa_id, guest_id, check_in_date, check_out_date, guests, nights,
-           price_per_night, total_amount, payment_status, booking_status, hold_expires_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending', 'pending', NOW() + make_interval(mins => $10))
+           price_per_night, total_amount, payment_status, booking_status, hold_expires_at, hold_extended
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending', 'pending',
+                   COALESCE($10::timestamptz, NOW() + make_interval(mins => $11)), $12)
          RETURNING ${BOOKING_COLUMNS}`,
-        [bookingNumber, villaId, guestId, checkInDate, checkOutDate, guests, nights, pricePerNight, totalAmount, HOLD_MINUTES],
+        [
+          bookingNumber,
+          villaId,
+          guestId,
+          checkInDate,
+          checkOutDate,
+          guests,
+          nights,
+          pricePerNight,
+          totalAmount,
+          terms.inherit ? recent.rows[0].ends_at : null,
+          terms.minutes ?? 0,
+          terms.extended,
+        ],
       );
       return { booking: result.rows[0], reused: false };
     } catch (error) {

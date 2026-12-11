@@ -1,4 +1,4 @@
-import { test, before, after } from "node:test";
+import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { startTestEnv, daysFromNow } from "./helpers/testEnv.js";
 import { addDays, addMonths, todayInVillaTz } from "../lib/dates.js";
@@ -8,8 +8,12 @@ let guest;
 let host;
 before(async () => {
   env = await startTestEnv();
-  guest = await env.createUser();
   host = await env.createUser({ role: "host" });
+});
+// A new guest for each test: one account may start only MAX_HOLDS_PER_HOUR
+// holds an hour (P1-8), and these tests hold many stays.
+beforeEach(async () => {
+  guest = await env.createUser();
 });
 after(() => env?.stop());
 

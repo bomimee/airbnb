@@ -57,6 +57,10 @@ export const startTestEnv = async () => {
   process.env.JWT_SECRET = "test-only-secret";
   process.env.GOOGLE_CLIENT_ID = "";
   process.env.GOOGLE_CLIENT_SECRET = "";
+  // The test client is a proxy on loopback: each test user signs up from its
+  // own X-Forwarded-For address, so the per-address sign-up limit (P1-8)
+  // applies per user, as for real guests.
+  process.env.TRUST_PROXY = "loopback";
   // Payment providers stay off: tests never call the network (fake adapters only).
   for (const key of PAYMENT_KEY_NAMES) {
     process.env[key] = "";
@@ -73,12 +77,13 @@ export const startTestEnv = async () => {
   // Separate pool for seeding/inspecting rows directly.
   const pool = new pkg.Pool({ connectionString: databaseUrl });
 
-  const api = async (urlPath, { method, token, body } = {}) => {
+  const api = async (urlPath, { method, token, body, headers = {} } = {}) => {
     const response = await fetch(`${baseUrl}${urlPath}`, {
       method: method || (body ? "POST" : "GET"),
       headers: {
         ...(body ? { "Content-Type": "application/json" } : {}),
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...headers,
       },
       body: body ? JSON.stringify(body) : undefined,
     });
@@ -92,10 +97,19 @@ export const startTestEnv = async () => {
     return { status: response.status, headers: response.headers, json, text };
   };
 
+  let addressCounter = 0;
+  // A new address (198.18.0.0/15, set aside for tests) for each caller.
+  const newClientAddress = () => {
+    addressCounter += 1;
+    return `198.18.${Math.floor(addressCounter / 250)}.${(addressCounter % 250) + 1}`;
+  };
   const createUser = async ({ role = "guest", name = "Test User" } = {}) => {
     const email = `${role}-${randomUUID()}@example.test`;
     const password = "correct-horse-battery";
-    const res = await api("/api/auth/register", { body: { name, email, password } });
+    const res = await api("/api/auth/register", {
+      body: { name, email, password },
+      headers: { "X-Forwarded-For": newClientAddress() },
+    });
     if (res.status !== 200) throw new Error(`register failed: ${res.status} ${res.text}`);
     const { user } = res.json;
     if (role !== "guest") {
@@ -157,7 +171,7 @@ export const startTestEnv = async () => {
     await rm(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(() => {});
   };
 
-  return { api, pool, baseUrl, databaseUrl, createDatabase, createUser, seedVilla, seedBooking, stop };
+  return { api, pool, baseUrl, databaseUrl, createDatabase, createUser, newClientAddress, seedVilla, seedBooking, stop };
 };
 
 // YYYY-MM-DD for "today + n days", where today is the villa's date (Bali), the

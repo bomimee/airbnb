@@ -117,6 +117,7 @@ const APP_TABLES = [
   "properties",
   "property_photos",
   "property_sections",
+  "rate_limit_events",
   "refunds",
   "schema_migrations",
   "users",
@@ -240,8 +241,9 @@ test("on a database the old boot code built, the runner succeeds, keeps every ro
     );
     assert.equal(after.availability_blocks[0].start_date, "2031-08-01");
     assert.equal(after.availability_blocks[0].end_date, "2031-08-02");
-    // 003 adds hold_expires_at, empty for a confirmed booking.
+    // 003 adds hold_expires_at, empty for a confirmed booking; 007 adds hold_extended, false.
     assert.deepEqual(after.bookings.map((row) => row.hold_expires_at), [null]);
+    assert.deepEqual(after.bookings.map((row) => row.hold_extended), [false]);
     // Otherwise every row stays as it was.
     for (const table of Object.keys(before)) {
       if (table === "availability_blocks") continue;
@@ -642,9 +644,10 @@ test("003: stale pending bookings are cancelled, recent ones get the hold they w
     assert.equal(byId[recent].hold_expires_at.getTime() - byId[recent].created_at.getTime(), 15 * 60 * 1000);
     assert.equal(byId[confirmed].booking_status, "confirmed");
     assert.equal(byId[confirmed].hold_expires_at, null);
-    // Nothing else about any row changed, and nothing was deleted.
+    // Nothing else about any row changed, and nothing was deleted (007 adds
+    // hold_extended, false for every existing row).
     const untouched = (row) => ({ ...row, booking_status: null, updated_at: null, hold_expires_at: null });
-    assert.deepEqual(after.map(untouched), before.map((row) => untouched({ ...row, hold_expires_at: null })));
+    assert.deepEqual(after.map(untouched), before.map((row) => untouched({ ...row, hold_expires_at: null, hold_extended: false })));
 
     await assert.rejects(
       pool.query(`INSERT INTO bookings (booking_number, villa_id, guest_id, check_in_date, check_out_date, booking_status)
@@ -729,6 +732,7 @@ const PINNED_CHECKSUMS = {
   "004_stay_rules.sql": "a8001bcabbb8b2288edd128ca48514223f53d2689450e3109cda3a14b2cb3244",
   "005_paypal_checkout.sql": "3587d94e2f87e9096156a66d3d7509fa2baa2bdb5f7f414e19fda49a5f5867d2",
   "006_ical_sync.sql": "4d0c523ac13ede76f809050fa37099d6aabfca92c47b83c4c32b504503240ff6",
+  "007_hold_abuse.sql": "72a7eb0e148cb156882ec406b88a7e6c0a5fe0e191549ecdd90cf75314257500",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {
