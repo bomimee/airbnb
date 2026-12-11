@@ -14,7 +14,7 @@ import {
   createUser,
   getBookingsByUserId,
   getAllBookings,
-  createBooking,
+  createBookingHold,
   cancelBookingForHost,
   cancelPendingBooking,
   getBookingById,
@@ -622,11 +622,13 @@ app.post("/api/properties/:villaId/blocks", authenticate, requireRole("host", "a
     if (!property) {
       return res.status(404).json({ error: "Property not found" });
     }
-    // Checked and inserted under the villa lock. Booking creation does not take
-    // that lock yet; it must in P1-4, when pending holds start to count.
+    // Checked and inserted under the villa lock that booking creation also
+    // takes, so a booking and a block never land on the same night.
     const block = await createBlockUnlessBooked({ villaId, startDate, endDate, reason: reason?.trim() || null });
     if (!block) {
-      return res.status(409).json({ error: "These dates include a confirmed booking and cannot be blocked" });
+      return res.status(409).json({
+        error: "These dates include a booking or a guest's payment hold and cannot be blocked",
+      });
     }
     res.status(201).json({ block });
   } catch (error) {
@@ -757,19 +759,12 @@ app.post("/api/bookings", authenticate, async (req, res) => {
 
   try {
     assertDatesValid(checkInDate, checkOutDate);
-
-    // Booked or host-blocked nights (P1-3). The check and the insert are not
-    // atomic yet: P1-4 adds the per-villa lock and the database constraint.
-    const taken = await getTakenRanges(villaId, checkInDate, checkOutDate);
-    if (taken.length > 0) {
-      return res
-        .status(409)
-        .json({ error: "Selected dates are no longer available" });
-    }
-
     const total = await calculateStayTotal(villaId, checkInDate, checkOutDate);
 
-    const booking = await createBooking({
+    // A payment hold (P1-4): booked, held or blocked nights are a 409, checked
+    // and inserted under the villa lock with the database constraint behind it.
+    // Asking again for the same stay returns the same hold (200).
+    const { booking, reused } = await createBookingHold({
       villaId,
       guestId: req.user.id,
       checkInDate,
@@ -780,7 +775,7 @@ app.post("/api/bookings", authenticate, async (req, res) => {
       totalAmount: total.totalAmount,
     });
 
-    res.status(201).json({ booking, priceBreakdown: total });
+    res.status(reused ? 200 : 201).json({ booking, priceBreakdown: total });
   } catch (error) {
     if (error.status) {
       return res.status(error.status).json({ error: error.message });

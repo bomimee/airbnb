@@ -216,25 +216,240 @@ test("availability endpoint reports host-blocked dates as unavailable", async ()
   assert.equal((await availability(daysFromNow(69), daysFromNow(71))).json.available, true);
 });
 
-// ───────────── Known gaps. Remove `todo` when the PLAN task is done. ─────────────
+// ───────────── Payment holds (PLAN P1-4) ─────────────
 
-test("two simultaneous requests for the same dates: exactly one wins", { todo: "PLAN P1-4" }, async () => {
-  const villaId = await env.seedVilla();
-  const other = await env.createUser();
-  const [a, b] = await Promise.all([
-    book(guest.token, villaId, daysFromNow(80), daysFromNow(83)),
-    book(other.token, villaId, daysFromNow(81), daysFromNow(84)),
-  ]);
-  const statuses = [a.status, b.status].sort();
-  assert.deepEqual(statuses, [201, 409]);
+const bookingRow = async (id) =>
+  (await env.pool.query("SELECT booking_status, hold_expires_at, created_at FROM bookings WHERE id = $1", [id])).rows[0];
+
+const expireHold = (id) =>
+  env.pool.query("UPDATE bookings SET hold_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1", [id]);
+
+test("two simultaneous requests for the same dates: exactly one wins", async () => {
+  for (let round = 0; round < 5; round++) {
+    const villaId = await env.seedVilla();
+    const other = await env.createUser();
+    const [a, b] = await Promise.all([
+      book(guest.token, villaId, daysFromNow(80), daysFromNow(83)),
+      book(other.token, villaId, daysFromNow(81), daysFromNow(84)),
+    ]);
+    const statuses = [a.status, b.status].sort();
+    assert.deepEqual(statuses, [201, 409], `round ${round}`);
+  }
 });
 
-test("the database itself refuses two active bookings for overlapping dates", { todo: "PLAN P1-4" }, async () => {
+test("the database itself refuses two active bookings for overlapping dates", async () => {
   const villaId = await env.seedVilla();
   await env.seedBooking({ villaId, guestId: guest.id, checkIn: daysFromNow(90), checkOut: daysFromNow(93) });
   await assert.rejects(
     env.seedBooking({ villaId, guestId: guest.id, checkIn: daysFromNow(92), checkOut: daysFromNow(95) }),
+    (error) => error.code === "23P01",
   );
+  // A pending row counts too, whatever its hold says: the app cancels expired
+  // holds before it inserts, the constraint cannot read the clock.
+  await assert.rejects(
+    env.seedBooking({
+      villaId, guestId: guest.id, checkIn: daysFromNow(91), checkOut: daysFromNow(92), bookingStatus: "pending", paymentStatus: "pending",
+    }),
+    (error) => error.code === "23P01",
+  );
+  // Back-to-back and inactive rows are fine.
+  await env.seedBooking({ villaId, guestId: guest.id, checkIn: daysFromNow(93), checkOut: daysFromNow(95) });
+  await env.seedBooking({ villaId, guestId: guest.id, checkIn: daysFromNow(90), checkOut: daysFromNow(93), bookingStatus: "cancelled" });
+  await env.seedBooking({ villaId, guestId: guest.id, checkIn: daysFromNow(90), checkOut: daysFromNow(93), bookingStatus: "completed" });
+});
+
+test("a new booking is a hold that expires 15 minutes after it is made", async () => {
+  const villaId = await env.seedVilla();
+  const res = await book(guest.token, villaId, daysFromNow(200), daysFromNow(202));
+  assert.equal(res.status, 201);
+  assert.equal(res.json.booking.booking_status, "pending");
+  const row = await bookingRow(res.json.booking.id);
+  assert.equal(row.hold_expires_at.getTime() - row.created_at.getTime(), 15 * 60 * 1000);
+  assert.equal(new Date(res.json.booking.hold_expires_at).getTime(), row.hold_expires_at.getTime());
+});
+
+test("a guest's hold keeps the dates from other guests until it expires, then they can book", async () => {
+  const villaId = await env.seedVilla();
+  const other = await env.createUser();
+  const held = await book(guest.token, villaId, daysFromNow(210), daysFromNow(213));
+  assert.equal(held.status, 201);
+  assert.equal((await book(other.token, villaId, daysFromNow(212), daysFromNow(214))).status, 409);
+
+  await expireHold(held.json.booking.id);
+  const after = await book(other.token, villaId, daysFromNow(212), daysFromNow(214));
+  assert.equal(after.status, 201);
+  // The expired hold was cancelled, not deleted.
+  assert.equal((await bookingRow(held.json.booking.id)).booking_status, "cancelled");
+});
+
+test("an expired hold is free in the calendar and availability even before anything cancels it", async () => {
+  const villaId = await env.seedVilla();
+  const held = await book(guest.token, villaId, daysFromNow(215), daysFromNow(217));
+  await expireHold(held.json.booking.id);
+  const calendar = await env.api(`/api/properties/${villaId}/calendar?from=${daysFromNow(215)}&to=${daysFromNow(217)}`);
+  assert.deepEqual(calendar.json.days.map((d) => d.available), [true, true]);
+  const availability = await env.api(
+    `/api/properties/${villaId}/availability?checkInDate=${daysFromNow(215)}&checkOutDate=${daysFromNow(217)}`,
+  );
+  assert.equal(availability.json.available, true);
+});
+
+test("the same guest asking again for the same stay gets the same hold back", async () => {
+  const villaId = await env.seedVilla();
+  const first = await book(guest.token, villaId, daysFromNow(220), daysFromNow(222));
+  assert.equal(first.status, 201);
+  const again = await book(guest.token, villaId, daysFromNow(220), daysFromNow(222));
+  assert.equal(again.status, 200);
+  assert.equal(again.json.booking.id, first.json.booking.id);
+  assert.equal(again.json.booking.hold_expires_at, first.json.booking.hold_expires_at, "a retry does not extend the hold");
+  assert.equal(again.json.priceBreakdown.totalAmount, Number(first.json.booking.total_amount));
+  const { rows } = await env.pool.query(
+    "SELECT count(*)::int AS n FROM bookings WHERE villa_id = $1 AND booking_status = 'pending'",
+    [villaId],
+  );
+  assert.equal(rows[0].n, 1);
+});
+
+test("a retry after the host changed the price makes a new hold at the new price", async () => {
+  const villaId = await env.seedVilla({ price: 100 });
+  const first = await book(guest.token, villaId, daysFromNow(225), daysFromNow(227));
+  await env.pool.query("UPDATE properties SET price_per_night = 150 WHERE villa_id = $1", [villaId]);
+  const again = await book(guest.token, villaId, daysFromNow(225), daysFromNow(227));
+  assert.equal(again.status, 201);
+  assert.notEqual(again.json.booking.id, first.json.booking.id);
+  assert.equal(Number(again.json.booking.total_amount), again.json.priceBreakdown.totalAmount);
+  assert.equal((await bookingRow(first.json.booking.id)).booking_status, "cancelled");
+});
+
+test("a guest holds one stay at a time: a new request releases their previous hold", async () => {
+  const villaA = await env.seedVilla();
+  const villaB = await env.seedVilla();
+  const me = await env.createUser();
+  const other = await env.createUser();
+  const first = await book(me.token, villaA, daysFromNow(230), daysFromNow(233));
+  assert.equal(first.status, 201);
+  const second = await book(me.token, villaB, daysFromNow(230), daysFromNow(233));
+  assert.equal(second.status, 201);
+
+  assert.equal((await bookingRow(first.json.booking.id)).booking_status, "cancelled");
+  assert.equal((await book(other.token, villaA, daysFromNow(230), daysFromNow(233))).status, 201);
+  // Changing dates in the same villa also works: the old hold no longer blocks them.
+  const moved = await book(me.token, villaB, daysFromNow(231), daysFromNow(234));
+  assert.equal(moved.status, 201);
+  assert.equal((await bookingRow(second.json.booking.id)).booking_status, "cancelled");
+});
+
+test("a request that fails keeps the guest's existing hold", async () => {
+  const villaId = await env.seedVilla();
+  const me = await env.createUser();
+  const other = await env.createUser();
+  const taken = await book(other.token, villaId, daysFromNow(240), daysFromNow(242));
+  assert.equal(taken.status, 201);
+  const mine = await book(me.token, villaId, daysFromNow(243), daysFromNow(245));
+  assert.equal(mine.status, 201);
+  assert.equal((await book(me.token, villaId, daysFromNow(241), daysFromNow(243))).status, 409);
+  assert.equal((await bookingRow(mine.json.booking.id)).booking_status, "pending");
+});
+
+test("one guest booking two villas at once ends up holding exactly one", async () => {
+  for (let round = 0; round < 5; round++) {
+    const villaA = await env.seedVilla();
+    const villaB = await env.seedVilla();
+    const me = await env.createUser();
+    const results = await Promise.all([
+      book(me.token, villaA, daysFromNow(250), daysFromNow(252)),
+      book(me.token, villaB, daysFromNow(250), daysFromNow(252)),
+    ]);
+    assert.deepEqual(results.map((r) => r.status), [201, 201]);
+    const { rows } = await env.pool.query(
+      "SELECT count(*)::int AS n FROM bookings WHERE guest_id = $1 AND booking_status = 'pending' AND hold_expires_at > NOW()",
+      [me.id],
+    );
+    assert.equal(rows[0].n, 1, `round ${round}`);
+  }
+});
+
+test("only a live hold can be confirmed: not an expired, cancelled or confirmed one", async () => {
+  // No route confirms a booking until P3-3; this is the guard it will call.
+  const { markBookingPaid } = await import("../db.js");
+  const villaId = await env.seedVilla();
+  const me = await env.createUser();
+
+  const live = await book(me.token, villaId, daysFromNow(260), daysFromNow(262));
+  const confirmed = await markBookingPaid(live.json.booking.id);
+  assert.equal(confirmed.outcome, "confirmed");
+  assert.equal(confirmed.booking.booking_status, "confirmed");
+  assert.equal(confirmed.booking.payment_status, "paid");
+  // Capture and webhook both report the payment: the second is not a refund case.
+  const again = await markBookingPaid(live.json.booking.id);
+  assert.equal(again.outcome, "already_confirmed");
+  assert.equal(again.booking.booking_status, "confirmed");
+
+  const expired = await book(me.token, villaId, daysFromNow(270), daysFromNow(272));
+  await expireHold(expired.json.booking.id);
+  assert.equal((await markBookingPaid(expired.json.booking.id)).outcome, "not_live");
+  assert.equal((await bookingRow(expired.json.booking.id)).booking_status, "pending");
+
+  const cancelled = await book(me.token, villaId, daysFromNow(280), daysFromNow(282));
+  await env.api(`/api/bookings/${cancelled.json.booking.id}/cancel`, { method: "POST", token: me.token });
+  assert.equal((await markBookingPaid(cancelled.json.booking.id)).outcome, "not_live");
+  assert.equal((await bookingRow(cancelled.json.booking.id)).booking_status, "cancelled");
+
+  assert.deepEqual(await markBookingPaid(999999999), { outcome: "not_found", booking: null });
+});
+
+test("a write that skips the villa lock still cannot double book: the constraint's 23P01 is a 409", async () => {
+  // Another connection inserts a confirmed stay without the lock and holds its
+  // transaction open. The request does not see the uncommitted row, so its own
+  // check passes and its INSERT waits on the constraint. Commit only once it is
+  // waiting there, so this exercises the 23P01 path and not the app check.
+  const villaId = await env.seedVilla();
+  const owner = await env.createUser();
+  const me = await env.createUser();
+  const client = await env.pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(
+      `INSERT INTO bookings (booking_number, villa_id, guest_id, check_in_date, check_out_date, booking_status, payment_status)
+       VALUES ('BK-NOLOCK', $1, $2, $3, $4, 'confirmed', 'paid')`,
+      [villaId, owner.id, daysFromNow(300), daysFromNow(302)],
+    );
+    const request = book(me.token, villaId, daysFromNow(301), daysFromNow(303));
+    let waiting = false;
+    for (let i = 0; i < 200 && !waiting; i += 1) {
+      const { rows } = await env.pool.query(
+        `SELECT 1 FROM pg_stat_activity
+          WHERE wait_event_type = 'Lock' AND query LIKE '%INSERT INTO bookings%' AND pid <> pg_backend_pid()`,
+      );
+      waiting = rows.length > 0;
+      if (!waiting) await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.ok(waiting, "the request's INSERT should be waiting on the uncommitted row");
+    await client.query("COMMIT");
+    const res = await request;
+    assert.equal(res.status, 409);
+    assert.equal(res.json.error, "Selected dates are no longer available");
+  } finally {
+    await client.query("ROLLBACK").catch(() => {}); // no-op after COMMIT
+    client.release();
+  }
+  const { rows } = await env.pool.query("SELECT count(*)::int AS n FROM bookings WHERE guest_id = $1", [me.id]);
+  assert.equal(rows[0].n, 0);
+});
+
+// ───────────── Known gaps. Remove `todo` when the PLAN task is done. ─────────────
+
+test("a payment that arrives for an expired hold is queued for a full refund", { todo: "PLAN P3-3" }, async () => {
+  // P1-4 only refuses to confirm it (above). P3-3 decides what happens to the
+  // money: a full refund through the refunds table of P3-2.
+  const { markBookingPaid } = await import("../db.js");
+  const villaId = await env.seedVilla();
+  const me = await env.createUser();
+  const held = await book(me.token, villaId, daysFromNow(290), daysFromNow(292));
+  await expireHold(held.json.booking.id);
+  await markBookingPaid(held.json.booking.id);
+  const { rows } = await env.pool.query("SELECT amount FROM refunds WHERE booking_id = $1", [held.json.booking.id]);
+  assert.equal(rows.length, 1);
 });
 
 test("guest count above villa capacity is rejected", { todo: "PLAN P1-5" }, async () => {

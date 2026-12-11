@@ -123,10 +123,23 @@ const APP_TABLES = [
 
 const allMigrationFiles = async () => (await readMigrations()).map((m) => m.file);
 
-// A directory holding only 001_baseline.sql, for tests about what the baseline
-// alone does to a database.
-const baselineOnlyDir = async () =>
-  migrationDir({ "001_baseline.sql": await readFile(path.join(MIGRATIONS_DIR, "001_baseline.sql"), "utf8") });
+// A directory holding the real migrations up to and including `version`, to
+// put a database in the state just before a later one.
+const migrationsUpTo = async (version) => {
+  const files = {};
+  for (const m of await readMigrations()) {
+    if (m.version <= version) files[m.file] = await readFile(path.join(MIGRATIONS_DIR, m.file), "utf8");
+  }
+  return migrationDir(files);
+};
+
+// For tests about what the baseline alone does to a database.
+const baselineOnlyDir = () => migrationsUpTo("001");
+
+// Each row keeps only the columns it had before, so rows can be compared
+// across migrations that add columns.
+const sameColumnsAs = (rows, earlierRows) =>
+  rows.map((row, i) => Object.fromEntries(Object.keys(earlierRows[i] ?? {}).map((key) => [key, row[key]])));
 
 test("on an empty database the runner creates the full schema, and a second run changes nothing", async () => {
   await withDatabase(async (pool) => {
@@ -209,15 +222,20 @@ test("on a database the old boot code built, the runner succeeds, keeps every ro
     const rest = await runMigrations(pool, quiet);
     assert.deepEqual(rest.applied, (await allMigrationFiles()).slice(1));
     const after = await snapshot(pool);
-    // 002 turns each one-night block into the range [block_date, block_date + 1);
-    // every other row stays as it was.
+    // 002 turns each one-night block into the range [block_date, block_date + 1).
     assert.deepEqual(
       after.availability_blocks,
       before.availability_blocks.map((row) => ({ ...row, start_date: row.block_date, end_date: addDays(row.block_date, 1) })),
     );
     assert.equal(after.availability_blocks[0].start_date, "2031-08-01");
     assert.equal(after.availability_blocks[0].end_date, "2031-08-02");
-    assert.deepEqual({ ...after, availability_blocks: null }, { ...before, availability_blocks: null }, "a migration changed existing rows");
+    // 003 adds hold_expires_at, empty for a confirmed booking.
+    assert.deepEqual(after.bookings.map((row) => row.hold_expires_at), [null]);
+    // Otherwise every row stays as it was.
+    for (const table of Object.keys(before)) {
+      if (table === "availability_blocks") continue;
+      assert.deepEqual(sameColumnsAs(after[table], before[table]), before[table], `a migration changed rows of ${table}`);
+    }
     const upgraded = await schemaOf(pool);
     assert.deepEqual(upgraded.columns, fresh.columns, "an upgraded database has different columns from a fresh one");
     assert.deepEqual(upgraded.constraints, fresh.constraints, "an upgraded database has different constraints");
@@ -557,6 +575,115 @@ test("a migration waiting too long for a table lock gives up and rolls back inst
   });
 });
 
+// ── 003_booking_holds (PLAN P1-4) ──
+
+// A database at 002 with a guest, ready for bookings made by older code.
+const withDatabaseBefore003 = (work) =>
+  withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("002"), ...quiet });
+    const user = await pool.query(`INSERT INTO users (email, name, role) VALUES ('g@example.test', 'G', 'guest') RETURNING id`);
+    let n = 0;
+    const addBooking = async ({ status = "confirmed", checkIn, checkOut, createdAt = "NOW()", villaId = "sunrise" }) => {
+      n += 1;
+      const result = await pool.query(
+        `INSERT INTO bookings (booking_number, villa_id, guest_id, check_in_date, check_out_date, booking_status, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, ${createdAt}) RETURNING id`,
+        [`BK-OLD-${n}`, villaId, user.rows[0].id, checkIn, checkOut, status],
+      );
+      return result.rows[0].id;
+    };
+    return work(pool, addBooking);
+  });
+
+const bookingsOf = async (pool) =>
+  (await pool.query("SELECT * FROM bookings ORDER BY id")).rows;
+
+test("003: stale pending bookings are cancelled, recent ones get the hold they would have had, and the runner says so", async () => {
+  await withDatabaseBefore003(async (pool, addBooking) => {
+    const stale = await addBooking({ status: "pending", checkIn: "2031-07-08", checkOut: "2031-07-10", createdAt: "NOW() - INTERVAL '2 hours'" });
+    // A stale hold overlapping a confirmed stay was possible before (only
+    // confirmed rows were checked); it must not stop the constraint.
+    const confirmed = await addBooking({ checkIn: "2031-07-09", checkOut: "2031-07-12" });
+    const recent = await addBooking({ status: "pending", checkIn: "2031-08-01", checkOut: "2031-08-03", createdAt: "NOW() - INTERVAL '5 minutes'" });
+    const undated = await addBooking({ status: "pending", checkIn: "2031-09-01", checkOut: "2031-09-03", createdAt: "NULL" });
+    // A checkout that was started: its payment row stays 'pending' if the
+    // webhook never arrived, so the owner is told to check it.
+    await pool.query(
+      `INSERT INTO payments (booking_id, provider, provider_reference, amount, status) VALUES ($1, 'stripe', 'pi_lost', 100, 'pending')`,
+      [stale],
+    );
+    const before = await bookingsOf(pool);
+
+    const lines = [];
+    const result = await runMigrations(pool, { log: (line) => lines.push(line) });
+    assert.ok(result.applied.includes("003_booking_holds.sql"));
+    const log = lines.join("\n");
+    assert.match(log, /003_booking_holds\.sql: cancelled 2 pending bookings whose hold had expired: BK-OLD-1, BK-OLD-4/);
+    assert.match(log, /003_booking_holds\.sql: payment attempts on those bookings; check .* dashboard .*: BK-OLD-1 \(stripe pi_lost pending\)$/m);
+    // Only what a migration reports with RAISE NOTICE, not "already exists, skipping".
+    assert.doesNotMatch(log, /skipping/);
+
+    const after = await bookingsOf(pool);
+    const byId = Object.fromEntries(after.map((row) => [row.id, row]));
+    assert.equal(byId[stale].booking_status, "cancelled");
+    assert.equal(byId[undated].booking_status, "cancelled");
+    assert.equal(byId[recent].booking_status, "pending");
+    assert.equal(byId[recent].hold_expires_at.getTime() - byId[recent].created_at.getTime(), 15 * 60 * 1000);
+    assert.equal(byId[confirmed].booking_status, "confirmed");
+    assert.equal(byId[confirmed].hold_expires_at, null);
+    // Nothing else about any row changed, and nothing was deleted.
+    const untouched = (row) => ({ ...row, booking_status: null, updated_at: null, hold_expires_at: null });
+    assert.deepEqual(after.map(untouched), before.map((row) => untouched({ ...row, hold_expires_at: null })));
+
+    await assert.rejects(
+      pool.query(`INSERT INTO bookings (booking_number, villa_id, guest_id, check_in_date, check_out_date, booking_status)
+                  SELECT 'BK-NEW', 'sunrise', guest_id, '2031-08-02', '2031-08-04', 'confirmed' FROM bookings LIMIT 1`),
+      (error) => error.code === "23P01",
+    );
+  });
+});
+
+test("003: active bookings that share a night stop it, and nothing changes", async () => {
+  await withDatabaseBefore003(async (pool, addBooking) => {
+    await addBooking({ checkIn: "2031-07-08", checkOut: "2031-07-10" });
+    await addBooking({ status: "pending", checkIn: "2031-07-09", checkOut: "2031-07-11", createdAt: "NOW() - INTERVAL '1 minute'" });
+    await addBooking({ checkIn: "2031-07-10", checkOut: "2031-07-12", villaId: "sunset" }); // other villa
+    await addBooking({ status: "pending", checkIn: "2031-07-08", checkOut: "2031-07-10", createdAt: "NOW() - INTERVAL '1 day'" }); // stale
+    const before = await bookingsOf(pool);
+    const lines = [];
+    await assert.rejects(
+      runMigrations(pool, { log: (line) => lines.push(line) }),
+      /003_booking_holds\.sql failed and was rolled back: active bookings share a night: BK-OLD-1 \(sunrise confirmed 2031-07-08\.\.2031-07-10\) and BK-OLD-2 \(sunrise pending 2031-07-09\.\.2031-07-11\) \(If one of them is a pending booking made in the last 15 minutes/,
+    );
+    assert.deepEqual(await bookingsOf(pool), before);
+    // The stale hold was cancelled before the check failed, then rolled back:
+    // the log must not say it was cancelled.
+    assert.doesNotMatch(lines.join("\n"), /cancelled/);
+    assert.deepEqual(await appliedVersions(pool), ["001", "002"]);
+  });
+});
+
+test("003: an active booking whose check-out is before its check-in stops it", async () => {
+  await withDatabaseBefore003(async (pool, addBooking) => {
+    await addBooking({ checkIn: "2031-07-10", checkOut: "2031-07-08" });
+    await assert.rejects(runMigrations(pool, quiet), /check-out before check-in: BK-OLD-1/);
+    assert.deepEqual(await appliedVersions(pool), ["001", "002"]);
+  });
+});
+
+test("003: a pending booking with a succeeded payment stops it, and nothing changes", async () => {
+  // Money was taken but the booking never confirmed (e.g. a lost Stripe
+  // webhook). Cancelling it here would hide that; the owner decides.
+  await withDatabaseBefore003(async (pool, addBooking) => {
+    const id = await addBooking({ status: "pending", checkIn: "2031-07-08", checkOut: "2031-07-10", createdAt: "NOW() - INTERVAL '30 days'" });
+    await pool.query(`INSERT INTO payments (booking_id, provider, provider_reference, amount, status) VALUES ($1, 'stripe', 'pi_x', 100, 'succeeded')`, [id]);
+    const before = await bookingsOf(pool);
+    await assert.rejects(runMigrations(pool, quiet), /pending bookings with a succeeded payment: BK-OLD-1/);
+    assert.deepEqual(await bookingsOf(pool), before);
+    assert.deepEqual(await appliedVersions(pool), ["001", "002"]);
+  });
+});
+
 // Checksums of migrations that may already be applied somewhere. Editing one of
 // these files (even a comment) makes the production server refuse to boot, so it
 // must fail here, before deploying. Add each new file; change an existing value
@@ -564,6 +691,7 @@ test("a migration waiting too long for a table lock gives up and rolls back inst
 const PINNED_CHECKSUMS = {
   "001_baseline.sql": "73e12ad20e582c79bd64eb6ea1d2e6153f07fcc91d9e684b673caf71fd0a8aea",
   "002_block_ranges.sql": "1549e71ece1a69e926c3448b095571edbc0e8735e7c0ac875fe3112cc1248cc6",
+  "003_booking_holds.sql": "a4d695a7a3546214bf1110152730dc8c489bb2abd8e45b790a8f67dc41a78a36",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {

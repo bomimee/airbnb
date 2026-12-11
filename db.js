@@ -3,6 +3,7 @@ import dotenv from "dotenv";
 import { parseBigintAsNumber, parseDateAsString } from "./lib/pgTypes.js";
 import { getMigrationStatus, runMigrations } from "./lib/migrations.js";
 import { eachNight } from "./lib/dates.js";
+import { HOLD_MINUTES, MAX_HOLDS_PER_GUEST } from "./lib/holds.js";
 
 dotenv.config();
 
@@ -130,25 +131,32 @@ export const getAllBookings = async () => {
   return result.rows;
 };
 
-// The bookings that hold their nights. The one place this is defined: P1-4
-// adds unexpired pending holds once holds expire and are capped per guest
-// (counting them now would let any account hold the whole calendar).
-const ACTIVE_BOOKING = "booking_status = 'confirmed'";
+// The bookings that hold their nights; the one place this is defined.
+// Confirmed bookings, and pending ones while their payment hold lasts (P1-4).
+// A pending row whose hold lapsed is free here even before cancelHoldsThatLapsed
+// marks it cancelled; the exclusion constraint (003) still counts it, which is
+// why every writer cancels lapsed holds first.
+const ACTIVE_BOOKING =
+  "(booking_status = 'confirmed' OR (booking_status = 'pending' AND hold_expires_at > NOW()))";
 
-// Runs `work(client)` in a transaction holding a lock on the villa's nights,
-// so writes that read the nights and then change them do not interleave.
-// Block writes use it now; booking creation must take it too once pending
-// holds count (P1-4). A transaction-level advisory lock, so it also holds
-// behind Neon's transaction-mode pooler. The hash is only ever an argument,
-// never a result column (BIGINT results above 2^53 throw, lib/pgTypes.js),
-// and a single bigint key cannot collide with the migration runner's two
-// int4 keys.
-const withVillaLock = async (villaId, work) => {
+const villaLock = (villaId) => `villa-nights:${villaId}`;
+const guestLock = (guestId) => `guest-holds:${guestId}`;
+
+// Runs `work(client)` in a transaction holding the given locks, so writes that
+// read a villa's nights (or a guest's holds) and then change them do not
+// interleave. Locks are taken in sorted order, so two transactions cannot wait
+// on each other. Transaction-level advisory locks also hold behind Neon's
+// transaction-mode pooler. The hash is only ever an argument, never a result
+// column (BIGINT results above 2^53 throw, lib/pgTypes.js), and single bigint
+// keys cannot collide with the migration runner's two int4 keys.
+const withLocks = async (keys, work) => {
   const client = await pool.connect();
   let connectionBroken = false;
   try {
     await client.query("BEGIN");
-    await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`villa-nights:${villaId}`]);
+    for (const key of [...keys].sort()) {
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [key]);
+    }
     const result = await work(client);
     await client.query("COMMIT");
     return result;
@@ -163,6 +171,19 @@ const withVillaLock = async (villaId, work) => {
     client.release(connectionBroken || undefined);
   }
 };
+
+const conflict = (message) => Object.assign(new Error(message), { status: 409 });
+
+// Pending bookings of the villa whose hold lapsed become cancelled (kept, not
+// deleted). Call under the villa lock before writing nights: the exclusion
+// constraint still counts them. P3-4 also runs this on a schedule.
+const cancelHoldsThatLapsed = (db, villaId) =>
+  db.query(
+    `UPDATE bookings SET booking_status = 'cancelled', updated_at = NOW()
+      WHERE villa_id = $1 AND booking_status = 'pending'
+        AND (hold_expires_at IS NULL OR hold_expires_at <= NOW())`,
+    [villaId],
+  );
 
 // Stays and blocks are [start, end) ranges of nights, so two ranges share a
 // night when each starts before the other ends.
@@ -186,8 +207,8 @@ export const isBookingConflict = (villaId, checkInDate, checkOutDate, excludeBoo
 // Every range of nights in [from, to) that cannot be booked: active bookings
 // and host blocks (PLAN P1-3). Only the dates come back, never who holds them,
 // because the public calendar is built from this (invariant 10).
-export const getTakenRanges = async (villaId, from, to) => {
-  const result = await pool.query(
+export const getTakenRanges = async (villaId, from, to, db = pool) => {
+  const result = await db.query(
     `SELECT check_in_date AS start_date, check_out_date AS end_date
        FROM bookings
       WHERE villa_id = $1 AND ${ACTIVE_BOOKING}
@@ -220,10 +241,12 @@ export const getAllBlockedDates = async () => {
   return blockedDates;
 };
 
-// Blocks the nights [startDate, endDate) unless an active booking holds one of
-// them; then returns null and stores nothing (invariant 3).
+// Blocks the nights [startDate, endDate) unless an active booking (a confirmed
+// stay or a live hold) has one of them; then returns null and stores nothing
+// (invariant 3). Same villa lock as booking creation.
 export const createBlockUnlessBooked = ({ villaId, startDate, endDate, reason = null }) =>
-  withVillaLock(villaId, async (client) => {
+  withLocks([villaLock(villaId)], async (client) => {
+    await cancelHoldsThatLapsed(client, villaId);
     if (await findBookingConflict(client, villaId, startDate, endDate)) return null;
     const result = await client.query(
       `INSERT INTO availability_blocks (villa_id, start_date, end_date, reason)
@@ -241,7 +264,7 @@ export const createBlockUnlessBooked = ({ villaId, startDate, endDate, reason = 
 // first replaced and cannot see the new pieces). P1-7: this removes blocks of
 // every source and copies only these columns; imported blocks need their own rule.
 export const unblockNights = (villaId, from, to) =>
-  withVillaLock(villaId, (client) =>
+  withLocks([villaLock(villaId)], (client) =>
     client.query(
       `WITH removed AS (
          DELETE FROM availability_blocks
@@ -256,51 +279,70 @@ export const unblockNights = (villaId, from, to) =>
     ),
   );
 
-export const createBooking = async ({
-  villaId,
-  guestId,
-  checkInDate,
-  checkOutDate,
-  guests,
-  nights,
-  pricePerNight,
-  totalAmount,
-  paymentStatus = "pending",
-  bookingStatus = "pending",
-}) => {
-  // Timestamp-based prefix + random suffix: practically collision-free
-  const bookingNumber = `BK-${Date.now().toString(36).toUpperCase()}${Math.floor(100 + Math.random() * 900)}`;
-  const result = await pool.query(
-    `INSERT INTO bookings (
-       booking_number,
-       villa_id,
-       guest_id,
-       check_in_date,
-       check_out_date,
-       guests,
-       nights,
-       price_per_night,
-       total_amount,
-       payment_status,
-       booking_status
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-     RETURNING id, booking_number, villa_id, guest_id, check_in_date, check_out_date, guests, nights, price_per_night, total_amount, payment_status, booking_status, created_at`,
-    [
-      bookingNumber,
-      villaId,
-      guestId,
-      checkInDate,
-      checkOutDate,
-      guests,
-      nights,
-      pricePerNight,
-      totalAmount,
-      paymentStatus,
-      bookingStatus,
-    ],
-  );
-  return result.rows[0];
-};
+const BOOKING_COLUMNS =
+  "id, booking_number, villa_id, guest_id, check_in_date, check_out_date, guests, nights, " +
+  "price_per_night, total_amount, payment_status, booking_status, hold_expires_at, created_at";
+
+// Makes a payment hold: a pending booking that keeps [checkInDate, checkOutDate)
+// for HOLD_MINUTES (PLAN P1-4). One transaction under the guest's and the
+// villa's locks:
+//   1. the villa's lapsed holds are cancelled;
+//   2. the same guest asking again for the same stay at the same price gets
+//      their live hold back unchanged (reused: true; the hold is not extended);
+//   3. the guest's other live holds beyond MAX_HOLDS_PER_GUEST - 1 are
+//      released, oldest first;
+//   4. a booked or blocked night is a 409, and everything above rolls back,
+//      so a failed request leaves the guest's existing hold alone;
+//   5. insert. The exclusion constraint is the last line: 23P01 is a 409 too.
+// Amounts come from the server's quote (invariant 4) and are stored with the
+// booking (invariant 5).
+export const createBookingHold = ({ villaId, guestId, checkInDate, checkOutDate, guests, nights, pricePerNight, totalAmount }) =>
+  withLocks([guestLock(guestId), villaLock(villaId)], async (client) => {
+    await cancelHoldsThatLapsed(client, villaId);
+
+    const existing = await client.query(
+      `SELECT ${BOOKING_COLUMNS} FROM bookings
+        WHERE guest_id = $1 AND villa_id = $2 AND check_in_date = $3 AND check_out_date = $4
+          AND guests = $5 AND total_amount = $6
+          AND booking_status = 'pending' AND hold_expires_at > NOW()
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1`,
+      [guestId, villaId, checkInDate, checkOutDate, guests, totalAmount],
+    );
+    if (existing.rowCount > 0) return { booking: existing.rows[0], reused: true };
+
+    await client.query(
+      `UPDATE bookings SET booking_status = 'cancelled', updated_at = NOW()
+        WHERE id IN (
+          SELECT id FROM bookings
+           WHERE guest_id = $1 AND booking_status = 'pending' AND hold_expires_at > NOW()
+           ORDER BY created_at DESC, id DESC
+          OFFSET $2
+        )`,
+      [guestId, MAX_HOLDS_PER_GUEST - 1],
+    );
+
+    if ((await getTakenRanges(villaId, checkInDate, checkOutDate, client)).length > 0) {
+      throw conflict("Selected dates are no longer available");
+    }
+
+    // Timestamp-based prefix + random suffix: practically collision-free
+    const bookingNumber = `BK-${Date.now().toString(36).toUpperCase()}${Math.floor(100 + Math.random() * 900)}`;
+    try {
+      const result = await client.query(
+        `INSERT INTO bookings (
+           booking_number, villa_id, guest_id, check_in_date, check_out_date, guests, nights,
+           price_per_night, total_amount, payment_status, booking_status, hold_expires_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending', 'pending', NOW() + make_interval(mins => $10))
+         RETURNING ${BOOKING_COLUMNS}`,
+        [bookingNumber, villaId, guestId, checkInDate, checkOutDate, guests, nights, pricePerNight, totalAmount, HOLD_MINUTES],
+      );
+      return { booking: result.rows[0], reused: false };
+    } catch (error) {
+      if (error.code === "23P01") throw conflict("Selected dates are no longer available");
+      throw error;
+    }
+  });
 
 export const createPayment = async ({
   bookingId,
@@ -346,12 +388,28 @@ export const updatePaymentStatus = async (paymentId, status) => {
   return result.rows[0] || null;
 };
 
+// Confirms a booking whose payment succeeded, only while its hold is live. The
+// constraint and the hold keep its nights free of other stays.
+//   { outcome: "confirmed", booking }          this call confirmed it
+//   { outcome: "already_confirmed", booking }  confirmed before (capture and webhook
+//                                              both arrive): nothing to do, no refund
+//   { outcome: "not_live", booking }           cancelled, or its hold lapsed: nothing
+//                                              changed; P3-3 refunds that payment
+//   { outcome: "not_found", booking: null }
+// The second query runs only after the UPDATE found nothing to confirm; it is a
+// new statement, so it sees a concurrent confirmation that the UPDATE waited for.
 export const markBookingPaid = async (bookingId) => {
-  const result = await pool.query(
-    `UPDATE bookings SET payment_status = 'paid', booking_status = 'confirmed', updated_at = NOW() WHERE id = $1 RETURNING *`,
+  const updated = await pool.query(
+    `UPDATE bookings SET payment_status = 'paid', booking_status = 'confirmed', updated_at = NOW()
+      WHERE id = $1 AND booking_status = 'pending' AND hold_expires_at > NOW()
+      RETURNING *`,
     [bookingId],
   );
-  return result.rows[0] || null;
+  if (updated.rowCount > 0) return { outcome: "confirmed", booking: updated.rows[0] };
+  const current = await pool.query("SELECT * FROM bookings WHERE id = $1", [bookingId]);
+  const booking = current.rows[0] || null;
+  if (!booking) return { outcome: "not_found", booking: null };
+  return { outcome: booking.booking_status === "confirmed" ? "already_confirmed" : "not_live", booking };
 };
 
 export const cancelBooking = async (bookingId, guestId) => {
@@ -412,25 +470,6 @@ export const getBookingById = async (bookingId) => {
     [bookingId],
   );
   return result.rows[0] || null;
-};
-
-export const getPendingBooking = async (userId, villaId, checkInDate, checkOutDate) => {
-  const result = await pool.query(
-    `SELECT * FROM bookings
-     WHERE guest_id = $1 AND villa_id = $2 AND booking_status = 'pending'
-       AND check_in_date = $3 AND check_out_date = $4
-     ORDER BY created_at DESC LIMIT 1`,
-    [userId, villaId, checkInDate, checkOutDate],
-  );
-  return result.rows[0] || null;
-};
-
-export const clearPendingBookings = async (userId, villaId) => {
-  await pool.query(
-    `UPDATE bookings SET booking_status = 'cancelled', updated_at = NOW()
-     WHERE guest_id = $1 AND villa_id = $2 AND booking_status = 'pending'`,
-    [userId, villaId],
-  );
 };
 
 export const completePastBookings = async () => {

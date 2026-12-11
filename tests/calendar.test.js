@@ -315,12 +315,7 @@ test("the old one-date toggle endpoint is gone", async () => {
   assert.equal(res.status, 404);
 });
 
-// ───────────── Known gaps. Remove `todo` when the PLAN task is done. ─────────────
-
-test("a guest's unexpired hold takes its nights in the calendar, availability and host blocks", { todo: "PLAN P1-4" }, async () => {
-  // Until P1-4 only confirmed bookings hold nights: pending holds neither
-  // expire nor are capped yet, so counting them would let any account hold
-  // the whole calendar.
+test("a guest's unexpired hold takes its nights in the calendar, availability and host blocks", async () => {
   const villaId = await env.seedVilla();
   const held = await book(guest.token, villaId, daysFromNow(160), daysFromNow(162));
   assert.equal(held.status, 201);
@@ -332,4 +327,28 @@ test("a guest's unexpired hold takes its nights in the calendar, availability an
   );
   assert.equal(availability.json.available, false);
   assert.equal((await block(villaId, daysFromNow(161), daysFromNow(162))).status, 409);
+});
+
+test("a booking request and a host block for the same night at once: exactly one succeeds", async () => {
+  // Both take the villa lock; without it each could check before the other
+  // wrote, leaving a booking on a blocked night (invariant 3). The exclusion
+  // constraint only covers bookings against bookings.
+  for (let round = 0; round < 5; round++) {
+    const villaId = await env.seedVilla();
+    const me = await env.createUser();
+    const [booked, blocked] = await Promise.all([
+      book(me.token, villaId, daysFromNow(170), daysFromNow(172)),
+      block(villaId, daysFromNow(171), daysFromNow(172)),
+    ]);
+    assert.deepEqual([booked.status, blocked.status].sort(), [201, 409], `round ${round}`);
+  }
+});
+
+test("a host may block nights whose hold has expired; the expired hold is cancelled", async () => {
+  const villaId = await env.seedVilla();
+  const held = await book(guest.token, villaId, daysFromNow(175), daysFromNow(177));
+  await env.pool.query("UPDATE bookings SET hold_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1", [held.json.booking.id]);
+  assert.equal((await block(villaId, daysFromNow(175), daysFromNow(177))).status, 201);
+  const { rows } = await env.pool.query("SELECT booking_status FROM bookings WHERE id = $1", [held.json.booking.id]);
+  assert.equal(rows[0].booking_status, "cancelled");
 });
