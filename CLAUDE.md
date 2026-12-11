@@ -25,6 +25,7 @@
 | `npm run verify` | **완료 판정.** lint 래칫 → 빌드 → API 테스트. 이게 통과해야 작업이 끝난 것 |
 | `npm test` | 테스트만. 일부만: `npm test -- --test-name-pattern="refund"` |
 | `npm run dev:local` | 로컬 임베디드 DB로 API 서버 실행(4000). 계정 `host@local.test` / `guest@local.test`, 비밀번호 `localdev123` |
+| `npm run dev:local:paypal` | 위와 같지만 `.env`의 PayPal **sandbox** 키를 싣는다(수동 결제 확인용). 기본 `dev:local`은 결제 키를 모두 비운다. `PAYPAL_ENV`가 sandbox가 아니면 시작하지 않는다 |
 | `npm run dev` | 프론트(5173). UI 확인은 `dev:local`과 함께 띄워서 한다 |
 | `npm run lint` | 전체 ESLint 출력(기존 오류 포함) |
 | `npm run migrate` | `.env`의 DB에 [sql/migrations/](sql/migrations/)를 적용(`-- --status`는 조회만). **소유자가 배포 때 실행한다.** 에이전트는 실행하지 않는다(가드가 막는다). 서버는 적용 안 된 마이그레이션이 있으면 부팅을 거부한다 |

@@ -13,7 +13,8 @@
     "test": "node scripts/harness/run-tests.mjs",
     "lint:ratchet": "node scripts/harness/lint-ratchet.mjs",
     "verify": "node scripts/harness/verify.mjs",
-    "dev:local": "node scripts/harness/dev-local.mjs"
+    "dev:local": "node scripts/harness/dev-local.mjs",
+    "dev:local:paypal": "node scripts/harness/dev-local.mjs --paypal-sandbox"
   },
   "dependencies": {
     "bcrypt": "^5.1.1",

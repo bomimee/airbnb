@@ -15,6 +15,7 @@ import { randomUUID } from "node:crypto";
 import EmbeddedPostgres from "embedded-postgres";
 import pkg from "pg";
 import { addDays, todayInVillaTz } from "../../lib/dates.js";
+import { PAYMENT_KEY_NAMES } from "../../lib/payments/config.js";
 
 const getFreePort = () =>
   new Promise((resolve, reject) => {
@@ -54,7 +55,7 @@ export const startTestEnv = async () => {
   process.env.GOOGLE_CLIENT_ID = "";
   process.env.GOOGLE_CLIENT_SECRET = "";
   // Payment providers stay off: tests never call the network (fake adapters only).
-  for (const key of ["PAYPAL_CLIENT_ID", "PAYPAL_CLIENT_SECRET", "PAYPAL_WEBHOOK_ID", "XENDIT_SECRET_KEY", "XENDIT_WEBHOOK_TOKEN"]) {
+  for (const key of PAYMENT_KEY_NAMES) {
     process.env[key] = "";
   }
 
