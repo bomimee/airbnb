@@ -1,7 +1,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { startTestEnv, daysFromNow } from "./helpers/testEnv.js";
-import { addDays, todayInVillaTz } from "../lib/dates.js";
+import { addDays, addMonths, todayInVillaTz } from "../lib/dates.js";
 
 let env;
 let guest;
@@ -437,6 +437,86 @@ test("a write that skips the villa lock still cannot double book: the constraint
   assert.equal(rows[0].n, 0);
 });
 
+// ───────────── Input validation and stay rules (PLAN P1-5) ─────────────
+
+test("guest count above villa capacity is rejected", async () => {
+  const villaId = await env.seedVilla({ capacity: 4 });
+  const me = await env.createUser();
+  for (const guests of [9, 5]) {
+    const res = await book(me.token, villaId, daysFromNow(100), daysFromNow(102), guests);
+    assert.equal(res.status, 400, `${guests} guests`);
+    assert.match(res.json.error, /at most 4 guests/);
+  }
+  assert.equal((await book(me.token, villaId, daysFromNow(100), daysFromNow(102), 4)).status, 201);
+});
+
+test("guests must be a whole number from 1", async () => {
+  const villaId = await env.seedVilla();
+  const me = await env.createUser();
+  for (const guests of [0, -1, 2.5, "2", null, undefined, [2]]) {
+    const res = await env.api("/api/bookings", {
+      token: me.token,
+      body: { villaId, checkInDate: daysFromNow(100), checkOutDate: daysFromNow(102), guests },
+    });
+    assert.equal(res.status, 400, JSON.stringify(guests));
+    assert.match(res.json.error, /^guests: /);
+  }
+});
+
+test("a stay must fit the villa's minimum and maximum nights", async () => {
+  const villaId = await env.seedVilla();
+  await env.pool.query("UPDATE properties SET min_nights = 3, max_nights = 7 WHERE villa_id = $1", [villaId]);
+  const me = await env.createUser();
+  const short = await book(me.token, villaId, daysFromNow(110), daysFromNow(112));
+  assert.equal(short.status, 400);
+  assert.match(short.json.error, /at least 3 nights/);
+  const long = await book(me.token, villaId, daysFromNow(110), daysFromNow(118));
+  assert.equal(long.status, 400);
+  assert.match(long.json.error, /at most 7 nights/);
+  assert.equal((await book(me.token, villaId, daysFromNow(110), daysFromNow(113))).status, 201);
+  assert.equal((await book(me.token, villaId, daysFromNow(120), daysFromNow(127))).status, 201);
+});
+
+test("by default a villa takes 1 to 30 nights that check out at most 18 months from today", async () => {
+  const villaId = await env.seedVilla();
+  const me = await env.createUser();
+  assert.equal((await book(me.token, villaId, daysFromNow(130), daysFromNow(131))).status, 201);
+  assert.equal((await book(me.token, villaId, daysFromNow(130), daysFromNow(160))).status, 201);
+  assert.equal((await book(me.token, villaId, daysFromNow(130), daysFromNow(161))).status, 400);
+
+  const windowEnd = addMonths(todayInVillaTz(), 18);
+  assert.equal((await book(me.token, villaId, addDays(windowEnd, -2), windowEnd)).status, 201);
+  const beyond = await book(me.token, villaId, addDays(windowEnd, -1), addDays(windowEnd, 1));
+  assert.equal(beyond.status, 400);
+  assert.match(beyond.json.error, new RegExp(`check out by ${windowEnd}`));
+  // Before P1-5 this priced ~2.9 million nights one by one.
+  assert.equal((await book(me.token, villaId, daysFromNow(1), "9999-12-31")).status, 400);
+});
+
+test("a booking request is checked field by field before anything is booked", async () => {
+  const villaId = await env.seedVilla();
+  const me = await env.createUser();
+  const good = { villaId, checkInDate: daysFromNow(140), checkOutDate: daysFromNow(142), guests: 2 };
+  for (const [body, field] of [
+    [{ ...good, villaId: undefined }, "villaId"],
+    [{ ...good, villaId: 7 }, "villaId"],
+    [{ ...good, villaId: "sun\u0000rise" }, "villaId"],
+    [{ ...good, villaId: "../sunrise" }, "villaId"],
+    [{ ...good, checkInDate: 20310708 }, "checkInDate/checkOutDate"],
+    [{ ...good, checkInDate: [daysFromNow(140)] }, "checkInDate/checkOutDate"],
+    [{ ...good, checkOutDate: "2031-02-29" }, "checkInDate/checkOutDate"],
+    [{ ...good, checkOutDate: daysFromNow(140) }, "checkInDate/checkOutDate"],
+    [[good], null],
+  ]) {
+    const res = await env.api("/api/bookings", { token: me.token, body });
+    assert.equal(res.status, 400, JSON.stringify(body));
+    if (field) assert.ok(res.json.error.startsWith(`${field}: `), `${res.json.error} for ${JSON.stringify(body)}`);
+  }
+  assert.equal((await env.api("/api/bookings", { token: me.token, body: { ...good, villaId: "no-such-villa" } })).status, 404);
+  const { rows } = await env.pool.query("SELECT count(*)::int AS n FROM bookings WHERE guest_id = $1", [me.id]);
+  assert.equal(rows[0].n, 0);
+});
+
 // ───────────── Known gaps. Remove `todo` when the PLAN task is done. ─────────────
 
 test("a payment that arrives for an expired hold is queued for a full refund", { todo: "PLAN P3-3" }, async () => {
@@ -450,10 +530,4 @@ test("a payment that arrives for an expired hold is queued for a full refund", {
   await markBookingPaid(held.json.booking.id);
   const { rows } = await env.pool.query("SELECT amount FROM refunds WHERE booking_id = $1", [held.json.booking.id]);
   assert.equal(rows.length, 1);
-});
-
-test("guest count above villa capacity is rejected", { todo: "PLAN P1-5" }, async () => {
-  const villaId = await env.seedVilla({ capacity: 4 });
-  const res = await book(guest.token, villaId, daysFromNow(100), daysFromNow(102), 9);
-  assert.equal(res.status, 400);
 });

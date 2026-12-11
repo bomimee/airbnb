@@ -684,6 +684,29 @@ test("003: a pending booking with a succeeded payment stops it, and nothing chan
   });
 });
 
+// ── 004_stay_rules (PLAN P1-5) ──
+
+test("004: existing villas get the default stay rules, and rules that make no sense are refused", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("003"), ...quiet });
+    await pool.query(`INSERT INTO properties (villa_id, title, capacity) VALUES ('sunrise', 'Sunrise', 4)`);
+    await runMigrations(pool, quiet);
+    const { rows } = await pool.query("SELECT capacity, min_nights, max_nights, booking_window_months FROM properties");
+    assert.deepEqual(rows, [{ capacity: 4, min_nights: 1, max_nights: 30, booking_window_months: 18 }]);
+    for (const change of [
+      "min_nights = 0",
+      "max_nights = 0",
+      "min_nights = 5, max_nights = 4",
+      "max_nights = 366",
+      "booking_window_months = 0",
+      "booking_window_months = 37",
+    ]) {
+      await assert.rejects(pool.query(`UPDATE properties SET ${change}`), (error) => error.code === "23514", change);
+    }
+    await pool.query("UPDATE properties SET min_nights = 2, max_nights = 365, booking_window_months = 36");
+  });
+});
+
 // Checksums of migrations that may already be applied somewhere. Editing one of
 // these files (even a comment) makes the production server refuse to boot, so it
 // must fail here, before deploying. Add each new file; change an existing value
@@ -692,6 +715,7 @@ const PINNED_CHECKSUMS = {
   "001_baseline.sql": "73e12ad20e582c79bd64eb6ea1d2e6153f07fcc91d9e684b673caf71fd0a8aea",
   "002_block_ranges.sql": "1549e71ece1a69e926c3448b095571edbc0e8735e7c0ac875fe3112cc1248cc6",
   "003_booking_holds.sql": "a4d695a7a3546214bf1110152730dc8c489bb2abd8e45b790a8f67dc41a78a36",
+  "004_stay_rules.sql": "a8001bcabbb8b2288edd128ca48514223f53d2689450e3109cda3a14b2cb3244",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {

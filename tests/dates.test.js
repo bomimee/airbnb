@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import {
   isDateString,
   addDays,
+  addMonths,
   nightsBetween,
   eachNight,
   todayInVillaTz,
@@ -50,6 +51,19 @@ test("addDays crosses month ends, year ends and leap days", () => {
   assert.equal(addDays("2031-03-01", -1), "2031-02-28");
   assert.equal(addDays("2031-07-08", 0), "2031-07-08");
   assert.equal(addDays("2031-07-08", 366), "2032-07-08");
+});
+
+test("addMonths keeps the day of the month, or ends on the last day of a shorter month", () => {
+  assert.equal(addMonths("2026-12-11", 18), "2028-06-11");
+  assert.equal(addMonths("2026-08-31", 18), "2028-02-29", "leap year");
+  assert.equal(addMonths("2027-08-31", 18), "2029-02-28");
+  assert.equal(addMonths("2031-01-31", 1), "2031-02-28");
+  assert.equal(addMonths("2031-01-30", 3), "2031-04-30");
+  assert.equal(addMonths("2031-03-31", -1), "2031-02-28");
+  assert.equal(addMonths("2031-11-15", 2), "2032-01-15");
+  assert.equal(addMonths("2031-07-08", 0), "2031-07-08");
+  assert.throws(() => addMonths("2031-07-08", 1.5), TypeError);
+  assert.throws(() => addMonths("2031-02-30", 1), TypeError);
 });
 
 test("nightsBetween counts whole days, negative when reversed", () => {

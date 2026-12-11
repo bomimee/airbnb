@@ -45,6 +45,21 @@ test("calendar days: one per night of [from, to), taken and past nights unavaila
   for (const day of days) assert.deepEqual(Object.keys(day).sort(), ["available", "date", "price"]);
 });
 
+test("calendar days: nights from the end of the booking window on are unavailable", () => {
+  const days = calendarDays({
+    from: "2031-07-06",
+    to: "2031-07-10",
+    today: "2031-07-01",
+    windowEnd: "2031-07-08",
+    takenRanges: [],
+    rateFor: () => 1,
+  });
+  assert.deepEqual(
+    days.map((d) => [d.date, d.available]),
+    [["2031-07-06", true], ["2031-07-07", true], ["2031-07-08", false], ["2031-07-09", false]],
+  );
+});
+
 test("calendar days cross month and year ends", () => {
   const days = calendarDays({ from: "2031-12-30", to: "2032-01-02", today: "2031-01-01", takenRanges: [], rateFor: () => 1 });
   assert.deepEqual(days.map((d) => d.date), ["2031-12-30", "2031-12-31", "2032-01-01"]);

@@ -50,9 +50,20 @@ import {
 } from "./db.js";
 import { requireJwtSecret } from "./lib/secrets.js";
 import { describeSchemaProblems } from "./lib/migrations.js";
-import { addDays, isDateString, nightsBetween, todayInVillaTz } from "./lib/dates.js";
-import { MAX_BLOCK_NIGHTS, MAX_CALENDAR_NIGHTS, calendarDays, nightRangeError } from "./lib/availability.js";
+import { addDays, nightsBetween, todayInVillaTz } from "./lib/dates.js";
+import { calendarDays } from "./lib/availability.js";
 import { nightlyRate } from "./lib/pricing.js";
+import { bookingWindowEnd, stayRuleError, stayRulesOf } from "./lib/stayRules.js";
+import {
+  availabilityQuerySchema,
+  blockRequestSchema,
+  bookingRequestSchema,
+  calendarQuerySchema,
+  checkInput,
+  MAX_STAY_NIGHTS,
+  unblockQuerySchema,
+  villaParamSchema,
+} from "./lib/validation.js";
 
 dotenv.config();
 
@@ -102,32 +113,54 @@ const requireRole = (...roles) => (req, res, next) => {
   next();
 };
 
+// Validates `input` with a schema from lib/validation.js (PLAN P1-5). Returns
+// the parsed data, or answers 400 with the first problem and returns null.
+const validInput = (res, schema, input) => {
+  const { data, error } = checkInput(schema, input);
+  if (error) {
+    res.status(400).json({ error });
+    return null;
+  }
+  return data;
+};
+
+// Every route with a :villaId checks its format first, so a malformed id (a
+// NUL byte used to be a database error, #38) is a 400 and never reaches a query.
+app.param("villaId", (req, res, next, villaId) => {
+  if (validInput(res, villaParamSchema, { villaId })) next();
+});
+
 const CLEANING_FEE = 50;
 const TAX_RATE = 0.12;
 
-// The price of each night of a villa. Booking totals and the public calendar
-// both use it, so the calendar shows what a booking is charged (invariant 4).
-const loadNightlyRates = async (villaId) => {
+// A villa's stay rules and the price of each of its nights. Booking totals,
+// the availability endpoint and the public calendar all use it, so the
+// calendar shows what a booking accepts and is charged (invariant 4).
+const loadVilla = async (villaId) => {
   const property = await getPropertyByVillaId(villaId);
   if (!property) {
     throw Object.assign(new Error("Property not found"), { status: 404 });
   }
   const basePrice = Number(property.price_per_night) || 0;
-  const rules = await getDatePricingByVillaId(villaId);
-  return (night) => nightlyRate(night, basePrice, rules);
+  const pricingRules = await getDatePricingByVillaId(villaId);
+  return {
+    stayRules: stayRulesOf(property),
+    rateFor: (night) => nightlyRate(night, basePrice, pricingRules),
+  };
 };
 
-const calculateStayTotal = async (villaId, checkInDate, checkOutDate) => {
-  const rateFor = await loadNightlyRates(villaId);
-
+// The price of the stay [checkInDate, checkOutDate), priced night by night.
+// Callers check the villa's stay rules first (max_nights <= 365); the limit
+// here keeps a caller that forgets from walking millions of nights.
+const calculateStayTotal = (rateFor, checkInDate, checkOutDate) => {
   const nights = nightsBetween(checkInDate, checkOutDate);
   if (nights < 1) {
     throw Object.assign(new Error("Check-out date must be after check-in date"), { status: 400 });
   }
+  if (nights > MAX_STAY_NIGHTS) {
+    throw Object.assign(new Error(`A stay may be at most ${MAX_STAY_NIGHTS} nights`), { status: 400 });
+  }
 
-  // Nights of [checkIn, checkOut). Walked one at a time, not collected into an
-  // array: there is no maximum stay yet (P1-5), so a far checkout date would
-  // otherwise allocate millions of strings.
   let nightlyTotal = 0;
   for (let night = checkInDate; night < checkOutDate; night = addDays(night, 1)) {
     nightlyTotal += rateFor(night);
@@ -142,19 +175,6 @@ const calculateStayTotal = async (villaId, checkInDate, checkOutDate) => {
     serviceTax,
     totalAmount: nightlyTotal + cleaningFee + serviceTax,
   };
-};
-
-const assertDatesValid = (checkInDate, checkOutDate) => {
-  if (!isDateString(checkInDate) || !isDateString(checkOutDate)) {
-    throw Object.assign(new Error("Invalid dates"), { status: 400 });
-  }
-  // YYYY-MM-DD strings compare in date order. "Today" is the villa's (Bali).
-  if (checkInDate < todayInVillaTz()) {
-    throw Object.assign(new Error("Check-in date cannot be in the past"), { status: 400 });
-  }
-  if (checkOutDate <= checkInDate) {
-    throw Object.assign(new Error("Check-out date must be after check-in date"), { status: 400 });
-  }
 };
 
 const computeRefundPolicy = (booking) => {
@@ -328,9 +348,14 @@ app.get("/api/villa-configs", async (req, res) => {
 });
 
 app.put("/api/villa-configs", authenticate, requireRole("host", "admin"), async (req, res) => {
-  const { configs } = req.body;
+  const { configs } = req.body || {};
   if (!configs || typeof configs !== "object") {
     return res.status(400).json({ error: "Invalid config payload" });
+  }
+  // A villa is created here, so its id must be one the :villaId routes accept
+  // (P1-5); otherwise its photos, calendar and bookings could never be reached.
+  for (const villaId of Object.keys(configs)) {
+    if (!validInput(res, villaParamSchema, { villaId })) return;
   }
 
   try {
@@ -608,14 +633,9 @@ app.get("/api/blocked-dates", authenticate, async (req, res) => {
 // every later read of the blocks fail.
 app.post("/api/properties/:villaId/blocks", authenticate, requireRole("host", "admin"), async (req, res) => {
   const { villaId } = req.params;
-  const { startDate, endDate, reason } = req.body || {};
-  const rangeError = nightRangeError(startDate, endDate, MAX_BLOCK_NIGHTS);
-  if (rangeError) {
-    return res.status(400).json({ error: `startDate/endDate: ${rangeError}` });
-  }
-  if (reason != null && (typeof reason !== "string" || reason.length > 500)) {
-    return res.status(400).json({ error: "reason must be text of at most 500 characters" });
-  }
+  const input = validInput(res, blockRequestSchema, req.body);
+  if (!input) return;
+  const { startDate, endDate, reason } = input;
 
   try {
     const property = await getPropertyByVillaId(villaId);
@@ -641,11 +661,9 @@ app.post("/api/properties/:villaId/blocks", authenticate, requireRole("host", "a
 // a longer block outside that range stay blocked.
 app.delete("/api/properties/:villaId/blocks", authenticate, requireRole("host", "admin"), async (req, res) => {
   const { villaId } = req.params;
-  const { startDate, endDate } = req.query;
-  const rangeError = nightRangeError(startDate, endDate);
-  if (rangeError) {
-    return res.status(400).json({ error: `startDate/endDate: ${rangeError}` });
-  }
+  const input = validInput(res, unblockQuerySchema, req.query);
+  if (!input) return;
+  const { startDate, endDate } = input;
 
   try {
     const property = await getPropertyByVillaId(villaId);
@@ -660,24 +678,31 @@ app.delete("/api/properties/:villaId/blocks", authenticate, requireRole("host", 
   }
 });
 
-// Public: which nights of [from, to) can be booked, and their price. Says
-// nothing about who booked or why a night is blocked (invariant 10).
+// Public: which nights of [from, to) can be booked, their price, and the
+// villa's stay rules (P1-5). Says nothing about who booked or why a night is
+// blocked (invariant 10).
 app.get("/api/properties/:villaId/calendar", async (req, res) => {
   const { villaId } = req.params;
-  const { from, to } = req.query;
-  const rangeError = nightRangeError(from, to, MAX_CALENDAR_NIGHTS);
-  if (rangeError) {
-    return res.status(400).json({ error: `from/to: ${rangeError}` });
-  }
+  const input = validInput(res, calendarQuerySchema, req.query);
+  if (!input) return;
+  const { from, to } = input;
 
   try {
-    const rateFor = await loadNightlyRates(villaId);
+    const { stayRules, rateFor } = await loadVilla(villaId);
     const takenRanges = await getTakenRanges(villaId, from, to);
+    const today = todayInVillaTz();
+    const windowEnd = bookingWindowEnd(today, stayRules);
     res.json({
       villaId,
       from,
       to,
-      days: calendarDays({ from, to, today: todayInVillaTz(), takenRanges, rateFor }),
+      stayRules: {
+        minNights: stayRules.minNights,
+        maxNights: stayRules.maxNights,
+        maxGuests: stayRules.maxGuests,
+        lastCheckOut: windowEnd,
+      },
+      days: calendarDays({ from, to, today, windowEnd, takenRanges, rateFor }),
     });
   } catch (error) {
     if (error.status) {
@@ -746,20 +771,20 @@ app.delete("/api/properties/:villaId/pricing/:pricingId", authenticate, async (r
 });
 
 app.post("/api/bookings", authenticate, async (req, res) => {
-  const {
-    villaId,
-    checkInDate,
-    checkOutDate,
-    guests,
-  } = req.body;
-
-  if (!villaId || !checkInDate || !checkOutDate) {
-    return res.status(400).json({ error: "Missing booking information" });
-  }
+  // Only villaId, the dates and guests are read: a client-sent amount is
+  // dropped here (invariant 4).
+  const input = validInput(res, bookingRequestSchema, req.body);
+  if (!input) return;
+  const { villaId, checkInDate, checkOutDate, guests } = input;
 
   try {
-    assertDatesValid(checkInDate, checkOutDate);
-    const total = await calculateStayTotal(villaId, checkInDate, checkOutDate);
+    const { stayRules, rateFor } = await loadVilla(villaId);
+    // Before pricing, so a stay never has more than max_nights nights.
+    const ruleError = stayRuleError({ checkIn: checkInDate, checkOut: checkOutDate, guests, today: todayInVillaTz(), rules: stayRules });
+    if (ruleError) {
+      return res.status(400).json({ error: ruleError });
+    }
+    const total = calculateStayTotal(rateFor, checkInDate, checkOutDate);
 
     // A payment hold (P1-4): booked, held or blocked nights are a 409, checked
     // and inserted under the villa lock with the database constraint behind it.
@@ -769,7 +794,7 @@ app.post("/api/bookings", authenticate, async (req, res) => {
       guestId: req.user.id,
       checkInDate,
       checkOutDate,
-      guests: guests || 1,
+      guests,
       nights: total.nights,
       pricePerNight: Math.round(total.nightlyTotal / total.nights),
       totalAmount: total.totalAmount,
@@ -837,28 +862,35 @@ app.post("/api/bookings/:id/cancel", authenticate, async (req, res) => {
   }
 });
 
+// Whether the stay [checkInDate, checkOutDate) can be booked: the same stay
+// rules and taken nights as booking creation (guests are not asked for). A stay
+// that cannot be booked comes with a reason for the guest. An inverted or
+// malformed range is a 400, not an answer (#24).
 app.get("/api/properties/:villaId/availability", async (req, res) => {
   const { villaId } = req.params;
-  const { checkInDate, checkOutDate } = req.query;
-
-  if (!checkInDate || !checkOutDate) {
-    return res.status(400).json({ error: "Missing availability query" });
-  }
-  // An inverted range used to answer available:true over a booking (#24).
-  // P1-5 moves this to the shared zod validation.
-  const rangeError = nightRangeError(checkInDate, checkOutDate);
-  if (rangeError) {
-    return res.status(400).json({ error: `checkInDate/checkOutDate: ${rangeError}` });
-  }
+  const input = validInput(res, availabilityQuerySchema, req.query);
+  if (!input) return;
+  const { checkInDate, checkOutDate } = input;
 
   try {
     const property = await getPropertyByVillaId(villaId);
     if (!property) {
       return res.status(404).json({ error: "Property not found" });
     }
-    // Same rule as the calendar: a past check-in, or any booked or blocked night.
+    const reason = stayRuleError({
+      checkIn: checkInDate,
+      checkOut: checkOutDate,
+      today: todayInVillaTz(),
+      rules: stayRulesOf(property),
+    });
+    if (reason) {
+      return res.json({ available: false, reason });
+    }
     const taken = await getTakenRanges(villaId, checkInDate, checkOutDate);
-    res.json({ available: checkInDate >= todayInVillaTz() && taken.length === 0 });
+    if (taken.length > 0) {
+      return res.json({ available: false, reason: "Some of these nights are not available" });
+    }
+    res.json({ available: true });
   } catch (error) {
     console.error("Availability check failed:", error);
     res.status(500).json({ error: "Failed to check availability" });
@@ -939,6 +971,12 @@ app.delete("/api/reviews/:reviewId", authenticate, async (req, res) => {
 // Express error middleware requires the 4-arity signature; _next is intentionally unused.
 // eslint-disable-next-line no-unused-vars
 app.use((err, req, res, _next) => {
+  // Express and its body parser mark bad requests with a 4xx status: a path
+  // whose percent-encoding cannot be decoded, a body that is not JSON. They
+  // are the client's mistake, not a server error (P1-5).
+  if (Number.isInteger(err.status) && err.status >= 400 && err.status < 500) {
+    return res.status(err.status).json({ error: err.expose ? err.message : "Invalid request" });
+  }
   console.error("Unhandled error:", err);
   res.status(500).json({ error: err.message || "Internal server error" });
 });

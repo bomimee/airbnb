@@ -4,7 +4,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { startTestEnv, daysFromNow } from "./helpers/testEnv.js";
-import { todayInVillaTz, addDays } from "../lib/dates.js";
+import { todayInVillaTz, addDays, addMonths } from "../lib/dates.js";
 
 let env;
 let guest;
@@ -65,7 +65,8 @@ test("calendar reveals nothing about bookings or blocks beyond available/price",
   await block(villaId, daysFromNow(33), daysFromNow(34), { reason: "Owner family visit" });
 
   const res = await calendar(villaId, daysFromNow(29), daysFromNow(35));
-  assert.deepEqual(Object.keys(res.json).sort(), ["days", "from", "to", "villaId"]);
+  assert.deepEqual(Object.keys(res.json).sort(), ["days", "from", "stayRules", "to", "villaId"]);
+  assert.deepEqual(Object.keys(res.json.stayRules).sort(), ["lastCheckOut", "maxGuests", "maxNights", "minNights"]);
   for (const day of res.json.days) assert.deepEqual(Object.keys(day).sort(), ["available", "date", "price"]);
   for (const secret of [guest.email, "Private Guestname", rows[0].booking_number, "Owner family visit", "confirmed", "guest_id"]) {
     assert.ok(!res.text.includes(secret), `calendar response leaks ${secret}`);
@@ -160,6 +161,96 @@ test("availability rejects malformed and inverted ranges with 400 instead of ans
     const res = await env.api(`/api/properties/${villaId}/availability?checkInDate=${checkIn}&checkOutDate=${checkOut}`);
     assert.equal(res.status, 400, `${checkIn}..${checkOut}`);
   }
+});
+
+// ───────────── Stay rules and villa ids (PLAN P1-5) ─────────────
+
+const setStayRules = (villaId, { minNights = 1, maxNights = 30, windowMonths = 18 }) =>
+  env.pool.query(
+    "UPDATE properties SET min_nights = $2, max_nights = $3, booking_window_months = $4 WHERE villa_id = $1",
+    [villaId, minNights, maxNights, windowMonths],
+  );
+
+test("calendar: nights past the booking window are unavailable, and the villa's stay rules come with it", async () => {
+  const villaId = await env.seedVilla({ capacity: 6 });
+  await setStayRules(villaId, { minNights: 2, maxNights: 14, windowMonths: 2 });
+  const windowEnd = addMonths(todayInVillaTz(), 2);
+  const res = await calendar(villaId, addDays(windowEnd, -2), addDays(windowEnd, 2));
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.json.days.map((d) => d.available), [true, true, false, false]);
+  assert.deepEqual(res.json.stayRules, { minNights: 2, maxNights: 14, maxGuests: 6, lastCheckOut: windowEnd });
+});
+
+test("availability: a stay the villa does not take is not available, with the reason", async () => {
+  const villaId = await env.seedVilla();
+  await setStayRules(villaId, { minNights: 3, maxNights: 7, windowMonths: 2 });
+  const availability = async (checkIn, checkOut) => {
+    const res = await env.api(`/api/properties/${villaId}/availability?checkInDate=${checkIn}&checkOutDate=${checkOut}`);
+    assert.equal(res.status, 200, `${checkIn}..${checkOut}`);
+    return res.json;
+  };
+  assert.deepEqual(await availability(daysFromNow(10), daysFromNow(13)), { available: true });
+  assert.match((await availability(daysFromNow(10), daysFromNow(12))).reason, /at least 3 nights/);
+  assert.match((await availability(daysFromNow(10), daysFromNow(18))).reason, /at most 7 nights/);
+  const windowEnd = addMonths(todayInVillaTz(), 2);
+  assert.equal((await availability(addDays(windowEnd, -3), windowEnd)).available, true);
+  const beyond = await availability(addDays(windowEnd, -2), addDays(windowEnd, 1));
+  assert.equal(beyond.available, false);
+  assert.match(beyond.reason, /check out by/);
+  await env.seedBooking({ villaId, guestId: guest.id, checkIn: daysFromNow(20), checkOut: daysFromNow(23) });
+  const taken = await availability(daysFromNow(21), daysFromNow(24));
+  assert.equal(taken.available, false);
+  assert.ok(!JSON.stringify(taken).includes(guest.email));
+});
+
+test("a malformed villa id in a path is a 400 before any query, on public and host routes (#38)", async () => {
+  // A NUL byte used to reach PostgreSQL and come back as a 500.
+  const range = `from=${daysFromNow(1)}&to=${daysFromNow(3)}`;
+  for (const bad of ["sun\u0000rise", "sun rise", "a".repeat(51), "villa.1"]) {
+    const id = encodeURIComponent(bad);
+    for (const path of [
+      `/api/properties/${id}/calendar?${range}`,
+      `/api/properties/${id}/availability?checkInDate=${daysFromNow(1)}&checkOutDate=${daysFromNow(3)}`,
+      `/api/properties/${id}/reviews`,
+      `/api/properties/${id}/pricing`,
+      `/api/properties/${id}/photos`,
+      `/api/properties/${id}/sections`,
+    ]) {
+      const res = await env.api(path);
+      assert.equal(res.status, 400, path);
+      assert.match(res.json.error, /^villaId: /);
+    }
+    assert.equal((await block(id, daysFromNow(1), daysFromNow(2))).status, 400);
+    assert.equal((await unblock(id, daysFromNow(1), daysFromNow(2))).status, 400);
+  }
+  // A well-formed id of no villa is still a 404.
+  assert.equal((await calendar("no-such-villa", daysFromNow(1), daysFromNow(3))).status, 404);
+  // Percent-encoding Express cannot decode: its own 400, no longer turned into a 500.
+  assert.equal((await env.api(`/api/properties/%E0%A4%A/calendar?${range}`)).status, 400);
+});
+
+test("a request body that is not JSON is a 400, not a 500", async () => {
+  for (const body of ["{bad", "not json"]) {
+    const res = await fetch(`${env.baseUrl}/api/bookings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${guest.token}` },
+      body,
+    });
+    assert.equal(res.status, 400, body);
+  }
+});
+
+test("the host cannot create a villa whose id the villa routes would refuse", async () => {
+  const save = (configs) => env.api("/api/villa-configs", { method: "PUT", token: host.token, body: { configs } });
+  const goodId = `villa-${Date.now().toString(36)}`;
+  for (const bad of ["villa 3", "빌라3", "a".repeat(51)]) {
+    const res = await save({ [goodId]: { name: "Good" }, [bad]: { name: "Bad" } });
+    assert.equal(res.status, 400, bad);
+    assert.match(res.json.error, /^villaId: /);
+  }
+  const { rows } = await env.pool.query("SELECT villa_id FROM villa_configs WHERE villa_id = $1", [goodId]);
+  assert.equal(rows.length, 0, "nothing is saved when one id is refused");
+  assert.equal((await save({ [goodId]: { name: "Good" } })).status, 200);
 });
 
 // ───────────── Host blocks ─────────────
