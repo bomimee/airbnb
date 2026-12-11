@@ -10,7 +10,7 @@ import {
   LayoutDashboard,
   Edit3,
 } from "lucide-react";
-import { dayOfMonth, firstOfMonth, monthGrid, monthParts } from "../../lib/dates.js";
+import { dayOfMonth, firstOfMonth, monthGrid, monthParts, todayInVillaTz } from "../../lib/dates.js";
 
 export default function HostDashboard() {
   const {
@@ -26,9 +26,9 @@ export default function HostDashboard() {
   const [activeTab, setActiveTab] = useState("dashboard");
   const [activeVillaTab, setActiveVillaTab] = useState("sunrise");
 
-  // Date blocker state: the first day of the month on display (YYYY-MM-DD).
-  // The hard-coded July 2026 start is removed in P1-6.
-  const [calendarMonth, setCalendarMonth] = useState("2026-07-01");
+  // Date blocker state: the first day of the month on display (YYYY-MM-DD),
+  // starting on this month at the villa.
+  const [calendarMonth, setCalendarMonth] = useState(() => firstOfMonth(todayInVillaTz()));
   const { year, month: monthNumber } = monthParts(calendarMonth);
 
   if (!currentUser || !["host", "admin"].includes(currentUser.role)) {

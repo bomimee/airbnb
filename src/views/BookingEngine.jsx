@@ -52,8 +52,8 @@ export default function BookingEngine({ onOpenAuth }) {
       ? searchDates.checkOut
       : "";
   const initialGuests = searchDates.guests || 2;
-  // The July 2026 fallback is removed with the other hard-coded dates in P1-6.
-  const initialCalendarMonth = firstOfMonth(initialCheckIn || "2026-07-01");
+  // Opens on the chosen check-in's month, otherwise this month at the villa.
+  const initialCalendarMonth = firstOfMonth(initialCheckIn || todayInVillaTz());
 
   // Booking Parameters
   const [checkIn, setCheckIn] = useState(initialCheckIn);

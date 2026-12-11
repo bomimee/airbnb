@@ -10,6 +10,19 @@ const clearLegacyVillaStorage = () => {
   localStorage.removeItem("sentilow_villa_configs");
 };
 
+// What the Google sign-in popup posts to the tab that opened it.
+const OAUTH_TOKEN_MESSAGE = "sentilow:google-sign-in-token";
+
+// True when this window was opened by a page of this same site (the sign-in
+// popup). Reading another origin's location throws, which means "no".
+const openerOnThisSite = () => {
+  try {
+    return Boolean(window.opener && !window.opener.closed && window.opener.location.origin === window.location.origin);
+  } catch {
+    return false;
+  }
+};
+
 const mapServerReview = (r) => ({
   id: r.id,
   villaId: r.villa_id,
@@ -234,11 +247,32 @@ export const AppProvider = ({ children }) => {
     syncAuthState();
   }, [authToken, clearAuthToken, fetchBookings, fetchBlockedDates]);
 
+  // Google sign-in runs in a popup (AuthModal). The popup ends on this site
+  // with ?token=... and hands the token to the tab that opened it; that tab
+  // signs in here. Only messages from this site's own origin are accepted.
+  useEffect(() => {
+    const onMessage = (event) => {
+      if (event.origin !== window.location.origin) return;
+      const { type, token } = event.data || {};
+      if (type !== OAUTH_TOKEN_MESSAGE || typeof token !== "string" || !token) return;
+      setAuthToken(token);
+      localStorage.setItem("sentilow_auth_token", token);
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, []);
+
   // Handle token provided via redirect (e.g., /?token=... after OAuth)
   useEffect(() => {
     try {
       const params = new URLSearchParams(window.location.search);
       const tokenParam = params.get("token");
+      if (tokenParam && openerOnThisSite()) {
+        // This is the sign-in popup: sign in the tab that opened it, not this one.
+        window.opener.postMessage({ type: OAUTH_TOKEN_MESSAGE, token: tokenParam }, window.location.origin);
+        window.close();
+        return;
+      }
       if (tokenParam) {
         setToken(tokenParam);
         // remove token from URL
