@@ -11,7 +11,7 @@ before(async () => {
   guest = await env.createUser();
   host = await env.createUser({ role: "host" });
 });
-after(() => env.stop());
+after(() => env?.stop());
 
 const book = (token, villaId, checkInDate, checkOutDate, guests = 2) =>
   env.api("/api/bookings", { token, body: { villaId, checkInDate, checkOutDate, guests } });

@@ -35,7 +35,10 @@ export const startTestEnv = async () => {
     user: "postgres",
     password: "postgres",
     port,
-    persistent: false,
+    // stop() below deletes the data directory itself. With persistent: false the
+    // library deletes it right after taskkill on Windows, while child processes
+    // may still hold files: EBUSY then failed the whole test file (PLAN #48).
+    persistent: true,
     // PostgreSQL 18 starts io_worker child processes that can outlive stop() on
     // Windows and keep the test runner's pipes open. Synchronous I/O avoids them.
     postgresFlags: ["-c", "io_method=sync"],
@@ -149,7 +152,9 @@ export const startTestEnv = async () => {
     await pool.end();
     await db.closePool();
     await postgres.stop();
-    await rm(dataDir, { recursive: true, force: true }).catch(() => {});
+    // Retried while Windows releases the files; a temp directory left behind
+    // must not fail the run.
+    await rm(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(() => {});
   };
 
   return { api, pool, baseUrl, databaseUrl, createDatabase, createUser, seedVilla, seedBooking, stop };

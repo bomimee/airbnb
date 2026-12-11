@@ -6,7 +6,7 @@ let env;
 before(async () => {
   env = await startTestEnv();
 });
-after(() => env.stop());
+after(() => env?.stop());
 
 test("health endpoint responds", async () => {
   const res = await env.api("/api/health");

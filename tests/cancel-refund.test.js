@@ -10,7 +10,7 @@ before(async () => {
   guest = await env.createUser();
   host = await env.createUser({ role: "host" });
 });
-after(() => env.stop());
+after(() => env?.stop());
 
 const cancel = (token, bookingId) =>
   env.api(`/api/bookings/${bookingId}/cancel`, { method: "POST", token });

@@ -20,7 +20,7 @@ before(async () => {
   host = await env.createUser({ role: "host" });
   villaId = await env.seedVilla({ price: 100 });
 });
-after(() => env.stop());
+after(() => env?.stop());
 beforeEach(() => {
   paypal = createFakePayPal();
   server.setPaymentAdapter(paypal);

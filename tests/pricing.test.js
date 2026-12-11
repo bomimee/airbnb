@@ -10,7 +10,7 @@ before(async () => {
   guest = await env.createUser();
   host = await env.createUser({ role: "host" });
 });
-after(() => env.stop());
+after(() => env?.stop());
 
 const addRule = (villaId, startDate, endDate, pricePerNight, label = "Peak") =>
   env.api(`/api/properties/${villaId}/pricing`, {
