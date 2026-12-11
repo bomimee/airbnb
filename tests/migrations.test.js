@@ -115,10 +115,12 @@ const APP_TABLES = [
   "properties",
   "property_photos",
   "property_sections",
+  "refunds",
   "schema_migrations",
   "users",
   "villa_configs",
   "villa_reviews",
+  "webhook_events",
 ];
 
 const allMigrationFiles = async () => (await readMigrations()).map((m) => m.file);
@@ -716,6 +718,7 @@ const PINNED_CHECKSUMS = {
   "002_block_ranges.sql": "1549e71ece1a69e926c3448b095571edbc0e8735e7c0ac875fe3112cc1248cc6",
   "003_booking_holds.sql": "a4d695a7a3546214bf1110152730dc8c489bb2abd8e45b790a8f67dc41a78a36",
   "004_stay_rules.sql": "a8001bcabbb8b2288edd128ca48514223f53d2689450e3109cda3a14b2cb3244",
+  "005_paypal_checkout.sql": "3587d94e2f87e9096156a66d3d7509fa2baa2bdb5f7f414e19fda49a5f5867d2",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {

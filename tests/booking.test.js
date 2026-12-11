@@ -369,35 +369,6 @@ test("one guest booking two villas at once ends up holding exactly one", async (
   }
 });
 
-test("only a live hold can be confirmed: not an expired, cancelled or confirmed one", async () => {
-  // No route confirms a booking until P3-3; this is the guard it will call.
-  const { markBookingPaid } = await import("../db.js");
-  const villaId = await env.seedVilla();
-  const me = await env.createUser();
-
-  const live = await book(me.token, villaId, daysFromNow(260), daysFromNow(262));
-  const confirmed = await markBookingPaid(live.json.booking.id);
-  assert.equal(confirmed.outcome, "confirmed");
-  assert.equal(confirmed.booking.booking_status, "confirmed");
-  assert.equal(confirmed.booking.payment_status, "paid");
-  // Capture and webhook both report the payment: the second is not a refund case.
-  const again = await markBookingPaid(live.json.booking.id);
-  assert.equal(again.outcome, "already_confirmed");
-  assert.equal(again.booking.booking_status, "confirmed");
-
-  const expired = await book(me.token, villaId, daysFromNow(270), daysFromNow(272));
-  await expireHold(expired.json.booking.id);
-  assert.equal((await markBookingPaid(expired.json.booking.id)).outcome, "not_live");
-  assert.equal((await bookingRow(expired.json.booking.id)).booking_status, "pending");
-
-  const cancelled = await book(me.token, villaId, daysFromNow(280), daysFromNow(282));
-  await env.api(`/api/bookings/${cancelled.json.booking.id}/cancel`, { method: "POST", token: me.token });
-  assert.equal((await markBookingPaid(cancelled.json.booking.id)).outcome, "not_live");
-  assert.equal((await bookingRow(cancelled.json.booking.id)).booking_status, "cancelled");
-
-  assert.deepEqual(await markBookingPaid(999999999), { outcome: "not_found", booking: null });
-});
-
 test("a write that skips the villa lock still cannot double book: the constraint's 23P01 is a 409", async () => {
   // Another connection inserts a confirmed stay without the lock and holds its
   // transaction open. The request does not see the uncommitted row, so its own
@@ -515,19 +486,4 @@ test("a booking request is checked field by field before anything is booked", as
   assert.equal((await env.api("/api/bookings", { token: me.token, body: { ...good, villaId: "no-such-villa" } })).status, 404);
   const { rows } = await env.pool.query("SELECT count(*)::int AS n FROM bookings WHERE guest_id = $1", [me.id]);
   assert.equal(rows[0].n, 0);
-});
-
-// ───────────── Known gaps. Remove `todo` when the PLAN task is done. ─────────────
-
-test("a payment that arrives for an expired hold is queued for a full refund", { todo: "PLAN P3-3" }, async () => {
-  // P1-4 only refuses to confirm it (above). P3-3 decides what happens to the
-  // money: a full refund through the refunds table of P3-2.
-  const { markBookingPaid } = await import("../db.js");
-  const villaId = await env.seedVilla();
-  const me = await env.createUser();
-  const held = await book(me.token, villaId, daysFromNow(290), daysFromNow(292));
-  await expireHold(held.json.booking.id);
-  await markBookingPaid(held.json.booking.id);
-  const { rows } = await env.pool.query("SELECT amount FROM refunds WHERE booking_id = $1", [held.json.booking.id]);
-  assert.equal(rows.length, 1);
 });

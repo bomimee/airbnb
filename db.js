@@ -3,7 +3,7 @@ import dotenv from "dotenv";
 import { parseBigintAsNumber, parseDateAsString } from "./lib/pgTypes.js";
 import { getMigrationStatus, runMigrations } from "./lib/migrations.js";
 import { eachNight } from "./lib/dates.js";
-import { HOLD_MINUTES, MAX_HOLDS_PER_GUEST } from "./lib/holds.js";
+import { HOLD_MINUTES, MAX_HOLDS_PER_GUEST, MIN_MINUTES_LEFT_TO_PAY } from "./lib/holds.js";
 
 dotenv.config();
 
@@ -16,6 +16,9 @@ types.setTypeParser(types.builtins.DATE, parseDateAsString);
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
+  // A request waits at most this long for a free connection instead of hanging
+  // when every connection is busy (P3-3 review: a slow PayPal call holds one).
+  connectionTimeoutMillis: 10000,
 });
 
 export const closePool = () => pool.end();
@@ -149,11 +152,18 @@ const guestLock = (guestId) => `guest-holds:${guestId}`;
 // transaction-mode pooler. The hash is only ever an argument, never a result
 // column (BIGINT results above 2^53 throw, lib/pgTypes.js), and single bigint
 // keys cannot collide with the migration runner's two int4 keys.
+// Waiting for a lock longer than LOCK_WAIT gives up with a 503 ("try again"):
+// a capture holds a villa's locks while PayPal answers (P3-3), and waiters must
+// not pile up and take every connection.
+const LOCK_WAIT = "8s";
+const busy = () => Object.assign(new Error("This villa's calendar is busy. Please try again in a moment."), { status: 503 });
+
 const withLocks = async (keys, work) => {
   const client = await pool.connect();
   let connectionBroken = false;
   try {
     await client.query("BEGIN");
+    await client.query(`SET LOCAL lock_timeout = '${LOCK_WAIT}'`);
     for (const key of [...keys].sort()) {
       await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [key]);
     }
@@ -166,6 +176,7 @@ const withLocks = async (keys, work) => {
     } catch {
       connectionBroken = true;
     }
+    if (error.code === "55P03") throw busy();
     throw error;
   } finally {
     client.release(connectionBroken || undefined);
@@ -279,16 +290,27 @@ export const unblockNights = (villaId, from, to) =>
     ),
   );
 
+// hold_seconds_left comes from the database clock, so the checkout's countdown
+// does not depend on the guest's clock.
+// A booking (as `bookings`) with a capture PayPal has not finished: money may
+// be on its way, so no second order is made for it and its hold is kept.
+const CAPTURE_IN_PROGRESS =
+  "EXISTS (SELECT 1 FROM payments p WHERE p.booking_id = bookings.id AND p.provider_capture_id IS NOT NULL AND p.status = 'pending')";
+
 const BOOKING_COLUMNS =
   "id, booking_number, villa_id, guest_id, check_in_date, check_out_date, guests, nights, " +
-  "price_per_night, total_amount, payment_status, booking_status, hold_expires_at, created_at";
+  "price_per_night, total_amount, payment_status, booking_status, hold_expires_at, created_at, " +
+  "EXTRACT(EPOCH FROM hold_expires_at - clock_timestamp())::float8 AS hold_seconds_left";
 
 // Makes a payment hold: a pending booking that keeps [checkInDate, checkOutDate)
 // for HOLD_MINUTES (PLAN P1-4). One transaction under the guest's and the
 // villa's locks:
 //   1. the villa's lapsed holds are cancelled;
 //   2. the same guest asking again for the same stay at the same price gets
-//      their live hold back unchanged (reused: true; the hold is not extended);
+//      their live hold back unchanged (reused: true; the hold is not extended),
+//      while it has at least MIN_MINUTES_LEFT_TO_PAY left. A hold closer to its
+//      end is cancelled and replaced by a fresh one, so a guest who comes back
+//      late can still pay (P3-3, #42);
 //   3. the guest's other live holds beyond MAX_HOLDS_PER_GUEST - 1 are
 //      released, oldest first;
 //   4. a booked or blocked night is a 409, and everything above rolls back,
@@ -305,11 +327,21 @@ export const createBookingHold = ({ villaId, guestId, checkInDate, checkOutDate,
         WHERE guest_id = $1 AND villa_id = $2 AND check_in_date = $3 AND check_out_date = $4
           AND guests = $5 AND total_amount = $6
           AND booking_status = 'pending' AND hold_expires_at > NOW()
+          AND (hold_expires_at > clock_timestamp() + make_interval(mins => $7) OR ${CAPTURE_IN_PROGRESS})
         ORDER BY created_at DESC, id DESC
         LIMIT 1`,
-      [guestId, villaId, checkInDate, checkOutDate, guests, totalAmount],
+      [guestId, villaId, checkInDate, checkOutDate, guests, totalAmount, MIN_MINUTES_LEFT_TO_PAY],
     );
     if (existing.rowCount > 0) return { booking: existing.rows[0], reused: true };
+
+    // The guest's own hold on these exact nights that is about to end: replaced,
+    // unless PayPal is still processing a payment for it (that one comes back above).
+    await client.query(
+      `UPDATE bookings SET booking_status = 'cancelled', updated_at = NOW()
+        WHERE guest_id = $1 AND villa_id = $2 AND check_in_date = $3 AND check_out_date = $4
+          AND booking_status = 'pending' AND NOT ${CAPTURE_IN_PROGRESS}`,
+      [guestId, villaId, checkInDate, checkOutDate],
+    );
 
     await client.query(
       `UPDATE bookings SET booking_status = 'cancelled', updated_at = NOW()
@@ -344,72 +376,267 @@ export const createBookingHold = ({ villaId, guestId, checkInDate, checkOutDate,
     }
   });
 
-export const createPayment = async ({
-  bookingId,
-  provider,
-  provider_reference,
-  amount,
-  currency = "USD",
-  status = "pending",
-  payment_method = null,
-  metadata = {},
-}) => {
+// ───────────── PayPal checkout (PLAN P3-3) ─────────────
+
+// Runs work(client) in a transaction without locks.
+export const withTransaction = (work) => withLocks([], work);
+
+// Runs work(client, booking) in a transaction holding the booking's guest and
+// villa locks: the ones booking creation, blocks and the release of a guest's
+// other holds take. The booking row is locked too, so the guest's own cancel
+// (which takes no advisory lock, #42) waits as well. booking.hold_live: still
+// pending and its hold ahead by the clock now, not when the transaction began
+// (it may have waited for the locks). Throws if the booking does not exist.
+export const withBookingLocked = async (bookingId, work) => {
+  const owner = await pool.query("SELECT guest_id, villa_id FROM bookings WHERE id = $1", [bookingId]);
+  if (owner.rowCount === 0) throw new Error(`Booking ${bookingId} not found`);
+  const { guest_id: guestId, villa_id: villaId } = owner.rows[0];
+  return withLocks([guestLock(guestId), villaLock(villaId)], async (client) => {
+    const result = await client.query(
+      `SELECT *, (booking_status = 'pending' AND hold_expires_at > clock_timestamp()) AS hold_live
+         FROM bookings WHERE id = $1 FOR UPDATE`,
+      [bookingId],
+    );
+    return work(client, result.rows[0]);
+  });
+};
+
+// A booking with how many seconds of its hold are left (null if none).
+export const getBookingForPayment = async (bookingId) => {
   const result = await pool.query(
-    `INSERT INTO payments (booking_id, provider, provider_reference, amount, currency, status, payment_method, metadata)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-     RETURNING id, booking_id, provider, provider_reference, amount, currency, status, payment_method, metadata, created_at`,
-    [
-      bookingId,
-      provider,
-      provider_reference,
-      amount,
-      currency,
-      status,
-      payment_method,
-      metadata,
-    ],
+    `SELECT *, EXTRACT(EPOCH FROM hold_expires_at - clock_timestamp())::float8 AS hold_seconds_left
+       FROM bookings WHERE id = $1`,
+    [bookingId],
+  );
+  return result.rows[0] || null;
+};
+
+// Whether another payment of the booking has a capture PayPal is still processing.
+export const hasCaptureInProgress = async (bookingId, exceptPaymentId = null, db = pool) => {
+  const result = await db.query(
+    `SELECT 1 FROM payments
+      WHERE booking_id = $1 AND ($2::bigint IS NULL OR id <> $2::bigint)
+        AND provider_capture_id IS NOT NULL AND status = 'pending'
+      LIMIT 1`,
+    [bookingId, exceptPaymentId],
+  );
+  return result.rowCount > 0;
+};
+
+// Whether money was taken for the booking through a payment provider.
+export const hasSucceededPayment = async (bookingId) => {
+  const result = await pool.query("SELECT 1 FROM payments WHERE booking_id = $1 AND status = 'succeeded' LIMIT 1", [bookingId]);
+  return result.rowCount > 0;
+};
+
+// The next capture of a payment uses a new PayPal-Request-Id after PayPal gave
+// a definite no (a declined card), so the buyer's next choice is not answered
+// with the stored refusal. A capture that got no answer keeps its id.
+export const noteCaptureRefused = async (client, paymentId) => {
+  await client.query(
+    `UPDATE payments
+        SET metadata = metadata || jsonb_build_object('capture_attempt', COALESCE((metadata->>'capture_attempt')::int, 0) + 1),
+            updated_at = NOW()
+      WHERE id = $1`,
+    [paymentId],
+  );
+};
+
+// A payment row for an order about to be created. `amount` (dollars) is kept
+// for older readers; amount_minor is the charge.
+export const createPaymentAttempt = async ({ bookingId, provider, amountMinor, amountDecimal, currency }) => {
+  const result = await pool.query(
+    `INSERT INTO payments (booking_id, provider, amount, amount_minor, currency, status, metadata)
+     VALUES ($1, $2, $3, $4, $5, 'pending', '{}'::jsonb)
+     RETURNING *`,
+    [bookingId, provider, amountDecimal, amountMinor, currency],
   );
   return result.rows[0];
 };
 
-export const getPaymentByProviderReference = async (providerReference) => {
+export const setPaymentOrder = async (paymentId, orderId, invoiceId) => {
   const result = await pool.query(
-    `SELECT * FROM payments WHERE provider_reference = $1 LIMIT 1`,
-    [providerReference],
+    `UPDATE payments SET provider_reference = $2, metadata = metadata || jsonb_build_object('invoice_id', $3::text), updated_at = NOW()
+      WHERE id = $1 RETURNING *`,
+    [paymentId, orderId, invoiceId],
   );
   return result.rows[0] || null;
 };
 
-export const updatePaymentStatus = async (paymentId, status) => {
-  const result = await pool.query(
-    `UPDATE payments SET status = $1, updated_at = NOW() WHERE id = $2 RETURNING *`,
-    [status, paymentId],
+// No money moved: the order was not created, or PayPal declined the capture.
+export const markPaymentFailed = async (paymentId, reason, db = pool) => {
+  await db.query(
+    `UPDATE payments SET status = 'failed', metadata = metadata || jsonb_build_object('failure', $2::text), updated_at = NOW()
+      WHERE id = $1 AND status = 'pending'`,
+    [paymentId, reason],
+  );
+};
+
+// The payment row of one PayPal order of one booking, locked for the caller's
+// transaction.
+export const lockPaymentForOrder = async (client, bookingId, orderId) => {
+  const result = await client.query(
+    `SELECT * FROM payments WHERE provider = 'paypal' AND provider_reference = $1 AND booking_id = $2 FOR UPDATE`,
+    [orderId, bookingId],
   );
   return result.rows[0] || null;
 };
 
-// Confirms a booking whose payment succeeded, only while its hold is live. The
-// constraint and the hold keep its nights free of other stays.
-//   { outcome: "confirmed", booking }          this call confirmed it
-//   { outcome: "already_confirmed", booking }  confirmed before (capture and webhook
-//                                              both arrive): nothing to do, no refund
-//   { outcome: "not_live", booking }           cancelled, or its hold lapsed: nothing
-//                                              changed; P3-3 refunds that payment
-//   { outcome: "not_found", booking: null }
-// The second query runs only after the UPDATE found nothing to confirm; it is a
-// new statement, so it sees a concurrent confirmation that the UPDATE waited for.
-export const markBookingPaid = async (bookingId) => {
-  const updated = await pool.query(
+export const lockPaymentById = async (client, paymentId) => {
+  const result = await client.query("SELECT * FROM payments WHERE id = $1 FOR UPDATE", [paymentId]);
+  return result.rows[0] || null;
+};
+
+// The PayPal payment a webhook is about: by order id, else by capture id,
+// else by the invoice id the order was created with.
+export const findPayPalPayment = async ({ orderId = null, captureId = null, invoiceId = null }) => {
+  const result = await pool.query(
+    `SELECT * FROM payments
+      WHERE provider = 'paypal'
+        AND ((provider_reference = $1) OR (provider_capture_id = $2) OR (metadata->>'invoice_id' = $3))
+      ORDER BY (provider_reference = $1) DESC NULLS LAST, (provider_capture_id = $2) DESC NULLS LAST
+      LIMIT 1`,
+    [orderId, captureId, invoiceId],
+  );
+  return result.rows[0] || null;
+};
+
+// Writes what PayPal said about the capture onto the payment row. `status` is
+// the payment's new status, or null to leave it (a capture still pending).
+export const recordCapture = async (client, paymentId, capture, status) => {
+  await client.query(
+    `UPDATE payments
+        SET provider_capture_id = $2,
+            status = COALESCE($3, status),
+            metadata = metadata || jsonb_build_object('capture_status', $4::text),
+            updated_at = NOW()
+      WHERE id = $1`,
+    [paymentId, capture.id, status, capture.status],
+  );
+};
+
+// Confirms a pending booking; the caller holds withBookingLocked and decided
+// with lib/payments/settle.js that this payment confirms it.
+export const confirmBookingPaid = async (client, bookingId) => {
+  const result = await client.query(
     `UPDATE bookings SET payment_status = 'paid', booking_status = 'confirmed', updated_at = NOW()
-      WHERE id = $1 AND booking_status = 'pending' AND hold_expires_at > NOW()
+      WHERE id = $1 AND booking_status = 'pending'
       RETURNING *`,
     [bookingId],
   );
-  if (updated.rowCount > 0) return { outcome: "confirmed", booking: updated.rows[0] };
-  const current = await pool.query("SELECT * FROM bookings WHERE id = $1", [bookingId]);
-  const booking = current.rows[0] || null;
-  if (!booking) return { outcome: "not_found", booking: null };
-  return { outcome: booking.booking_status === "confirmed" ? "already_confirmed" : "not_live", booking };
+  if (result.rowCount === 0) throw new Error(`Booking ${bookingId} is no longer pending`);
+  return result.rows[0];
+};
+
+// The full refund of a capture that confirmed nothing. One per payment: asking
+// again returns the existing row's id.
+export const queueUnconfirmedPaymentRefund = async (client, { bookingId, paymentId, provider, amountMinor, currency }) => {
+  const inserted = await client.query(
+    `INSERT INTO refunds (booking_id, payment_id, provider, kind, amount_minor, currency)
+     VALUES ($1, $2, $3, 'unconfirmed_payment', $4, $5)
+     ON CONFLICT (payment_id) WHERE kind = 'unconfirmed_payment' DO NOTHING
+     RETURNING id`,
+    [bookingId, paymentId, provider, amountMinor, currency],
+  );
+  if (inserted.rowCount > 0) return inserted.rows[0].id;
+  const existing = await client.query(
+    "SELECT id FROM refunds WHERE payment_id = $1 AND kind = 'unconfirmed_payment'",
+    [paymentId],
+  );
+  return existing.rows[0].id;
+};
+
+export const getRefundsForPayment = async (paymentId, db = pool) => {
+  const result = await db.query("SELECT * FROM refunds WHERE payment_id = $1 ORDER BY id", [paymentId]);
+  return result.rows;
+};
+
+// Refunds that were queued but never reached PayPal (no answer, or a restart
+// in between): issueRefund sends them again with the same request id.
+export const unsentRefundIds = async (paymentId = null, db = pool) => {
+  const result = await db.query(
+    `SELECT id FROM refunds
+      WHERE status = 'pending' AND provider_refund_id IS NULL AND ($1::bigint IS NULL OR payment_id = $1::bigint)
+      ORDER BY id`,
+    [paymentId],
+  );
+  return result.rows.map((row) => row.id);
+};
+
+// Whether a refund of this capture is queued but its PayPal id is not recorded
+// yet (its refund call may still be running).
+export const hasUnrecordedRefundForCapture = async (client, provider, captureId) => {
+  const result = await client.query(
+    `SELECT 1 FROM refunds r JOIN payments p ON p.id = r.payment_id
+      WHERE r.provider = $1 AND p.provider_capture_id = $2 AND r.status = 'pending' AND r.provider_refund_id IS NULL
+      LIMIT 1`,
+    [provider, captureId],
+  );
+  return result.rowCount > 0;
+};
+
+// A refund with the capture it gives back, locked for the caller's transaction.
+export const lockRefundForIssue = async (client, refundId) => {
+  const result = await client.query(
+    `SELECT r.*, p.provider_capture_id
+       FROM refunds r JOIN payments p ON p.id = r.payment_id
+      WHERE r.id = $1
+      FOR UPDATE OF r`,
+    [refundId],
+  );
+  return result.rows[0] || null;
+};
+
+export const findRefundByProviderId = async (client, provider, providerRefundId) => {
+  const result = await client.query(
+    "SELECT * FROM refunds WHERE provider = $1 AND provider_refund_id = $2 FOR UPDATE",
+    [provider, providerRefundId],
+  );
+  return result.rows[0] || null;
+};
+
+// Records PayPal's answer to a refund. `succeeded` only after PayPal reports
+// it done (invariant 7); then the payment is refunded, and so is the booking
+// unless another payment of it is what paid it.
+export const recordRefundResult = async (client, refundId, { status, providerRefundId = null, error = null }) => {
+  const result = await client.query(
+    `UPDATE refunds
+        SET status = $2,
+            provider_refund_id = COALESCE($3, provider_refund_id),
+            last_error = $4,
+            updated_at = NOW()
+      WHERE id = $1
+      RETURNING *`,
+    [refundId, status, providerRefundId, error],
+  );
+  const refund = result.rows[0];
+  if (refund && status === "succeeded") {
+    await client.query("UPDATE payments SET status = 'refunded', updated_at = NOW() WHERE id = $1", [refund.payment_id]);
+    await client.query(
+      `UPDATE bookings SET payment_status = 'refunded', updated_at = NOW()
+        WHERE id = $1 AND payment_status <> 'paid'`,
+      [refund.booking_id],
+    );
+  }
+  return refund;
+};
+
+// Stores a webhook event once. Returns the new row's id, or null when this
+// event was stored before (a redelivery). In the caller's transaction, so a
+// failed attempt leaves nothing and the redelivery is handled.
+export const insertWebhookEvent = async (client, { provider, eventId, eventType, outcome, bookingId = null, paymentId = null, payload }) => {
+  const result = await client.query(
+    `INSERT INTO webhook_events (provider, event_id, event_type, outcome, booking_id, payment_id, payload)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)
+     ON CONFLICT (provider, event_id) DO NOTHING
+     RETURNING id`,
+    [provider, eventId, eventType, outcome, bookingId, paymentId, payload],
+  );
+  return result.rows[0]?.id ?? null;
+};
+
+export const setWebhookEventOutcome = async (client, id, outcome) => {
+  await client.query("UPDATE webhook_events SET outcome = $2 WHERE id = $1", [id, outcome]);
 };
 
 export const cancelBooking = async (bookingId, guestId) => {
@@ -448,14 +675,6 @@ export const cancelPendingBooking = async (bookingId) => {
   return result.rows[0] || null;
 };
 
-export const markBookingFailed = async (bookingId) => {
-  const result = await pool.query(
-    `UPDATE bookings SET payment_status = 'failed', booking_status = 'cancelled', updated_at = NOW() WHERE id = $1 RETURNING *`,
-    [bookingId],
-  );
-  return result.rows[0] || null;
-};
-
 export const markBookingRefunded = async (bookingId) => {
   const result = await pool.query(
     `UPDATE bookings SET payment_status = 'refunded', updated_at = NOW() WHERE id = $1 RETURNING *`,
@@ -478,22 +697,6 @@ export const completePastBookings = async () => {
      WHERE booking_status = 'confirmed' AND check_out_date < CURRENT_DATE`,
   );
   return result.rowCount || 0;
-};
-
-export const getPaymentByBookingId = async (bookingId) => {
-  const result = await pool.query(
-    "SELECT * FROM payments WHERE booking_id = $1 ORDER BY created_at DESC LIMIT 1",
-    [bookingId],
-  );
-  return result.rows[0] || null;
-};
-
-export const updatePaymentProviderReference = async (paymentId, providerReference) => {
-  const result = await pool.query(
-    "UPDATE payments SET provider_reference = $1, updated_at = NOW() WHERE id = $2 RETURNING *",
-    [providerReference, paymentId],
-  );
-  return result.rows[0] || null;
 };
 
 export const getPropertyByVillaId = async (villaId) => {

@@ -1,36 +1,352 @@
-import React, { useContext } from "react";
+import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { AppContext } from "../context/AppContextStore";
-import { ChevronLeft, CreditCard, Info } from "lucide-react";
+import { CheckCircle, ChevronLeft, Clock, CreditCard, Info } from "lucide-react";
 
-// Checkout. Stripe was removed (PLAN P0-5); PayPal checkout arrives in P3-3.
-// Until then this page shows the summary only and reserves nothing.
+// Checkout with PayPal (PLAN P3-3).
+//   1. The server holds the dates (POST /api/bookings) and quotes the price;
+//      the summary shows the server's numbers, which are what PayPal charges.
+//   2. The PayPal buttons: createOrder asks for the stay again (the same hold,
+//      or a fresh one when it is about to end) and has the server make the
+//      order; the guest approves it in the PayPal window.
+//   3. onApprove has the server capture it. Only the server's answer confirms
+//      the booking; the buttons are locked while it works (#25).
+// Card details are entered at PayPal, never here.
+
+const SDK_SCRIPT_ID = "paypal-js-sdk";
+
+// Loads the PayPal JS SDK once for this client id.
+const loadPayPal = (clientId, currency) =>
+  new Promise((resolve, reject) => {
+    if (window.paypal?.Buttons) {
+      resolve(window.paypal);
+      return;
+    }
+    let script = document.getElementById(SDK_SCRIPT_ID);
+    if (!script) {
+      script = document.createElement("script");
+      script.id = SDK_SCRIPT_ID;
+      script.src =
+        "https://www.paypal.com/sdk/js?components=buttons&intent=capture" +
+        `&client-id=${encodeURIComponent(clientId)}&currency=${encodeURIComponent(currency)}`;
+      script.async = true;
+      document.head.appendChild(script);
+    }
+    script.addEventListener("load", () =>
+      window.paypal?.Buttons ? resolve(window.paypal) : reject(new Error("PayPal did not load")),
+    );
+    script.addEventListener("error", () => {
+      script.remove();
+      reject(new Error("PayPal could not be loaded"));
+    });
+  });
+
+const money = (value) =>
+  `$${Number(value).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+const countdown = (seconds) => {
+  const s = Math.max(0, Math.floor(seconds));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+};
+
+const pageStyle = { padding: "40px 24px 100px" };
+const cardHeading = {
+  display: "flex",
+  alignItems: "center",
+  gap: "8px",
+  marginBottom: "20px",
+  borderBottom: "1px solid var(--gray-200)",
+  paddingBottom: "12px",
+};
+const noteStyle = { color: "var(--gray-500)", fontSize: "14.5px", lineHeight: "1.6" };
+const errorStyle = {
+  color: "#b42318",
+  background: "#fef3f2",
+  border: "1px solid #fecdca",
+  borderRadius: "8px",
+  padding: "10px 12px",
+  fontSize: "14px",
+  lineHeight: "1.5",
+};
+
 export default function PaymentGateway() {
-  const { currentReservation, setCurrentView } = useContext(AppContext);
+  const { currentReservation, setCurrentView, currentUser, authToken, apiRequest, fetchBookings } =
+    useContext(AppContext);
+
+  // loading → off | unavailable | ready → paying → confirmed | processing | uncertain | failed
+  const [phase, setPhase] = useState("loading");
+  const [paypalConfig, setPaypalConfig] = useState(null);
+  const [booking, setBooking] = useState(null);
+  const [quote, setQuote] = useState(null);
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+  const [now, setNow] = useState(() => Date.now());
+  const [holdSeenAt, setHoldSeenAt] = useState(() => Date.now());
+
+  const bookingRef = useRef(null);
+  const lastOrderRef = useRef(null);
+  const buttonsRef = useRef(null);
+  const containerRef = useRef(null);
+
+  // Asks the server to hold the stay. Returns the booking, or null with the
+  // reason shown.
+  const requestHold = useCallback(async () => {
+    const res = await apiRequest("/api/bookings", {
+      method: "POST",
+      body: {
+        villaId: currentReservation.villaId,
+        checkInDate: currentReservation.checkIn,
+        checkOutDate: currentReservation.checkOut,
+        guests: currentReservation.guests,
+      },
+    });
+    if (!res.ok) {
+      setMessage(res.data.error || "These dates could not be held.");
+      setPhase("unavailable");
+      return null;
+    }
+    bookingRef.current = res.data.booking;
+    setBooking(res.data.booking);
+    setQuote(res.data.priceBreakdown);
+    setHoldSeenAt(Date.now());
+    return res.data.booking;
+  }, [apiRequest, currentReservation]);
+
+  // Payment settings, then the hold.
+  useEffect(() => {
+    if (!currentReservation || !currentUser) return undefined;
+    let stale = false;
+    (async () => {
+      const config = await apiRequest("/api/payments/config");
+      if (stale) return;
+      if (!config.ok || !config.data.paypal) {
+        setPhase("off");
+        return;
+      }
+      setPaypalConfig(config.data.paypal);
+      const held = await requestHold();
+      if (!stale && held) setPhase("ready");
+    })();
+    return () => {
+      stale = true;
+    };
+  }, [currentReservation, currentUser, apiRequest, requestHold]);
+
+  // The hold countdown.
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const refreshMyBookings = useCallback(() => {
+    if (currentUser && authToken) void fetchBookings(currentUser, authToken, currentUser.email);
+  }, [currentUser, authToken, fetchBookings]);
+
+  // What the server answered to a capture.
+  const settle = useCallback(
+    (res, actions) => {
+      const { status, data } = res;
+      if (status === 200) {
+        setBooking(data.booking);
+        setPhase("confirmed");
+        refreshMyBookings();
+        return undefined;
+      }
+      if (status === 202) {
+        setBooking(data.booking);
+        setMessage(data.message);
+        setPhase("processing");
+        return undefined;
+      }
+      if (data.code === "PAYMENT_METHOD_DECLINED" && actions) {
+        setError(data.error);
+        setPhase("ready");
+        return actions.restart();
+      }
+      if (data.code === "ALREADY_PAID") {
+        setPhase("confirmed");
+        refreshMyBookings();
+        return undefined;
+      }
+      // No clear answer (PayPal or the server failed midway): the money may
+      // have been taken, so the guest checks instead of paying again.
+      if (status >= 500 || status === 0) {
+        setMessage(data.error || "We could not get an answer about this payment.");
+        setPhase("uncertain");
+        return undefined;
+      }
+      if (data.code === "PAYMENT_IN_PROGRESS") {
+        setMessage(data.error);
+        setPhase("processing");
+        return undefined;
+      }
+      if (["PAYMENT_DECLINED", "ORDER_NOT_APPROVED"].includes(data.code)) {
+        setError(data.error);
+        setPhase("ready");
+        return undefined;
+      }
+      // HOLD_EXPIRED, NOT_CONFIRMED (refunded), anything else.
+      setMessage(data.error || "The payment could not be completed.");
+      setPhase("failed");
+      return undefined;
+    },
+    [refreshMyBookings],
+  );
+
+  const capture = useCallback(
+    (orderId) =>
+      apiRequest(`/api/bookings/${bookingRef.current.id}/paypal-capture`, {
+        method: "POST",
+        body: { orderId },
+      }),
+    [apiRequest],
+  );
+
+  // The PayPal buttons, rendered once the stay is held.
+  const hasHold = Boolean(booking);
+  useEffect(() => {
+    if (!paypalConfig || !hasHold || buttonsRef.current) return undefined;
+    let disposed = false;
+    loadPayPal(paypalConfig.clientId, paypalConfig.currency)
+      .then((paypal) => {
+        if (disposed || !containerRef.current) return;
+        const buttons = paypal.Buttons({
+          style: { layout: "vertical", shape: "rect", label: "pay" },
+          createOrder: async () => {
+            setError("");
+            const held = await requestHold();
+            if (!held) throw new Error("hold");
+            const res = await apiRequest(`/api/bookings/${held.id}/paypal-order`, { method: "POST", body: {} });
+            if (res.data.code === "PAYMENT_IN_PROGRESS") {
+              setMessage(res.data.error);
+              setPhase("processing");
+              throw new Error(res.data.code);
+            }
+            if (!res.ok) {
+              setError(res.data.error || "The payment could not be started.");
+              throw new Error(res.data.code || "order");
+            }
+            lastOrderRef.current = res.data.orderId;
+            return res.data.orderId;
+          },
+          onApprove: async (data, actions) => {
+            setPhase("paying");
+            lastOrderRef.current = data.orderID;
+            return settle(await capture(data.orderID), actions);
+          },
+          onCancel: () => setError("Payment cancelled. Your dates stay held until the timer runs out."),
+          onError: () =>
+            setError((current) => current || "PayPal ran into a problem. Please try again in a moment."),
+        });
+        buttonsRef.current = buttons;
+        return buttons.render(containerRef.current);
+      })
+      .catch(() => {
+        if (!disposed) setError("PayPal could not be loaded. Please check your connection and reload the page.");
+      });
+    return () => {
+      disposed = true;
+      buttonsRef.current?.close?.();
+      buttonsRef.current = null;
+    };
+  }, [paypalConfig, hasHold, requestHold, apiRequest, capture, settle]);
+
+  // While PayPal finishes a pending capture: ask the server to check the
+  // capture again (it asks PayPal), or, without an order at hand, the booking.
+  const bookingId = booking?.id;
+  useEffect(() => {
+    if (phase !== "processing" || !bookingId) return undefined;
+    let tries = 0;
+    const timer = setInterval(async () => {
+      tries += 1;
+      if (lastOrderRef.current) {
+        const checked = await capture(lastOrderRef.current);
+        if (checked.status !== 202 && checked.data.code !== "PAYMENT_IN_PROGRESS") {
+          settle(checked, null);
+          return;
+        }
+        if (tries >= 24) {
+          setMessage("PayPal is still processing the payment. We will confirm the booking as soon as it completes; check My Bookings later.");
+          setPhase("failed");
+        }
+        return;
+      }
+      const res = await apiRequest(`/api/bookings/${bookingId}`);
+      if (res.ok && res.data.booking.booking_status === "confirmed") {
+        setBooking(res.data.booking);
+        setPhase("confirmed");
+        refreshMyBookings();
+      } else if (res.ok && res.data.booking.booking_status === "cancelled") {
+        setMessage("PayPal did not complete the payment in time. Any amount taken is refunded in full.");
+        setPhase("failed");
+      } else if (tries >= 24) {
+        setMessage("PayPal is still processing the payment. We will confirm the booking as soon as it completes; check My Bookings later.");
+        setPhase("failed");
+      }
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [phase, bookingId, apiRequest, capture, settle, refreshMyBookings]);
+
+  const checkAgain = async () => {
+    setPhase("paying");
+    settle(await capture(lastOrderRef.current), null);
+  };
+
+  const holdAgain = async () => {
+    setError("");
+    if (await requestHold()) setPhase("ready");
+  };
 
   if (!currentReservation) {
     return (
-      <div
-        className="container"
-        style={{ padding: "80px 0", textAlign: "center" }}
-      >
+      <div className="container" style={{ padding: "80px 0", textAlign: "center" }}>
         <p>No active booking session found.</p>
-        <button
-          className="btn btn-primary"
-          onClick={() => setCurrentView("home")}
-        >
+        <button className="btn btn-primary" onClick={() => setCurrentView("home")}>
           Go Home
         </button>
       </div>
     );
   }
 
+  const backToCalendar = () => setCurrentView(`booking-${currentReservation.villaId}`);
+
+  if (!currentUser) {
+    return (
+      <div className="container" style={{ padding: "80px 0", textAlign: "center" }}>
+        <p>Please sign in to continue with this booking.</p>
+        <button className="btn btn-primary" onClick={backToCalendar}>
+          Back to the calendar
+        </button>
+      </div>
+    );
+  }
+
+  if (phase === "confirmed" && booking) {
+    return (
+      <div className="container animate-fade-in" style={pageStyle}>
+        <div className="card" style={{ maxWidth: "520px", margin: "0 auto", padding: "40px", textAlign: "center" }}>
+          <CheckCircle size={48} style={{ color: "var(--secondary)", marginBottom: "16px" }} />
+          <h2 style={{ fontSize: "24px", marginBottom: "12px" }}>Booking confirmed</h2>
+          <p style={noteStyle}>
+            {currentReservation.villaName}, {booking.check_in_date} to {booking.check_out_date}
+            <br />
+            Booking number <strong>{booking.booking_number}</strong> · Paid {money(booking.total_amount)} with PayPal
+          </p>
+          <button className="btn btn-primary" style={{ marginTop: "24px" }} onClick={() => setCurrentView("guest-dashboard")}>
+            View my bookings
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const holdSecondsLeft = booking?.hold_seconds_left != null ? booking.hold_seconds_left - (now - holdSeenAt) / 1000 : null;
+  const holdEnded = phase === "ready" && holdSecondsLeft !== null && holdSecondsLeft <= 0;
+  const showButtons = paypalConfig && hasHold && !["unavailable", "failed"].includes(phase) && !holdEnded;
+
   return (
-    <div
-      className="container animate-fade-in"
-      style={{ padding: "40px 24px 100px" }}
-    >
+    <div className="container animate-fade-in" style={pageStyle}>
       <button
-        onClick={() => setCurrentView(`booking-${currentReservation.villaId}`)}
+        onClick={backToCalendar}
         style={{
           display: "flex",
           alignItems: "center",
@@ -45,142 +361,134 @@ export default function PaymentGateway() {
       </button>
 
       <div className="grid grid-cols-2 gap-4" style={{ alignItems: "start" }}>
-        <div
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            gap: "40px",
-            alignItems: "center",
-          }}
-        >
-          <div
-            className="card"
-            style={{
-              padding: "32px",
-              width: "100%",
-              maxWidth: "400px",
-            }}
-          >
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: "8px",
-                marginBottom: "24px",
-                borderBottom: "1px solid var(--gray-200)",
-                paddingBottom: "12px",
-              }}
-            >
-              <Info size={20} style={{ color: "var(--secondary)" }} />
-              <h3 style={{ fontSize: "18px", fontWeight: "600" }}>
-                Online payment is not available yet
-              </h3>
-            </div>
-            <p
-              style={{
-                color: "var(--gray-500)",
-                fontSize: "14.5px",
-                lineHeight: "1.6",
-              }}
-            >
-              We are setting up secure online payment. These dates are{" "}
-              <strong>not reserved</strong> and you have not been charged.
-              Please check back soon.
-            </p>
+        <div className="card" style={{ padding: "32px", width: "100%", maxWidth: "440px", justifySelf: "center" }}>
+          <div style={cardHeading}>
+            <Info size={20} style={{ color: "var(--secondary)" }} />
+            <h3 style={{ fontSize: "18px", fontWeight: "600" }}>
+              {phase === "off" ? "Online payment is not available yet" : "Pay securely with PayPal"}
+            </h3>
           </div>
+
+          {phase === "loading" && <p style={noteStyle}>Holding your dates…</p>}
+
+          {phase === "off" && (
+            <p style={noteStyle}>
+              We are setting up secure online payment. These dates are <strong>not reserved</strong> and you have not
+              been charged. Please check back soon.
+            </p>
+          )}
+
+          {phase === "unavailable" && (
+            <>
+              <p style={errorStyle}>{message}</p>
+              <button className="btn btn-primary" style={{ marginTop: "16px" }} onClick={backToCalendar}>
+                Choose other dates
+              </button>
+            </>
+          )}
+
+          {hasHold && phase !== "unavailable" && holdSecondsLeft !== null && !holdEnded && phase !== "failed" && (
+            <p style={{ ...noteStyle, display: "flex", alignItems: "center", gap: "6px", marginBottom: "16px" }}>
+              <Clock size={16} /> Your dates are held for <strong>{countdown(holdSecondsLeft)}</strong>. You are charged
+              only when you confirm in PayPal.
+            </p>
+          )}
+
+          {holdEnded && (
+            <>
+              <p style={errorStyle}>Your hold on these dates has ended. You have not been charged.</p>
+              <button className="btn btn-primary" style={{ marginTop: "16px" }} onClick={holdAgain}>
+                Hold these dates again
+              </button>
+            </>
+          )}
+
+          {error && <p style={{ ...errorStyle, marginBottom: "16px" }}>{error}</p>}
+
+          {phase === "paying" && <p style={{ ...noteStyle, marginBottom: "16px" }}>Confirming your payment… please keep this page open.</p>}
+
+          {phase === "processing" && <p style={{ ...noteStyle, marginBottom: "16px" }}>{message}</p>}
+
+          {phase === "uncertain" && (
+            <>
+              <p style={{ ...errorStyle, marginBottom: "16px" }}>
+                {message} Please do not pay again: check the payment instead.
+              </p>
+              <button className="btn btn-primary" onClick={checkAgain}>
+                Check the payment
+              </button>
+            </>
+          )}
+
+          {phase === "failed" && (
+            <>
+              <p style={errorStyle}>{message}</p>
+              <button className="btn btn-primary" style={{ marginTop: "16px" }} onClick={backToCalendar}>
+                Back to the calendar
+              </button>
+            </>
+          )}
+
+          {paypalConfig && hasHold && (
+            <div
+              ref={containerRef}
+              aria-busy={phase === "paying"}
+              style={{
+                display: showButtons ? "block" : "none",
+                opacity: phase === "ready" ? 1 : 0.4,
+                pointerEvents: phase === "ready" ? "auto" : "none",
+              }}
+            />
+          )}
         </div>
 
         <div className="card">
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: "8px",
-              marginBottom: "20px",
-              borderBottom: "1px solid var(--gray-200)",
-              paddingBottom: "12px",
-            }}
-          >
+          <div style={cardHeading}>
             <CreditCard size={20} style={{ color: "var(--secondary)" }} />
             <h3 style={{ fontSize: "20px" }}>Booking Summary</h3>
           </div>
 
-          <div
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              gap: "16px",
-              fontSize: "14.5px",
-              color: "var(--gray-800)",
-            }}
-          >
+          <div style={{ display: "flex", flexDirection: "column", gap: "16px", fontSize: "14.5px", color: "var(--gray-800)" }}>
             <div className="flex justify-between">
               <span>Villa Selection</span>
-              <strong style={{ color: "var(--primary)" }}>
-                {currentReservation.villaName}
-              </strong>
+              <strong style={{ color: "var(--primary)" }}>{currentReservation.villaName}</strong>
             </div>
-
             <div className="flex justify-between">
               <span>Dates</span>
               <strong style={{ color: "var(--primary)" }}>
                 {currentReservation.checkIn} to {currentReservation.checkOut}
               </strong>
             </div>
-
             <div className="flex justify-between">
               <span>Total Nights</span>
-              <strong style={{ color: "var(--primary)" }}>
-                {currentReservation.nights} Nights
-              </strong>
+              <strong style={{ color: "var(--primary)" }}>{quote?.nights ?? currentReservation.nights} Nights</strong>
             </div>
-
             <div className="flex justify-between">
               <span>Guests count</span>
-              <strong style={{ color: "var(--primary)" }}>
-                {currentReservation.guests} Guests
-              </strong>
+              <strong style={{ color: "var(--primary)" }}>{currentReservation.guests} Guests</strong>
             </div>
 
-            <div
-              style={{
-                borderTop: "1px solid var(--gray-200)",
-                margin: "10px 0",
-              }}
-            />
+            <div style={{ borderTop: "1px solid var(--gray-200)", margin: "10px 0" }} />
 
+            {/* The server's quote once the dates are held: what PayPal charges. */}
             <div className="flex justify-between">
               <span>Accommodation Rate</span>
-              <span>${currentReservation.accommodationTotal}</span>
+              <span>{money(quote?.nightlyTotal ?? currentReservation.accommodationTotal)}</span>
             </div>
-
             <div className="flex justify-between">
               <span>Cleaning Service Fee</span>
-              <span>${currentReservation.cleaningFee}</span>
+              <span>{money(quote?.cleaningFee ?? currentReservation.cleaningFee)}</span>
             </div>
-
             <div className="flex justify-between">
               <span>Tax (12%)</span>
-              <span>${currentReservation.serviceTax}</span>
+              <span>{money(quote?.serviceTax ?? currentReservation.serviceTax)}</span>
             </div>
 
-            <div
-              style={{
-                borderTop: "1px solid var(--gray-200)",
-                margin: "10px 0",
-              }}
-            />
+            <div style={{ borderTop: "1px solid var(--gray-200)", margin: "10px 0" }} />
 
-            <div
-              className="flex justify-between"
-              style={{
-                fontSize: "18px",
-                fontWeight: "800",
-                color: "var(--primary)",
-              }}
-            >
-              <span>Estimated Total</span>
-              <span>${currentReservation.grandTotal}</span>
+            <div className="flex justify-between" style={{ fontSize: "18px", fontWeight: "800", color: "var(--primary)" }}>
+              <span>{quote ? "Total (USD)" : "Estimated Total"}</span>
+              <span>{money(quote?.totalAmount ?? currentReservation.grandTotal)}</span>
             </div>
           </div>
         </div>

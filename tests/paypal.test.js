@@ -1,0 +1,573 @@
+// PLAN P3-3: PayPal checkout through the API, with the fake adapter
+// (lib/payments/fake.js). No test reaches PayPal.
+import { test, before, after, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import { startTestEnv, daysFromNow } from "./helpers/testEnv.js";
+import { createFakePayPal, fakeWebhookHeaders } from "../lib/payments/fake.js";
+
+let env;
+let server;
+let paypal;
+let guest;
+let host;
+let villaId;
+let nextDay = 20;
+
+before(async () => {
+  env = await startTestEnv();
+  server = await import("../server.js");
+  guest = await env.createUser();
+  host = await env.createUser({ role: "host" });
+  villaId = await env.seedVilla({ price: 100 });
+});
+after(() => env.stop());
+beforeEach(() => {
+  paypal = createFakePayPal();
+  server.setPaymentAdapter(paypal);
+});
+
+// A fresh 2-night hold (total 274.00: 2 × 100 + 50 cleaning + 24 tax) for
+// `who`, on nights no other test uses.
+const hold = async (who = guest) => {
+  const checkIn = daysFromNow(nextDay);
+  nextDay += 3;
+  const res = await env.api("/api/bookings", { token: who.token, body: { villaId, checkInDate: checkIn, checkOutDate: daysFromNow(nextDay - 1), guests: 2 } });
+  assert.equal(res.status, 201, res.text);
+  return res.json.booking;
+};
+const order = (booking, who = guest, body = {}) => env.api(`/api/bookings/${booking.id}/paypal-order`, { token: who.token, body });
+const capture = (booking, orderId, who = guest) =>
+  env.api(`/api/bookings/${booking.id}/paypal-capture`, { token: who.token, body: { orderId } });
+const webhook = async (rawBody, { headers = fakeWebhookHeaders(), path = "/api/webhooks/paypal" } = {}) => {
+  const response = await fetch(`${env.baseUrl}${path}`, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: rawBody });
+  const text = await response.text();
+  return { status: response.status, json: text ? JSON.parse(text) : null };
+};
+const row = async (sql, params) => (await env.pool.query(sql, params)).rows;
+const bookingRow = async (id) => (await row("SELECT * FROM bookings WHERE id = $1", [id]))[0];
+const paymentsOf = (id) => row("SELECT * FROM payments WHERE booking_id = $1 ORDER BY id", [id]);
+const refundsOf = (id) => row("SELECT * FROM refunds WHERE booking_id = $1 ORDER BY id", [id]);
+const expireHold = (id) => env.pool.query("UPDATE bookings SET hold_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1", [id]);
+const callsOf = (method) => paypal.calls.filter((call) => call.method === method);
+
+test("pay with PayPal: the order is for the server's total, the capture confirms the booking", async () => {
+  const booking = await hold();
+  // A tampering client cannot change what is charged (#23, invariant 4).
+  const created = await order(booking, guest, { amount: 1, currency: "KRW", totalAmount: 1 });
+  assert.equal(created.status, 201, JSON.stringify(created.json));
+  const [orderCall] = callsOf("createOrder");
+  assert.equal(orderCall.amountMinor, 27400);
+  assert.equal(orderCall.currency, "USD");
+  assert.equal(orderCall.bookingId, booking.id);
+  assert.equal(orderCall.requestId, `order-${(await paymentsOf(booking.id))[0].id}`);
+
+  const paid = await capture(booking, created.json.orderId);
+  assert.equal(paid.status, 200, JSON.stringify(paid.json));
+  assert.equal(paid.json.outcome, "confirmed");
+  assert.equal(paid.json.booking.booking_status, "confirmed");
+  assert.equal(paid.json.booking.payment_status, "paid");
+
+  const [payment] = await paymentsOf(booking.id);
+  assert.equal(payment.provider, "paypal");
+  assert.equal(payment.provider_reference, created.json.orderId);
+  assert.equal(payment.status, "succeeded");
+  assert.equal(Number(payment.amount_minor), 27400);
+  assert.equal(payment.currency, "USD");
+  assert.ok(payment.provider_capture_id);
+  assert.equal(callsOf("captureOrder")[0].requestId, `capture-${payment.id}`);
+  assert.equal((await refundsOf(booking.id)).length, 0);
+
+  // The guest sees it; the public calendar shows the nights as taken.
+  const mine = await env.api(`/api/bookings/${booking.id}`, { token: guest.token });
+  assert.equal(mine.json.booking.booking_status, "confirmed");
+  const cal = await env.api(`/api/properties/${villaId}/calendar?from=${booking.check_in_date}&to=${booking.check_out_date}`);
+  assert.ok(cal.json.days.every((day) => !day.available), JSON.stringify(cal.json.days));
+});
+
+test("capture and webhook both arriving confirm once, in either order, and redeliveries change nothing", async () => {
+  // Capture call first, then the webhook, then the webhook again.
+  const first = await hold();
+  const firstOrder = (await order(first)).json.orderId;
+  assert.equal((await capture(first, firstOrder)).json.outcome, "confirmed");
+  const event = paypal.captureEvent(firstOrder);
+  assert.deepEqual((await webhook(event)).json, { received: true, outcome: "already_recorded" });
+  assert.deepEqual((await webhook(event)).json, { received: true, outcome: "duplicate" });
+  assert.equal((await capture(first, firstOrder)).json.outcome, "confirmed", "a retried capture call is answered from the record");
+  assert.equal(callsOf("captureOrder").length, 1, "PayPal was asked to capture once");
+  assert.equal((await row("SELECT * FROM webhook_events WHERE event_id = $1", [JSON.parse(event).id])).length, 1);
+
+  // Webhook first (PayPal captured, the server's answer was lost), then the call.
+  const second = await hold();
+  const secondOrder = (await order(second)).json.orderId;
+  paypal.captureBehindTheScenes(secondOrder);
+  assert.equal((await webhook(paypal.captureEvent(secondOrder))).json.outcome, "confirmed");
+  const late = await capture(second, secondOrder);
+  assert.equal(late.status, 200);
+  assert.equal(late.json.outcome, "confirmed");
+  for (const id of [first.id, second.id]) {
+    const booking = await bookingRow(id);
+    assert.equal(booking.booking_status, "confirmed");
+    assert.equal(booking.payment_status, "paid");
+    assert.equal((await refundsOf(id)).length, 0);
+  }
+
+  // Both at the same moment: one confirms, the other finds it recorded.
+  for (let round = 0; round < 3; round++) {
+    const booking = await hold();
+    const orderId = (await order(booking)).json.orderId;
+    paypal.captureBehindTheScenes(orderId);
+    const [call, hook] = await Promise.all([capture(booking, orderId), webhook(paypal.captureEvent(orderId))]);
+    assert.equal(call.json.outcome, "confirmed");
+    assert.ok(["confirmed", "already_recorded"].includes(hook.json.outcome), hook.json.outcome);
+    assert.equal((await bookingRow(booking.id)).booking_status, "confirmed");
+    assert.equal((await refundsOf(booking.id)).length, 0);
+  }
+});
+
+test("a capture for another amount confirms nothing and is refunded in full", async () => {
+  const booking = await hold();
+  const orderId = (await order(booking)).json.orderId;
+  paypal.nextCapture({ amountMinor: 100 });
+  const res = await capture(booking, orderId);
+  assert.equal(res.status, 409);
+  assert.equal(res.json.code, "NOT_CONFIRMED");
+  assert.equal((await bookingRow(booking.id)).booking_status, "pending");
+
+  const [refund] = await refundsOf(booking.id);
+  assert.equal(Number(refund.amount_minor), 100, "what was taken goes back");
+  assert.equal(refund.status, "succeeded");
+  assert.equal(refund.kind, "unconfirmed_payment");
+  const [refundCall] = callsOf("refundCapture");
+  assert.equal(refundCall.requestId, `refund-${refund.id}`);
+  assert.equal((await paymentsOf(booking.id))[0].status, "refunded");
+});
+
+test("a hold that ended is never captured", async () => {
+  const booking = await hold();
+  const orderId = (await order(booking)).json.orderId;
+  await expireHold(booking.id);
+  const res = await capture(booking, orderId);
+  assert.equal(res.status, 409);
+  assert.equal(res.json.code, "HOLD_EXPIRED");
+  assert.equal(callsOf("captureOrder").length, 0);
+  assert.notEqual((await bookingRow(booking.id)).booking_status, "confirmed");
+
+  // The guest cancelled in another tab: same.
+  const other = await hold();
+  const otherOrder = (await order(other)).json.orderId;
+  assert.equal((await env.api(`/api/bookings/${other.id}/cancel`, { token: guest.token, body: {} })).status, 200);
+  assert.equal((await capture(other, otherOrder)).json.code, "HOLD_EXPIRED");
+  assert.equal(callsOf("captureOrder").length, 0);
+});
+
+test("a payment that arrives for an expired hold is refunded in full", async () => {
+  // PayPal took the money but the server's capture answer was lost, and the
+  // hold ran out before the webhook came (formerly the P1-4 todo test).
+  const booking = await hold();
+  const orderId = (await order(booking)).json.orderId;
+  paypal.captureBehindTheScenes(orderId);
+  await expireHold(booking.id);
+  const res = await webhook(paypal.captureEvent(orderId));
+  assert.deepEqual(res.json, { received: true, outcome: "booking_not_live" });
+
+  const current = await bookingRow(booking.id);
+  assert.notEqual(current.booking_status, "confirmed");
+  assert.equal(current.payment_status, "refunded");
+  const [refund] = await refundsOf(booking.id);
+  assert.equal(Number(refund.amount_minor), 27400);
+  assert.equal(refund.status, "succeeded");
+  assert.equal(callsOf("refundCapture").length, 1);
+  // Redelivered: no second refund.
+  await webhook(paypal.captureEvent(orderId));
+  assert.equal(callsOf("refundCapture").length, 1);
+  assert.equal((await refundsOf(booking.id)).length, 1);
+});
+
+test("a second payment for a booking that is paid is not captured, or refunded if PayPal took it", async () => {
+  const booking = await hold();
+  const one = (await order(booking)).json.orderId;
+  const two = (await order(booking)).json.orderId;
+  assert.equal((await capture(booking, one)).json.outcome, "confirmed");
+  const again = await capture(booking, two);
+  assert.equal(again.status, 409);
+  assert.equal(again.json.code, "ALREADY_PAID");
+  assert.equal(callsOf("captureOrder").length, 1);
+
+  // If PayPal captured the second order anyway, its webhook refunds it.
+  paypal.captureBehindTheScenes(two);
+  assert.equal((await webhook(paypal.captureEvent(two))).json.outcome, "booking_already_paid");
+  const current = await bookingRow(booking.id);
+  assert.equal(current.booking_status, "confirmed");
+  assert.equal(current.payment_status, "paid", "the first payment still pays for it");
+  const refunds = await refundsOf(booking.id);
+  assert.equal(refunds.length, 1);
+  assert.equal(refunds[0].payment_id, (await paymentsOf(booking.id))[1].id);
+});
+
+test("declines, a capture PayPal is still processing, and a lost answer", async () => {
+  // Card declined in the PayPal window: the guest picks another way to pay.
+  const declined = await hold();
+  const declinedOrder = (await order(declined)).json.orderId;
+  paypal.nextCapture({ error: { issue: "INSTRUMENT_DECLINED", status: 422, kind: "restart" } });
+  const first = await capture(declined, declinedOrder);
+  assert.equal(first.status, 422);
+  assert.equal(first.json.code, "PAYMENT_METHOD_DECLINED");
+  // The fake answers a refused request id with the same refusal, as PayPal may:
+  // the next try must use a new one.
+  assert.equal((await capture(declined, declinedOrder)).json.outcome, "confirmed");
+  const [refusedTry, nextTry] = callsOf("captureOrder").filter((call) => call.orderId === declinedOrder);
+  assert.notEqual(refusedTry.requestId, nextTry.requestId);
+
+  // PayPal refuses outright.
+  const denied = await hold();
+  const deniedOrder = (await order(denied)).json.orderId;
+  paypal.nextCapture({ error: { issue: "PAYMENT_DENIED", status: 422, kind: "declined" } });
+  assert.equal((await capture(denied, deniedOrder)).json.code, "PAYMENT_DECLINED");
+  assert.equal((await paymentsOf(denied.id))[0].status, "failed");
+  assert.equal((await bookingRow(denied.id)).booking_status, "pending");
+
+  // Captured but pending at PayPal: confirmed when its webhook says completed.
+  const pending = await hold();
+  const pendingOrder = (await order(pending)).json.orderId;
+  paypal.nextCapture({ status: "PENDING" });
+  const waiting = await capture(pending, pendingOrder);
+  assert.equal(waiting.status, 202);
+  assert.equal(waiting.json.booking.booking_status, "pending");
+  paypal.orders.get(pendingOrder).capture.status = "COMPLETED";
+  assert.equal((await webhook(paypal.captureEvent(pendingOrder))).json.outcome, "confirmed");
+
+  // No answer from PayPal, though it captured: 502, and the retry (same
+  // request id) gets the same capture back instead of a second one.
+  const lost = await hold();
+  const lostOrder = (await order(lost)).json.orderId;
+  paypal.nextCapture({ error: { kind: "unknown" }, afterEffect: true });
+  const noAnswer = await capture(lost, lostOrder);
+  assert.equal(noAnswer.status, 502);
+  assert.equal(noAnswer.json.code, "PAYMENT_PROVIDER_ERROR");
+  assert.equal((await bookingRow(lost.id)).booking_status, "pending");
+  assert.equal((await capture(lost, lostOrder)).json.outcome, "confirmed");
+  const lostCalls = callsOf("captureOrder").filter((call) => call.orderId === lostOrder);
+  assert.equal(lostCalls.length, 2);
+  assert.equal(lostCalls[0].requestId, lostCalls[1].requestId);
+});
+
+test("a refund PayPal does not answer stays pending, and is sent once when retried", async () => {
+  const { issueRefund } = await import("../lib/payments/checkout.js");
+  const booking = await hold();
+  const orderId = (await order(booking)).json.orderId;
+  paypal.nextCapture({ amountMinor: 27500 });
+  paypal.nextRefund({ error: { kind: "unknown" } });
+  assert.equal((await capture(booking, orderId)).json.code, "NOT_CONFIRMED");
+  let [refund] = await refundsOf(booking.id);
+  assert.equal(refund.status, "pending", "never 'succeeded' without PayPal saying so");
+  assert.match(refund.last_error, /fake PayPal/);
+
+  await issueRefund(paypal, refund.id);
+  await issueRefund(paypal, refund.id);
+  [refund] = await refundsOf(booking.id);
+  assert.equal(refund.status, "succeeded");
+  assert.equal(callsOf("refundCapture").length, 2, "the failed try and one retry; the third call saw it done");
+
+  // A refund PayPal reports as pending completes with its webhook.
+  const later = await hold();
+  const laterOrder = (await order(later)).json.orderId;
+  paypal.nextCapture({ amountMinor: 100 });
+  paypal.nextRefund({ status: "PENDING" });
+  await capture(later, laterOrder);
+  let [laterRefund] = await refundsOf(later.id);
+  assert.equal(laterRefund.status, "pending");
+  assert.ok(laterRefund.provider_refund_id);
+  const refundEvent = JSON.stringify({
+    id: "WH-REFUND-1",
+    event_type: "PAYMENT.CAPTURE.REFUNDED",
+    resource: {
+      id: laterRefund.provider_refund_id,
+      status: "COMPLETED",
+      amount: { currency_code: "USD", value: "1.00" },
+      links: [{ rel: "up", href: "https://api-m.sandbox.paypal.com/v2/payments/captures/X" }],
+    },
+  });
+  assert.equal((await webhook(refundEvent)).json.outcome, "refund_completed");
+  [laterRefund] = await refundsOf(later.id);
+  assert.equal(laterRefund.status, "succeeded");
+  assert.equal((await bookingRow(later.id)).payment_status, "refunded");
+});
+
+test("webhooks: a signature PayPal does not confirm is refused on every path spelling", async () => {
+  const booking = await hold();
+  const orderId = (await order(booking)).json.orderId;
+  paypal.captureBehindTheScenes(orderId);
+  const event = paypal.captureEvent(orderId);
+  for (const path of ["/api/webhooks/paypal", "/api/webhooks/paypal/", "/API/Webhooks/PayPal"]) {
+    assert.equal((await webhook(event, { path, headers: fakeWebhookHeaders("forged") })).status, 401, path);
+    assert.equal((await webhook(event, { path, headers: {} })).status, 401, path);
+  }
+  assert.equal((await bookingRow(booking.id)).booking_status, "pending");
+  assert.equal((await row("SELECT * FROM webhook_events WHERE booking_id = $1", [booking.id])).length, 0);
+
+  assert.equal((await webhook("{not json")).status, 400);
+  assert.equal((await webhook("[]")).status, 400);
+  assert.equal((await webhook("")).status, 400);
+  // A spelling variant with a valid signature is handled like the original.
+  assert.equal((await webhook(event, { path: "/API/Webhooks/PayPal/" })).json.outcome, "confirmed");
+
+  // Not configured: 503 so PayPal retries instead of dropping the event (#30).
+  server.setPaymentAdapter(createFakePayPal({ webhooks: false }));
+  assert.equal((await webhook(event)).status, 503);
+  server.setPaymentAdapter(null);
+  assert.equal((await webhook(event)).status, 503);
+});
+
+test("webhooks: other events are stored once and alerts are kept for the host", async () => {
+  const booking = await hold();
+  const orderId = (await order(booking)).json.orderId;
+  assert.equal((await capture(booking, orderId)).json.outcome, "confirmed");
+  const captured = paypal.orders.get(orderId).capture;
+  const send = (id, type, resource) => webhook(JSON.stringify({ id, event_type: type, resource }));
+
+  assert.equal((await send("WH-OTHER-1", "CHECKOUT.ORDER.APPROVED", { id: orderId })).json.outcome, "ignored");
+  assert.equal((await send("WH-OTHER-1", "CHECKOUT.ORDER.APPROVED", { id: orderId })).json.outcome, "duplicate");
+  assert.equal((await send("WH-REV-1", "PAYMENT.CAPTURE.REVERSED", { id: captured.id })).json.outcome, "needs_host_attention");
+  assert.equal((await send("WH-DISPUTE-1", "CUSTOMER.DISPUTE.CREATED", { dispute_id: "PP-D-1" })).json.outcome, "needs_host_attention");
+  assert.equal(
+    (await send("WH-UNKNOWN-1", "PAYMENT.CAPTURE.COMPLETED", { id: "NOT-OURS", status: "COMPLETED", amount: { currency_code: "USD", value: "5.00" } })).json.outcome,
+    "payment_not_found",
+  );
+  const [reversal] = await row("SELECT * FROM webhook_events WHERE event_id = 'WH-REV-1'");
+  assert.equal(reversal.booking_id, booking.id, "the host can find which booking it concerns");
+  assert.equal(reversal.payload.event_type, "PAYMENT.CAPTURE.REVERSED");
+
+  // An event that names another booking in custom_id confirms nothing.
+  const pending = await hold();
+  const pendingOrder = (await order(pending)).json.orderId;
+  paypal.captureBehindTheScenes(pendingOrder);
+  const forged = JSON.parse(paypal.captureEvent(pendingOrder));
+  forged.resource.custom_id = "999999";
+  assert.equal((await webhook(JSON.stringify(forged))).json.outcome, "booking_mismatch");
+  assert.equal((await bookingRow(pending.id)).booking_status, "pending");
+});
+
+test("only the booking's guest pays; ids and order ids are checked", async () => {
+  const booking = await hold();
+  const stranger = await env.createUser();
+  const orderId = (await order(booking)).json.orderId;
+
+  assert.equal((await order(booking, stranger)).status, 403);
+  assert.equal((await order(booking, host)).status, 403, "the host does not pay for a guest");
+  assert.equal((await capture(booking, orderId, stranger)).status, 403);
+  assert.equal((await env.api(`/api/bookings/${booking.id}`, { token: stranger.token })).status, 403);
+  assert.equal((await env.api(`/api/bookings/${booking.id}`, { token: host.token })).status, 200);
+  assert.equal((await env.api(`/api/bookings/${booking.id}/paypal-order`, { method: "POST" })).status, 401);
+  assert.equal((await env.api(`/api/bookings/${booking.id}/paypal-capture`, { body: { orderId } })).status, 401);
+
+  for (const id of ["abc", "0", "1.5", "-3", "99999999999999999"]) {
+    assert.equal((await env.api(`/api/bookings/${id}/paypal-order`, { token: guest.token, body: {} })).status, 400, id);
+  }
+  assert.equal((await env.api("/api/bookings/999999999/paypal-order", { token: guest.token, body: {} })).status, 404);
+  for (const bad of [undefined, "", 42, "ORDER 1", "x".repeat(65), "../1"]) {
+    assert.equal((await capture(booking, bad)).status, 400, String(bad));
+  }
+  // An order of another booking is not this booking's payment.
+  const other = await hold(stranger);
+  const otherOrder = (await order(other, stranger)).json.orderId;
+  assert.equal((await capture(booking, otherOrder)).status, 404);
+  assert.equal(callsOf("captureOrder").length, 0);
+});
+
+test("a hold about to end gets no order; asking for the stay again gives a fresh hold", async () => {
+  const booking = await hold();
+  await env.pool.query("UPDATE bookings SET hold_expires_at = NOW() + INTERVAL '2 minutes' WHERE id = $1", [booking.id]);
+  const late = await order(booking);
+  assert.equal(late.status, 409);
+  assert.equal(late.json.code, "HOLD_ENDING");
+  assert.equal(callsOf("createOrder").length, 0);
+
+  const again = await env.api("/api/bookings", {
+    token: guest.token,
+    body: { villaId, checkInDate: booking.check_in_date, checkOutDate: booking.check_out_date, guests: 2 },
+  });
+  assert.equal(again.status, 201, "a new hold, not the old one back");
+  assert.notEqual(again.json.booking.id, booking.id);
+  assert.equal((await bookingRow(booking.id)).booking_status, "cancelled");
+  assert.equal((await order(again.json.booking)).status, 201);
+
+  // A confirmed booking is not waiting for payment.
+  const paid = await hold();
+  await capture(paid, (await order(paid)).json.orderId);
+  assert.equal((await order(paid)).json.code, "NOT_PAYABLE");
+});
+
+test("with payments off the checkout says so and nothing is created", async () => {
+  server.setPaymentAdapter(null);
+  assert.deepEqual((await env.api("/api/payments/config")).json, { paypal: null });
+  const booking = await hold();
+  const res = await order(booking);
+  assert.equal(res.status, 503);
+  assert.equal(res.json.code, "PAYMENTS_OFF");
+  assert.equal((await capture(booking, "ORDER1")).status, 503);
+  assert.equal((await paymentsOf(booking.id)).length, 0);
+
+  server.setPaymentAdapter(paypal);
+  assert.deepEqual((await env.api("/api/payments/config")).json, { paypal: { provider: "paypal", clientId: "fake-client-id", currency: "USD" } });
+});
+
+// ───────────── Review findings (P3-3) ─────────────
+
+test("a PayPal-paid booking is not marked refunded when no refund was made (#8)", async () => {
+  const booking = await hold();
+  await capture(booking, (await order(booking)).json.orderId);
+
+  const byGuest = await env.api(`/api/bookings/${booking.id}/cancel`, { token: guest.token, body: {} });
+  assert.equal(byGuest.status, 409);
+  assert.equal(byGuest.json.code, "CONTACT_HOST");
+  let current = await bookingRow(booking.id);
+  assert.equal(current.booking_status, "confirmed");
+  assert.equal(current.payment_status, "paid");
+
+  // The host can free the nights; nothing claims the guest was refunded.
+  const byHost = await env.api(`/api/bookings/${booking.id}/cancel`, { token: host.token, body: {} });
+  assert.equal(byHost.status, 200);
+  assert.equal(byHost.json.refundIssued, false);
+  assert.equal(byHost.json.refundAmount, 0);
+  current = await bookingRow(booking.id);
+  assert.equal(current.booking_status, "cancelled");
+  assert.equal(current.payment_status, "paid");
+  assert.equal((await paymentsOf(booking.id))[0].status, "succeeded");
+  assert.equal((await refundsOf(booking.id)).length, 0);
+  assert.equal(callsOf("refundCapture").length, 0);
+});
+
+test("after a lost answer the server asks PayPal before saying nobody was charged", async () => {
+  // The hold ran out before the guest pressed "Check the payment".
+  const expired = await hold();
+  const expiredOrder = (await order(expired)).json.orderId;
+  paypal.nextCapture({ error: { kind: "unknown" }, afterEffect: true });
+  assert.equal((await capture(expired, expiredOrder)).status, 502);
+  await expireHold(expired.id);
+  const retry = await capture(expired, expiredOrder);
+  assert.equal(retry.status, 409);
+  assert.equal(retry.json.code, "NOT_CONFIRMED", "charged, so refunded, not 'you have not been charged'");
+  assert.equal((await refundsOf(expired.id))[0].status, "succeeded");
+
+  // An order that was never captured is still told the truth.
+  const unpaid = await hold();
+  const unpaidOrder = (await order(unpaid)).json.orderId;
+  await expireHold(unpaid.id);
+  assert.equal((await capture(unpaid, unpaidOrder)).json.code, "HOLD_EXPIRED");
+  assert.equal((await refundsOf(unpaid.id)).length, 0);
+});
+
+test("while PayPal processes a capture, no second payment starts, and asking again settles it", async () => {
+  const booking = await hold();
+  const first = (await order(booking)).json.orderId;
+  const second = (await order(booking)).json.orderId;
+  paypal.nextCapture({ status: "PENDING" });
+  assert.equal((await capture(booking, first)).status, 202);
+
+  const another = await order(booking);
+  assert.equal(another.status, 409);
+  assert.equal(another.json.code, "PAYMENT_IN_PROGRESS");
+  assert.equal((await capture(booking, second)).json.code, "PAYMENT_IN_PROGRESS");
+  assert.equal(callsOf("captureOrder").length, 1);
+
+  // Asking for the same stay keeps this hold even when it is about to end.
+  await env.pool.query("UPDATE bookings SET hold_expires_at = NOW() + INTERVAL '1 minute' WHERE id = $1", [booking.id]);
+  const again = await env.api("/api/bookings", {
+    token: guest.token,
+    body: { villaId, checkInDate: booking.check_in_date, checkOutDate: booking.check_out_date, guests: 2 },
+  });
+  assert.equal(again.status, 200);
+  assert.equal(again.json.booking.id, booking.id);
+
+  // No webhook (a local server gets none): the next capture call asks PayPal.
+  assert.equal((await capture(booking, first)).status, 202, "still pending at PayPal");
+  paypal.orders.get(first).capture.status = "COMPLETED";
+  const settled = await capture(booking, first);
+  assert.equal(settled.status, 200);
+  assert.equal(settled.json.outcome, "confirmed");
+});
+
+test("a refund that never reached PayPal is sent again, once", async () => {
+  const { retryUnsentRefunds } = await import("../lib/payments/checkout.js");
+  const booking = await hold();
+  const orderId = (await order(booking)).json.orderId;
+  paypal.nextCapture({ amountMinor: 100 });
+  paypal.nextRefund({ error: { kind: "unknown" } });
+  await capture(booking, orderId);
+  assert.equal((await refundsOf(booking.id))[0].status, "pending");
+
+  // A refund webhook for that capture that comes before the server recorded
+  // PayPal's id is sent back to be delivered again, not filed as "not ours".
+  const early = await webhook(
+    JSON.stringify({
+      id: "WH-EARLY-REFUND",
+      event_type: "PAYMENT.CAPTURE.REFUNDED",
+      resource: {
+        id: "SOME-REFUND",
+        status: "COMPLETED",
+        amount: { currency_code: "USD", value: "1.00" },
+        links: [{ rel: "up", href: `https://api-m.sandbox.paypal.com/v2/payments/captures/${paypal.orders.get(orderId).capture.id}` }],
+      },
+    }),
+  );
+  assert.equal(early.status, 500);
+  assert.equal((await row("SELECT * FROM webhook_events WHERE event_id = 'WH-EARLY-REFUND'")).length, 0);
+
+  // Calling the capture again sends it.
+  assert.equal((await capture(booking, orderId)).json.code, "NOT_CONFIRMED");
+  assert.equal((await refundsOf(booking.id))[0].status, "succeeded");
+
+  // And at server start, for one left behind.
+  const later = await hold();
+  const laterOrder = (await order(later)).json.orderId;
+  paypal.nextCapture({ amountMinor: 100 });
+  paypal.nextRefund({ error: { kind: "unknown" } });
+  await capture(later, laterOrder);
+  await retryUnsentRefunds(paypal);
+  await retryUnsentRefunds(paypal);
+  assert.equal((await refundsOf(later.id))[0].status, "succeeded");
+  const laterRefund = (await refundsOf(later.id))[0];
+  assert.equal(callsOf("refundCapture").filter((call) => call.requestId === `refund-${laterRefund.id}`).length, 2, "the failed try and one resend");
+});
+
+test("a slow PayPal capture: others wait at most a few seconds, a cancel meanwhile is refused", async () => {
+  const booking = await hold();
+  const orderId = (await order(booking)).json.orderId;
+  paypal.nextCapture({ delayMs: 9500 });
+  const paying = capture(booking, orderId);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+
+  // Another guest asking for the same nights waits for the villa lock, then
+  // is told to try again instead of hanging with a connection.
+  const other = await env.createUser();
+  const started = Date.now();
+  const waiting = await env.api("/api/bookings", {
+    token: other.token,
+    body: { villaId, checkInDate: booking.check_in_date, checkOutDate: booking.check_out_date, guests: 2 },
+  });
+  assert.equal(waiting.status, 503);
+  assert.ok(Date.now() - started < 9000, "gave up before the capture finished");
+  // Requests that take no lock are not held up.
+  assert.equal((await env.api("/api/bookings/me", { token: guest.token })).status, 200);
+
+  const cancel = env.api(`/api/bookings/${booking.id}/cancel`, { token: guest.token, body: {} });
+  assert.equal((await paying).json.outcome, "confirmed");
+  assert.equal((await cancel).status, 409, "the cancel waited for the capture and found it confirmed");
+  assert.equal((await bookingRow(booking.id)).booking_status, "confirmed");
+});
+
+test("a price with cents holds the same stay once, not again on every click", async () => {
+  const centsVilla = await env.seedVilla({ price: 99.99 });
+  const body = { villaId: centsVilla, checkInDate: daysFromNow(400), checkOutDate: daysFromNow(403), guests: 2 };
+  const first = await env.api("/api/bookings", { token: guest.token, body });
+  assert.equal(first.status, 201);
+  assert.equal(Number(first.json.booking.total_amount), 385.97);
+  assert.equal(first.json.priceBreakdown.totalAmount, 385.97);
+  const second = await env.api("/api/bookings", { token: guest.token, body });
+  assert.equal(second.status, 200);
+  assert.equal(second.json.booking.id, first.json.booking.id);
+  assert.equal(callsOf("createOrder").length, 0);
+  const created = await order(first.json.booking);
+  assert.equal(created.status, 201);
+  assert.equal(callsOf("createOrder")[0].amountMinor, 38597);
+});

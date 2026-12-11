@@ -832,8 +832,9 @@ export const AppProvider = ({ children }) => {
     }
   };
 
+  // Returns { ok: true } or { ok: false, error } with the server's reason.
   const cancelBooking = async (bookingId) => {
-    if (!authToken || !currentUser) return;
+    if (!authToken || !currentUser) return { ok: false, error: "Please sign in again." };
 
     try {
       const response = await fetch(
@@ -848,7 +849,7 @@ export const AppProvider = ({ children }) => {
       const payload = await response.json();
       if (!response.ok) {
         console.warn(payload.error || "Failed to cancel booking");
-        return;
+        return { ok: false, error: payload.error || "The booking could not be cancelled." };
       }
 
       const updatedBookings = bookings.map((booking) => {
@@ -859,8 +860,10 @@ export const AppProvider = ({ children }) => {
       });
       saveBookings(updatedBookings);
       await fetchBookings(currentUser, authToken, currentUser.email);
+      return { ok: true };
     } catch (error) {
       console.error("Failed to cancel booking:", error);
+      return { ok: false, error: "The booking could not be cancelled. Please try again." };
     }
   };
 
@@ -1013,9 +1016,33 @@ export const AppProvider = ({ children }) => {
     }
   };
 
+  // A request to the API as the signed-in user, for the checkout (PLAN P3-3).
+  // Never throws: { ok, status, data } with status 0 when the server could not
+  // be reached.
+  const apiRequest = useCallback(
+    async (path, { method = "GET", body } = {}) => {
+      try {
+        const response = await fetch(`${API_BASE_URL}${path}`, {
+          method,
+          headers: {
+            ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+            ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+          },
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+        });
+        const data = await response.json().catch(() => ({}));
+        return { ok: response.ok, status: response.status, data: data || {} };
+      } catch {
+        return { ok: false, status: 0, data: { error: "Could not reach the server. Please check your connection." } };
+      }
+    },
+    [authToken],
+  );
+
   return (
     <AppContext.Provider
       value={{
+        apiRequest,
         currentView,
         setCurrentView,
         selectedVillaId,

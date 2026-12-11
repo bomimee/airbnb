@@ -21,7 +21,12 @@ test("PayPal is on only with a client id, a secret and PAYPAL_ENV of sandbox or 
     webhookId: "WH-123",
   });
   assert.equal(paypalSettings({ ...sandbox, PAYPAL_ENV: "live" }).mode, "live");
-  assert.equal(paypalSettings({ ...sandbox, PAYPAL_WEBHOOK_ID: "" }).webhookId, null);
+  assert.equal(paypalSettings({ ...sandbox, PAYPAL_WEBHOOK_ID: "" }).webhookId, null, "the sandbox runs without webhooks");
+  // Live money is never taken without the webhooks that settle pending captures.
+  assert.deepEqual(paypalSettings({ ...sandbox, PAYPAL_ENV: "live", PAYPAL_WEBHOOK_ID: " " }), {
+    enabled: false,
+    problem: "PAYPAL_WEBHOOK_ID is required for live payments",
+  });
   for (const env of [
     {},
     { ...sandbox, PAYPAL_CLIENT_ID: "" },

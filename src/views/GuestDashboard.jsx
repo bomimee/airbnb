@@ -68,11 +68,14 @@ export default function GuestDashboard() {
     setCancellingId(bookingId);
   };
 
-  const confirmCancel = () => {
-    cancelBooking(cancellingId);
+  // Shows what the server answered: a paid booking may have to be cancelled
+  // by the host (P3-3).
+  const confirmCancel = async () => {
+    const id = cancellingId;
     setCancellingId(null);
-    setSuccessMsg("Your reservation has been successfully cancelled.");
-    setTimeout(() => setSuccessMsg(""), 4000);
+    const result = await cancelBooking(id);
+    setSuccessMsg(result?.ok ? "Your reservation has been successfully cancelled." : result?.error || "The booking could not be cancelled.");
+    setTimeout(() => setSuccessMsg(""), result?.ok ? 4000 : 8000);
   };
 
   return (

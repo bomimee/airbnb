@@ -47,6 +47,8 @@ import {
   updateVillaReview,
   deleteVillaReview,
   getSchemaStatus,
+  getBookingForPayment,
+  hasSucceededPayment,
 } from "./db.js";
 import { requireJwtSecret } from "./lib/secrets.js";
 import { describeSchemaProblems } from "./lib/migrations.js";
@@ -54,13 +56,17 @@ import { addDays, nightsBetween, todayInVillaTz } from "./lib/dates.js";
 import { calendarDays } from "./lib/availability.js";
 import { nightlyRate } from "./lib/pricing.js";
 import { bookingWindowEnd, stayRuleError, stayRulesOf } from "./lib/stayRules.js";
+import { paypalAdapterFromEnv, PaymentProviderError } from "./lib/payments/paypal.js";
+import { captureOrderForBooking, createOrderForBooking, handleWebhookEvent, retryUnsentRefunds } from "./lib/payments/checkout.js";
 import {
   availabilityQuerySchema,
   blockRequestSchema,
+  bookingParamSchema,
   bookingRequestSchema,
   calendarQuerySchema,
   checkInput,
   MAX_STAY_NIGHTS,
+  paypalCaptureSchema,
   unblockQuerySchema,
   villaParamSchema,
 } from "./lib/validation.js";
@@ -77,7 +83,64 @@ const SALT_ROUNDS = 10;
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || "";
 const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || "";
 
+// The payment provider (PLAN P3-3): PayPal when PAYPAL_ENV, PAYPAL_CLIENT_ID
+// and PAYPAL_CLIENT_SECRET are set (lib/payments/config.js), otherwise none and
+// online payment is off. `npm run dev:local` blanks these keys (#31).
+let paymentAdapter = paypalAdapterFromEnv(process.env);
+
+// Tests swap in lib/payments/fake.js; nothing else calls this.
+export const setPaymentAdapter = (adapter) => {
+  paymentAdapter = adapter;
+};
+
 app.use(cors({ origin: ORIGIN }));
+
+const parseJsonOrNull = (text) => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+};
+
+// PayPal webhooks (PLAN P3-3). The signature covers the raw body, so this route
+// has its own parser and comes before express.json. Express matches it in any
+// letter case and with a trailing slash, and every variant arrives here: no
+// path comparison decides whether a body is verified (#29).
+//   503  PayPal or PAYPAL_WEBHOOK_ID not configured, or PayPal could not be
+//        asked: PayPal retries (#30)
+//   400  not a JSON object    401  signature not confirmed by PayPal
+//   500  handling failed: PayPal retries; a handled event is stored once
+app.post("/api/webhooks/paypal", express.raw({ type: () => true, limit: "1mb" }), async (req, res) => {
+  const adapter = paymentAdapter;
+  if (!adapter || !adapter.canVerifyWebhooks) {
+    console.error("[payments] PayPal webhook received, but PayPal or PAYPAL_WEBHOOK_ID is not configured");
+    return res.status(503).json({ error: "Payments are not configured" });
+  }
+  const rawBody = Buffer.isBuffer(req.body) ? req.body.toString("utf8") : "";
+  const event = parseJsonOrNull(rawBody);
+  if (!event || typeof event !== "object" || Array.isArray(event)) {
+    return res.status(400).json({ error: "Invalid webhook body" });
+  }
+  let verified;
+  try {
+    verified = await adapter.verifyWebhook({ headers: req.headers, rawBody });
+  } catch (error) {
+    console.error("[payments] could not verify a PayPal webhook:", error.message);
+    return res.status(503).json({ error: "Could not verify the webhook" });
+  }
+  if (!verified) {
+    return res.status(401).json({ error: "Invalid webhook signature" });
+  }
+  try {
+    const outcome = await handleWebhookEvent(adapter, event);
+    res.json({ received: true, outcome });
+  } catch (error) {
+    console.error("[payments] PayPal webhook handling failed:", error);
+    res.status(500).json({ error: "Webhook handling failed" });
+  }
+});
+
 app.use(express.json({ limit: "100mb" }));
 
 const createToken = (user) => {
@@ -166,14 +229,19 @@ const calculateStayTotal = (rateFor, checkInDate, checkOutDate) => {
     nightlyTotal += rateFor(night);
   }
 
+  // Rounded to cents: a sum of prices with cents is not exact in floating point
+  // (99.99 × 3 = 299.96999999999997), and the total is compared with the stored
+  // NUMERIC when a hold is reused. Payments already use integer cents
+  // (lib/payments/money.js); the booking total is still dollars (invariant 8).
+  const cents = (amount) => Math.round(amount * 100) / 100;
   const cleaningFee = CLEANING_FEE;
   const serviceTax = Math.round(nightlyTotal * TAX_RATE);
   return {
     nights,
-    nightlyTotal,
+    nightlyTotal: cents(nightlyTotal),
     cleaningFee,
     serviceTax,
-    totalAmount: nightlyTotal + cleaningFee + serviceTax,
+    totalAmount: cents(nightlyTotal + cleaningFee + serviceTax),
   };
 };
 
@@ -810,6 +878,137 @@ app.post("/api/bookings", authenticate, async (req, res) => {
   }
 });
 
+// What the browser needs to show the PayPal buttons, or paypal: null when
+// online payment is off.
+app.get("/api/payments/config", (req, res) => {
+  res.json({ paypal: paymentAdapter ? paymentAdapter.publicConfig() : null });
+});
+
+// The fields of a booking its guest (or the host) is shown while paying.
+const bookingForGuest = (booking) => ({
+  id: booking.id,
+  booking_number: booking.booking_number,
+  villa_id: booking.villa_id,
+  check_in_date: booking.check_in_date,
+  check_out_date: booking.check_out_date,
+  guests: booking.guests,
+  nights: booking.nights,
+  total_amount: booking.total_amount,
+  payment_status: booking.payment_status,
+  booking_status: booking.booking_status,
+  hold_expires_at: booking.hold_expires_at,
+  hold_seconds_left: booking.booking_status === "pending" ? Math.max(0, Math.floor(booking.hold_seconds_left ?? 0)) : null,
+});
+
+// The booking `id` from the path, after checking the caller may see it (its
+// guest, or with hostToo the host). Answers 400/404/403 and returns null.
+const bookingFor = async (req, res, { hostToo }) => {
+  const params = validInput(res, bookingParamSchema, req.params);
+  if (!params) return null;
+  const booking = await getBookingForPayment(params.id);
+  if (!booking) {
+    res.status(404).json({ error: "Booking not found" });
+    return null;
+  }
+  const isHost = ["host", "admin"].includes(req.user.role);
+  if (booking.guest_id !== req.user.id && !(hostToo && isHost)) {
+    res.status(403).json({ error: "Not your booking" });
+    return null;
+  }
+  return booking;
+};
+
+app.get("/api/bookings/:id", authenticate, async (req, res) => {
+  try {
+    const booking = await bookingFor(req, res, { hostToo: true });
+    if (booking) res.json({ booking: bookingForGuest(booking) });
+  } catch (error) {
+    console.error("Failed to fetch booking:", error);
+    res.status(500).json({ error: "Failed to fetch booking" });
+  }
+});
+
+const PAYMENTS_OFF = { error: "Online payment is not available yet", code: "PAYMENTS_OFF" };
+const PAYMENT_IN_PROGRESS = {
+  error: "PayPal is still processing an earlier payment for this booking. Please wait a few minutes instead of paying again.",
+  code: "PAYMENT_IN_PROGRESS",
+};
+const PROVIDER_UNREACHABLE = {
+  error: "We could not get an answer from PayPal. Please try again in a moment; you will not be charged twice.",
+  code: "PAYMENT_PROVIDER_ERROR",
+};
+
+// Creates a PayPal order for the booking's stored total (PLAN P3-3). Only its
+// guest may pay; anything the client sends about amounts is ignored
+// (invariant 4). 409 when it is not a hold with enough time left to pay.
+app.post("/api/bookings/:id/paypal-order", authenticate, async (req, res) => {
+  if (!paymentAdapter) return res.status(503).json(PAYMENTS_OFF);
+  try {
+    const booking = await bookingFor(req, res, { hostToo: false });
+    if (!booking) return;
+    const result = await createOrderForBooking(paymentAdapter, booking.id);
+    if (result.outcome === "not_payable") {
+      return res.status(409).json({ error: "This booking is not waiting for payment.", code: "NOT_PAYABLE" });
+    }
+    if (result.outcome === "payment_in_progress") return res.status(409).json(PAYMENT_IN_PROGRESS);
+    if (result.outcome === "hold_ending") {
+      return res.status(409).json({
+        error: "Your hold on these dates is about to end. Please start the booking again.",
+        code: "HOLD_ENDING",
+      });
+    }
+    res.status(201).json({ orderId: result.orderId });
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (error instanceof PaymentProviderError) {
+      console.error("[payments] PayPal order failed:", error.message, error.debugId ?? "");
+      return res.status(502).json(PROVIDER_UNREACHABLE);
+    }
+    console.error("Failed to create PayPal order:", error);
+    res.status(500).json({ error: "Failed to start the payment" });
+  }
+});
+
+// Captures the PayPal order the guest approved and confirms the booking
+// (PLAN P3-3). Never captures for a booking that is paid already, cancelled,
+// or whose hold ended (see lib/payments/checkout.js).
+const CAPTURE_ANSWERS = {
+  confirmed: [200, {}],
+  capture_pending: [202, { message: "PayPal is still processing this payment. Your booking is confirmed as soon as it completes." }],
+  refunding: [409, { error: "We could not confirm the booking with this payment, so it is being refunded in full.", code: "NOT_CONFIRMED" }],
+  payment_not_found: [404, { error: "Payment not found" }],
+  already_paid: [409, { error: "This booking is already paid. This payment was not taken.", code: "ALREADY_PAID" }],
+  hold_expired: [409, { error: "Your hold on these dates ended before the payment went through. You have not been charged.", code: "HOLD_EXPIRED" }],
+  restart: [422, { error: "PayPal could not use that payment method. Please choose another one.", code: "PAYMENT_METHOD_DECLINED" }],
+  declined: [422, { error: "PayPal declined this payment. You have not been charged.", code: "PAYMENT_DECLINED" }],
+  not_approved: [409, { error: "The payment has not been approved in PayPal yet.", code: "ORDER_NOT_APPROVED" }],
+  payment_in_progress: [409, PAYMENT_IN_PROGRESS],
+  review: [202, { message: "We are checking this payment with PayPal. The host will contact you about this booking.", code: "UNDER_REVIEW" }],
+};
+
+app.post("/api/bookings/:id/paypal-capture", authenticate, async (req, res) => {
+  if (!paymentAdapter) return res.status(503).json(PAYMENTS_OFF);
+  const input = validInput(res, paypalCaptureSchema, req.body);
+  if (!input) return;
+  try {
+    const booking = await bookingFor(req, res, { hostToo: false });
+    if (!booking) return;
+    const result = await captureOrderForBooking(paymentAdapter, booking.id, input.orderId);
+    const [status, body] = CAPTURE_ANSWERS[result.outcome];
+    const current = bookingForGuest(await getBookingForPayment(booking.id));
+    res.status(status).json({ outcome: result.outcome, booking: current, ...body });
+  } catch (error) {
+    // 503 when the villa's locks were busy: nothing was captured, try again.
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (error instanceof PaymentProviderError) {
+      console.error("[payments] PayPal capture got no answer:", error.message, error.debugId ?? "");
+      return res.status(502).json(PROVIDER_UNREACHABLE);
+    }
+    console.error("Failed to capture PayPal order:", error);
+    res.status(500).json({ error: "Failed to complete the payment" });
+  }
+});
+
 app.post("/api/bookings/:id/cancel", authenticate, async (req, res) => {
   const bookingId = parseInt(req.params.id, 10);
   if (!bookingId) {
@@ -840,7 +1039,25 @@ app.post("/api/bookings/:id/cancel", authenticate, async (req, res) => {
     let refundRate = 0;
 
     if (booking.booking_status === "pending") {
-      await cancelPendingBooking(booking.id);
+      if (!(await cancelPendingBooking(booking.id))) {
+        // It stopped being pending meanwhile (a payment confirmed it).
+        return res.status(409).json({ error: "This booking has just changed. Please reload it and try again." });
+      }
+    } else if (booking.payment_status === "paid" && (await hasSucceededPayment(booking.id))) {
+      // Money was taken through a payment provider, and refunds are not
+      // issued from here until P3-2. Recording "refunded" without a refund
+      // would be defect #8, so: the guest asks the host, and the host's
+      // cancellation frees the nights without claiming a refund.
+      if (!isHostOrAdmin) {
+        return res.status(409).json({
+          error: "Paid bookings cannot be cancelled online yet. Please contact the host to cancel.",
+          code: "CONTACT_HOST",
+        });
+      }
+      await cancelBookingForHost(booking.id);
+      console.warn(`[payments] booking ${booking.id} was cancelled by the host; no refund was issued (refund it in PayPal)`);
+      const updated = await getBookingById(booking.id);
+      return res.json({ booking: updated, refundAmount: 0, refundRate: 0, refundIssued: false });
     } else if (booking.payment_status === "paid") {
       const policy = computeRefundPolicy(booking);
       refundAmount = policy.refundAmount;
@@ -991,6 +1208,8 @@ export const startServer = async (port = PORT) => {
     schemaProblems = describeSchemaProblems(await getSchemaStatus());
     if (!schemaProblems) {
       await migrateVillaConfigsToNewTables();
+      // Refunds queued before a restart that never reached PayPal (P3-3).
+      if (paymentAdapter) await retryUnsentRefunds(paymentAdapter);
       const completed = await completePastBookings();
       if (completed > 0) {
         console.log(`[Bookings] ${completed} past bookings marked as completed`);
@@ -1004,6 +1223,10 @@ export const startServer = async (port = PORT) => {
     console.error(`Refusing to start:\n${schemaProblems}`);
     process.exit(1);
   }
+  const payments = paymentAdapter
+    ? `PayPal ${paymentAdapter.mode}${paymentAdapter.canVerifyWebhooks ? "" : " (webhooks off: PAYPAL_WEBHOOK_ID is not set)"}`
+    : "off";
+  console.log(`[payments] ${payments}`);
   const server = app.listen(port, () => {
     console.log(`Server listening on http://localhost:${server.address().port}`);
   });
