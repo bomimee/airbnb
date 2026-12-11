@@ -169,6 +169,21 @@ const authenticate = async (req, res, next) => {
   }
 };
 
+// The signed-in user's id on a public route, or null. A missing, malformed or
+// expired token makes an anonymous request, never an error: these routes
+// answer everyone. Used to show a guest their own holds as open (PLAN P1-6).
+const optionalViewerId = async (req) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) return null;
+  try {
+    const payload = jwt.verify(authHeader.slice("Bearer ".length), JWT_SECRET);
+    const user = await getUserById(payload.userId);
+    return user ? user.id : null;
+  } catch {
+    return null;
+  }
+};
+
 const requireRole = (...roles) => (req, res, next) => {
   if (!req.user || !roles.includes(req.user.role)) {
     return res.status(403).json({ error: "Host access required" });
@@ -748,16 +763,20 @@ app.delete("/api/properties/:villaId/blocks", authenticate, requireRole("host", 
 
 // Public: which nights of [from, to) can be booked, their price, and the
 // villa's stay rules (P1-5). Says nothing about who booked or why a night is
-// blocked (invariant 10).
+// blocked (invariant 10). A signed-in guest's own holds count as open for
+// them (P1-6); the answer then differs per user, hence Vary.
 app.get("/api/properties/:villaId/calendar", async (req, res) => {
   const { villaId } = req.params;
   const input = validInput(res, calendarQuerySchema, req.query);
   if (!input) return;
   const { from, to } = input;
+  res.vary("Authorization");
 
   try {
     const { stayRules, rateFor } = await loadVilla(villaId);
-    const takenRanges = await getTakenRanges(villaId, from, to);
+    const takenRanges = await getTakenRanges(villaId, from, to, undefined, {
+      openHoldsOf: await optionalViewerId(req),
+    });
     const today = todayInVillaTz();
     const windowEnd = bookingWindowEnd(today, stayRules);
     res.json({
@@ -1088,6 +1107,8 @@ app.get("/api/properties/:villaId/availability", async (req, res) => {
   const input = validInput(res, availabilityQuerySchema, req.query);
   if (!input) return;
   const { checkInDate, checkOutDate } = input;
+  // A signed-in guest's own holds count as open for them, as in the calendar.
+  res.vary("Authorization");
 
   try {
     const property = await getPropertyByVillaId(villaId);
@@ -1103,7 +1124,9 @@ app.get("/api/properties/:villaId/availability", async (req, res) => {
     if (reason) {
       return res.json({ available: false, reason });
     }
-    const taken = await getTakenRanges(villaId, checkInDate, checkOutDate);
+    const taken = await getTakenRanges(villaId, checkInDate, checkOutDate, undefined, {
+      openHoldsOf: await optionalViewerId(req),
+    });
     if (taken.length > 0) {
       return res.json({ available: false, reason: "Some of these nights are not available" });
     }

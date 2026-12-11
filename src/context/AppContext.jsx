@@ -1,13 +1,22 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { AppContext } from "./AppContextStore";
 import { mergeVillaConfigs } from "../utils/villaHelpers";
-import { addDays, eachNight, isDateString } from "../../lib/dates.js";
+import { addDays } from "../../lib/dates.js";
+import { nightsFromCalendarDays } from "../../lib/stayPicker.js";
 
 const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL || "http://localhost:4000";
 
 const clearLegacyVillaStorage = () => {
   localStorage.removeItem("sentilow_villa_configs");
+};
+
+// Copies of bookings and host blocks that earlier versions kept in the
+// browser. Availability now always comes from the server (PLAN P1-6); a stale
+// copy could show a guest nights as free or taken when they are not.
+const clearLegacyAvailabilityStorage = () => {
+  localStorage.removeItem("sentilow_bookings");
+  localStorage.removeItem("sentilow_blocked_dates");
 };
 
 // What the Google sign-in popup posts to the tab that opened it.
@@ -45,31 +54,13 @@ export const AppProvider = ({ children }) => {
     authTokenRef.current = authToken;
   }, [authToken]);
 
-  const [bookings, setBookings] = useState(() => {
-    const stored = localStorage.getItem("sentilow_bookings");
-    // Entries cached before P1-1 hold timestamps ("...T16:00:00.000Z"), which
-    // do not compare correctly with YYYY-MM-DD dates. The cache goes in P1-6.
-    return stored
-      ? JSON.parse(stored).filter(
-          (b) => isDateString(b.checkIn) && isDateString(b.checkOut),
-        )
-      : [];
-  });
-  const [blockedDates, setBlockedDates] = useState(() => {
-    const stored = localStorage.getItem("sentilow_blocked_dates");
-    return stored
-      ? JSON.parse(stored)
-      : {
-          sunrise: [
-            "2026-07-10",
-            "2026-07-11",
-            "2026-07-12",
-            "2026-07-13",
-            "2026-07-14",
-          ],
-          sunset: ["2026-07-18", "2026-07-19", "2026-07-20", "2026-07-21"],
-        };
-  });
+  // The signed-in user's bookings (all of them for a host) and the host's
+  // blocked nights, as the server last answered. Kept in memory only.
+  const [bookings, setBookings] = useState([]);
+  // "idle" (signed out), "loading", "ready" or "error", so the dashboards can
+  // tell "no bookings" from "not loaded".
+  const [bookingsStatus, setBookingsStatus] = useState("idle");
+  const [blockedDates, setBlockedDates] = useState({});
   const [blockedDatesLoading, setBlockedDatesLoading] = useState(false);
   const [blockedDatesError, setBlockedDatesError] = useState(null);
   const blockUpdateInFlight = useRef(false);
@@ -95,31 +86,28 @@ export const AppProvider = ({ children }) => {
     guests: 2,
   });
 
-  const saveBookings = (newBookings) => {
-    setBookings(newBookings);
-    localStorage.setItem("sentilow_bookings", JSON.stringify(newBookings));
-  };
-
-  const saveBlockedDates = (newBlocks) => {
-    setBlockedDates(newBlocks);
-    localStorage.setItem("sentilow_blocked_dates", JSON.stringify(newBlocks));
-  };
-
+  // The ref is set at once (not only after the next render) so a response to a
+  // request made with an older token can tell it is stale.
   const setToken = (token) => {
+    authTokenRef.current = token;
     setAuthToken(token);
     localStorage.setItem("sentilow_auth_token", token);
   };
 
   const clearAuthToken = useCallback(() => {
+    authTokenRef.current = null;
     setAuthToken(null);
     localStorage.removeItem("sentilow_auth_token");
     setCurrentUser(null);
+    setBookings([]);
+    setBookingsStatus("idle");
   }, []);
 
   const fetchBookings = useCallback(
     async (user, token, userEmail) => {
       if (!token || !user) return;
 
+      setBookingsStatus("loading");
       try {
         const endpoint =
           user.role === "host" || user.role === "admin"
@@ -134,6 +122,8 @@ export const AppProvider = ({ children }) => {
 
         if (!response.ok) throw new Error("Failed to load bookings");
         const payload = await response.json();
+        // Signed out or in as someone else meanwhile: this list is not theirs.
+        if (token !== authTokenRef.current) return;
         const nextBookings = (payload.bookings || []).map((booking) => ({
           id: booking.id,
           bookingNumber: booking.booking_number,
@@ -156,9 +146,11 @@ export const AppProvider = ({ children }) => {
                     : booking.booking_status,
           createdAt: booking.created_at,
         }));
-        saveBookings(nextBookings);
+        setBookings(nextBookings);
+        setBookingsStatus("ready");
       } catch (error) {
         console.warn("Booking sync failed:", error);
+        if (token === authTokenRef.current) setBookingsStatus("error");
       }
     },
     [villaConfigs],
@@ -166,6 +158,7 @@ export const AppProvider = ({ children }) => {
 
   useEffect(() => {
     let isMounted = true;
+    clearLegacyAvailabilityStorage();
 
     const loadVillaConfigs = async () => {
       try {
@@ -206,7 +199,7 @@ export const AppProvider = ({ children }) => {
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const payload = await response.json();
       if (payload.blockedDates) {
-        saveBlockedDates(payload.blockedDates);
+        setBlockedDates(payload.blockedDates);
       }
     } catch (error) {
       setBlockedDatesError(`Failed to load blocked dates: ${error.message}`);
@@ -255,6 +248,7 @@ export const AppProvider = ({ children }) => {
       if (event.origin !== window.location.origin) return;
       const { type, token } = event.data || {};
       if (type !== OAUTH_TOKEN_MESSAGE || typeof token !== "string" || !token) return;
+      authTokenRef.current = token;
       setAuthToken(token);
       localStorage.setItem("sentilow_auth_token", token);
     };
@@ -752,34 +746,46 @@ export const AppProvider = ({ children }) => {
     setCurrentView("home");
   };
 
-  const isDateRangeAvailable = (
-    villaId,
-    checkIn,
-    checkOut,
-    excludeBookingId = null,
-  ) => {
-    // Dates are YYYY-MM-DD strings, which compare in date order.
-    if (!isDateString(checkIn) || !isDateString(checkOut)) return false;
-    if (checkIn >= checkOut) return false;
+  // Which nights of [from, to) can be booked at a villa, and its stay rules,
+  // from the public calendar (PLAN P1-3/P1-6). Other guests' bookings and
+  // holds count, with nothing about who made them. Signed in, the guest's own
+  // holds count as open (a new request of theirs replaces them).
+  // Never throws: { ok: true, nights, rules } or { ok: false, error }.
+  const fetchVillaCalendar = useCallback(async (villaId, from, to) => {
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/api/properties/${encodeURIComponent(villaId)}/calendar?${new URLSearchParams({ from, to })}`,
+        { headers: authToken ? { Authorization: `Bearer ${authToken}` } : {} },
+      );
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        return { ok: false, error: payload.error || "Could not load availability." };
+      }
+      return { ok: true, nights: nightsFromCalendarDays(payload.days), rules: payload.stayRules || null };
+    } catch {
+      return { ok: false, error: "Could not reach the server. Please check your connection." };
+    }
+  }, [authToken]);
 
-    const villaBlocks = blockedDates[villaId] || [];
-    const hasBlockedDate = eachNight(checkIn, checkOut).some((d) =>
-      villaBlocks.includes(d),
-    );
-    if (hasBlockedDate) return false;
-
-    const activeBookings = bookings.filter(
-      (b) =>
-        b.villaId === villaId &&
-        b.status === "Confirmed" &&
-        b.id !== excludeBookingId,
-    );
-
-    // Stays are [checkIn, checkOut): back-to-back stays do not overlap.
-    return !activeBookings.some(
-      (booking) => checkIn < booking.checkOut && checkOut > booking.checkIn,
-    );
-  };
+  // Whether the stay [checkIn, checkOut) can be booked at a villa, by the same
+  // rules as a booking request. { available: true|false, reason } or, when the
+  // server could not answer, { available: null, reason }.
+  const checkStayAvailability = useCallback(async (villaId, checkIn, checkOut) => {
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/api/properties/${encodeURIComponent(villaId)}/availability?${new URLSearchParams({
+          checkInDate: checkIn,
+          checkOutDate: checkOut,
+        })}`,
+        { headers: authToken ? { Authorization: `Bearer ${authToken}` } : {} },
+      );
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) return { available: null, reason: payload.error || "Could not check availability." };
+      return { available: payload.available === true, reason: payload.reason || null };
+    } catch {
+      return { available: null, reason: "Could not reach the server. Please check your connection." };
+    }
+  }, [authToken]);
 
   const createBooking = async (bookingData) => {
     if (!authToken || !currentUser) return null;
@@ -823,7 +829,7 @@ export const AppProvider = ({ children }) => {
         createdAt: booking.created_at,
       };
       const updatedBookings = [nextBooking, ...bookings];
-      saveBookings(updatedBookings);
+      setBookings(updatedBookings);
       await fetchBookings(currentUser, authToken, currentUser.email);
       return nextBooking;
     } catch (error) {
@@ -858,7 +864,7 @@ export const AppProvider = ({ children }) => {
         }
         return booking;
       });
-      saveBookings(updatedBookings);
+      setBookings(updatedBookings);
       await fetchBookings(currentUser, authToken, currentUser.email);
       return { ok: true };
     } catch (error) {
@@ -918,7 +924,7 @@ export const AppProvider = ({ children }) => {
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const payload = await response.json();
-      saveBlockedDates(payload.blockedDates || {});
+      setBlockedDates(payload.blockedDates || {});
     } catch (error) {
       setBlockedDatesError(`Saved, but failed to reload blocked dates: ${error.message}`);
     }
@@ -1054,11 +1060,13 @@ export const AppProvider = ({ children }) => {
         register,
         logout,
         bookings,
+        bookingsStatus,
         blockedDates,
         blockedDatesLoading,
         blockedDatesError,
         toggleDateBlock,
-        isDateRangeAvailable,
+        fetchVillaCalendar,
+        checkStayAvailability,
         createBooking,
         cancelBooking,
         reviews,

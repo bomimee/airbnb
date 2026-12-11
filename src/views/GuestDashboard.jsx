@@ -16,6 +16,7 @@ export default function GuestDashboard() {
   const {
     currentUser,
     bookings,
+    bookingsStatus,
     cancelBooking,
     setSelectedVillaId,
     setCurrentView,
@@ -259,7 +260,11 @@ export default function GuestDashboard() {
                 }}
               >
                 <p style={{ marginBottom: "16px" }}>
-                  You don't have any bookings yet.
+                  {bookingsStatus === "error"
+                    ? "We couldn't load your bookings. Please refresh the page."
+                    : bookingsStatus === "ready"
+                      ? "You don't have any bookings yet."
+                      : "Loading your bookings..."}
                 </p>
               </div>
             ) : (

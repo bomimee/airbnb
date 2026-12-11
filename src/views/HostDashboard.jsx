@@ -16,6 +16,7 @@ export default function HostDashboard() {
   const {
     currentUser,
     bookings,
+    bookingsStatus,
     blockedDates,
     blockedDatesLoading,
     blockedDatesError,
@@ -641,7 +642,11 @@ export default function HostDashboard() {
                       padding: "20px",
                     }}
                   >
-                    No bookings on the platform.
+                    {bookingsStatus === "error"
+                      ? "Could not load bookings. Please refresh the page."
+                      : bookingsStatus === "ready"
+                        ? "No bookings on the platform."
+                        : "Loading bookings..."}
                   </p>
                 ) : (
                   bookings.map((booking) => {

@@ -420,6 +420,58 @@ test("a guest's unexpired hold takes its nights in the calendar, availability an
   assert.equal((await block(villaId, daysFromNow(161), daysFromNow(162))).status, 409);
 });
 
+// PLAN P1-6: a guest who goes back from checkout to the calendar must not see
+// their own hold as someone else's booking. A new request of theirs releases
+// or reuses that hold (createBookingHold), so for them those nights are open.
+test("a signed-in guest's own hold is open to them in the calendar and availability, taken for everyone else", async () => {
+  const villaId = await env.seedVilla();
+  const me = await env.createUser();
+  const other = await env.createUser();
+  const from = daysFromNow(180);
+  const to = daysFromNow(183);
+  assert.equal((await book(me.token, villaId, from, to)).status, 201);
+
+  const nights = async (token) => {
+    const res = await env.api(`/api/properties/${villaId}/calendar?from=${from}&to=${to}`, { token });
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("vary") ?? "", /authorization/i, "answers differ per signed-in guest");
+    return res.json.days.map((d) => d.available);
+  };
+  assert.deepEqual(await nights(me.token), [true, true, true], "own hold");
+  assert.deepEqual(await nights(other.token), [false, false, false], "another guest");
+  assert.deepEqual(await nights(undefined), [false, false, false], "anonymous");
+  assert.deepEqual(await nights("not-a-token"), [false, false, false], "a bad token is anonymous, not an error");
+
+  const availability = async (token, checkIn, checkOut) =>
+    (await env.api(`/api/properties/${villaId}/availability?checkInDate=${checkIn}&checkOutDate=${checkOut}`, { token }))
+      .json.available;
+  assert.equal(await availability(me.token, daysFromNow(181), daysFromNow(184)), true);
+  assert.equal(await availability(other.token, daysFromNow(181), daysFromNow(184)), false);
+
+  // What the calendar offered is what the server takes: an overlapping stay
+  // replaces the hold.
+  const again = await book(me.token, villaId, daysFromNow(181), daysFromNow(184));
+  assert.equal(again.status, 201);
+  assert.deepEqual(await nights(other.token), [true, false, false]);
+});
+
+test("a guest's own hold whose PayPal payment is being processed stays taken, even for them", async () => {
+  // Releasing it would cancel a booking that is being paid for (#50).
+  const villaId = await env.seedVilla();
+  const me = await env.createUser();
+  const from = daysFromNow(190);
+  const to = daysFromNow(192);
+  const held = await book(me.token, villaId, from, to);
+  assert.equal(held.status, 201);
+  await env.pool.query(
+    `INSERT INTO payments (booking_id, provider, provider_reference, amount, amount_minor, currency, status, provider_capture_id, metadata)
+     VALUES ($1, 'paypal', $2, 100, 10000, 'USD', 'pending', $3, '{}'::jsonb)`,
+    [held.json.booking.id, `ORDER-P16-${held.json.booking.id}`, `CAPTURE-P16-${held.json.booking.id}`],
+  );
+  const res = await env.api(`/api/properties/${villaId}/calendar?from=${from}&to=${to}`, { token: me.token });
+  assert.deepEqual(res.json.days.map((d) => d.available), [false, false]);
+});
+
 test("a booking request and a host block for the same night at once: exactly one succeeds", async () => {
   // Both take the villa lock; without it each could check before the other
   // wrote, leaving a booking on a blocked night (invariant 3). The exclusion

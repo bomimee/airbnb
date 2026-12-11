@@ -86,7 +86,7 @@ export const startTestEnv = async () => {
     } catch {
       /* non-JSON body */
     }
-    return { status: response.status, json, text };
+    return { status: response.status, headers: response.headers, json, text };
   };
 
   const createUser = async ({ role = "guest", name = "Test User" } = {}) => {

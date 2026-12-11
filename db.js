@@ -218,19 +218,27 @@ export const isBookingConflict = (villaId, checkInDate, checkOutDate, excludeBoo
 // Every range of nights in [from, to) that cannot be booked: active bookings
 // and host blocks (PLAN P1-3). Only the dates come back, never who holds them,
 // because the public calendar is built from this (invariant 10).
-export const getTakenRanges = async (villaId, from, to, db = pool) => {
+//
+// `openHoldsOf` (a user id) answers for that guest: their own holds do not
+// count, because a new request of theirs reuses or releases them
+// (createBookingHold), except a hold whose PayPal payment is being processed
+// (#50). Only the public calendar and availability pass it (PLAN P1-6);
+// booking creation and host blocks see every hold.
+export const getTakenRanges = async (villaId, from, to, db = pool, { openHoldsOf = null } = {}) => {
   const result = await db.query(
     `SELECT check_in_date AS start_date, check_out_date AS end_date
        FROM bookings
       WHERE villa_id = $1 AND ${ACTIVE_BOOKING}
         AND check_in_date < $3 AND check_out_date > $2
+        AND NOT ($4::bigint IS NOT NULL AND guest_id IS NOT DISTINCT FROM $4::bigint
+                 AND booking_status = 'pending' AND NOT ${CAPTURE_IN_PROGRESS})
      UNION ALL
      SELECT start_date, end_date
        FROM availability_blocks
       WHERE villa_id = $1
         AND start_date < $3 AND end_date > $2
      ORDER BY start_date`,
-    [villaId, from, to],
+    [villaId, from, to, openHoldsOf],
   );
   return result.rows;
 };

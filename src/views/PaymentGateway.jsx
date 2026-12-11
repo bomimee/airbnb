@@ -343,22 +343,29 @@ export default function PaymentGateway() {
   const holdEnded = phase === "ready" && holdSecondsLeft !== null && holdSecondsLeft <= 0;
   const showButtons = paypalConfig && hasHold && !["unavailable", "failed"].includes(phase) && !holdEnded;
 
+  // While a payment is being taken or its outcome is unknown, the guest stays
+  // here: picking dates again would replace this hold, and money already taken
+  // for it would then only be refunded (PLAN #50).
+  const paymentUnderway = ["paying", "processing", "uncertain"].includes(phase);
+
   return (
     <div className="container animate-fade-in" style={pageStyle}>
-      <button
-        onClick={backToCalendar}
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: "8px",
-          color: "var(--primary)",
-          fontWeight: "600",
-          marginBottom: "30px",
-          fontSize: "15px",
-        }}
-      >
-        <ChevronLeft size={20} /> Back to Booking Calendar
-      </button>
+      {!paymentUnderway && (
+        <button
+          onClick={backToCalendar}
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: "8px",
+            color: "var(--primary)",
+            fontWeight: "600",
+            marginBottom: "30px",
+            fontSize: "15px",
+          }}
+        >
+          <ChevronLeft size={20} /> Back to Booking Calendar
+        </button>
+      )}
 
       <div className="grid grid-cols-2 gap-4" style={{ alignItems: "start" }}>
         <div className="card" style={{ padding: "32px", width: "100%", maxWidth: "440px", justifySelf: "center" }}>
