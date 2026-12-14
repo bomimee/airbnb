@@ -78,3 +78,31 @@ export const getSpaceSections = (villaConfig) => {
     photos: Array.isArray(section.photos) ? section.photos : [],
   }));
 };
+
+// A villa's prices, guest limit and stay rules from its properties row
+// (GET /api/properties, PUT /api/properties/:villaId; PLAN P2-1). The server
+// prices stays with these; screens show them and compute no totals (a stay's
+// price comes from POST /api/quotes). NUMERIC columns arrive as strings.
+export const villaPricingOf = (property) => ({
+  pricePerNight: Number(property.price_per_night),
+  cleaningFee: Number(property.cleaning_fee),
+  taxRate: Number(property.tax_rate),
+  currency: property.currency || "USD",
+  capacity: Number(property.capacity),
+  minNights: Number(property.min_nights),
+  maxNights: Number(property.max_nights),
+  bookingWindowMonths: Number(property.booking_window_months),
+});
+
+// "$1,250" or "$99.90": cents only when there are some.
+export const formatUsd = (amount) => {
+  const value = Number(amount);
+  const cents = !Number.isInteger(Math.round(value * 100) / 100);
+  return `$${value.toLocaleString("en-US", {
+    minimumFractionDigits: cents ? 2 : 0,
+    maximumFractionDigits: 2,
+  })}`;
+};
+
+// A tax fraction as a percentage for display: 0.12 → "12", 0.105 → "10.5".
+export const taxPercent = (taxRate) => String(Math.round(Number(taxRate) * 10000) / 100);

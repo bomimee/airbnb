@@ -83,9 +83,9 @@ test("a rule ending the day after another one ends is not an overlap, same-day i
   assert.equal((await addRule(villaId, "2032-08-11", "2032-08-20", 280)).status, 201);
 });
 
-test("base price edited by the host is the price guests are charged", { todo: "PLAN P2-1" }, async () => {
-  // Today the UI reads villa_configs.price while the server charges
-  // properties.price_per_night, which is copied once and never updated.
+test("base price edited by the host is the price guests are charged", async () => {
+  // The server charges properties.price_per_night. Before P2-1 a price edited
+  // in villa_configs was copied there once and never again (#11).
   const villaId = await env.seedVilla({ price: 100 });
   const save = await env.api("/api/villa-configs", {
     method: "PUT",

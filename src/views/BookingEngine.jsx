@@ -9,7 +9,6 @@ import {
 } from "lucide-react";
 import {
   dayOfMonth,
-  eachNight,
   firstOfMonth,
   isDateString,
   monthGrid,
@@ -24,6 +23,7 @@ import {
   NIGHTS_NOT_AVAILABLE,
   selectionProblem,
 } from "../../lib/stayPicker.js";
+import { formatUsd, taxPercent } from "../utils/villaHelpers";
 
 const MONTH_NAMES = [
   "January",
@@ -52,9 +52,8 @@ export default function BookingEngine({ onOpenAuth }) {
     setCurrentReservation,
     currentUser,
     villaConfigs,
-    datePricing,
-    fetchDatePricing,
     fetchVillaCalendar,
+    fetchStayQuote,
     searchDates,
     setSearchDates,
   } = useContext(AppContext);
@@ -150,9 +149,32 @@ export default function BookingEngine({ onOpenAuth }) {
     setSearchDates({ checkIn: activeCheckIn, checkOut: activeCheckOut, guests: activeGuests });
   }, [activeCheckIn, activeCheckOut, activeGuests, setSearchDates]);
 
+  // The stay's price is the server's quote (POST /api/quotes, PLAN P2-1): the
+  // function that prices the booking, so the total shown is the total charged
+  // (CLAUDE.md invariant 4). Asked once the calendar's rules are in, so the
+  // guest count has been fitted to the villa. `key` names the stay answered;
+  // a retry after a failed quote asks again (quoteRetries).
+  const [quoteState, setQuoteState] = useState({ key: "", quote: null, error: "" });
+  const [quoteRetries, setQuoteRetries] = useState(0);
+  const quoteKey =
+    rules && activeCheckIn && activeCheckOut
+      ? `${selectedVillaId}|${activeCheckIn}|${activeCheckOut}|${activeGuests}|${quoteRetries}`
+      : "";
   useEffect(() => {
-    if (selectedVillaId) void fetchDatePricing(selectedVillaId);
-  }, [selectedVillaId, fetchDatePricing]);
+    if (!quoteKey) return undefined;
+    let stale = false;
+    fetchStayQuote({ villaId: selectedVillaId, checkIn: activeCheckIn, checkOut: activeCheckOut, guests: activeGuests }).then(
+      (result) => {
+        if (!stale) setQuoteState({ key: quoteKey, quote: result.quote ?? null, error: result.error ?? "" });
+      },
+    );
+    return () => {
+      stale = true;
+    };
+  }, [quoteKey, selectedVillaId, activeCheckIn, activeCheckOut, activeGuests, fetchStayQuote]);
+  const quoteAnswered = Boolean(quoteKey) && quoteState.key === quoteKey;
+  const quote = quoteAnswered ? quoteState.quote : null;
+  const quoteError = quoteAnswered ? quoteState.error : "";
 
   if (!config) {
     return (
@@ -162,29 +184,10 @@ export default function BookingEngine({ onOpenAuth }) {
     );
   }
   const villaName = config.name;
-  const basePrice = config.price;
-
-  // Price calculations
-  const villaPricing = datePricing[selectedVillaId] || [];
-  const getNightlyRate = (night) => {
-    const rule = villaPricing.find(
-      (p) => night >= p.start_date && night <= p.end_date,
-    );
-    return rule ? Number(rule.price_per_night) : basePrice;
-  };
-
-  const stayNights = activeCheckIn && activeCheckOut ? eachNight(activeCheckIn, activeCheckOut) : [];
-  const nightCount = stayNights.length;
-  const accommodationTotal = stayNights.reduce(
-    (total, night) => total + getNightlyRate(night),
-    0,
-  );
-  const cleaningFee = nightCount > 0 ? 50 : 0;
-  const serviceTax = Math.round(accommodationTotal * 0.12);
-  const grandTotal = accommodationTotal + cleaningFee + serviceTax;
-  const usesSpecialPricing = nightCount > 0 && villaPricing.some(
-    (p) => activeCheckIn <= p.end_date && activeCheckOut >= p.start_date,
-  );
+  // Nights at different rates (a seasonal price on some of them) are shown as
+  // one stay total.
+  const nightlyPrices = quote ? [...new Set(quote.nightly.map((night) => night.price))] : [];
+  const onePrice = nightlyPrices.length === 1 ? nightlyPrices[0] : null;
 
   // Navigation Months
   const handlePrevMonth = () => {
@@ -240,18 +243,32 @@ export default function BookingEngine({ onOpenAuth }) {
       return;
     }
 
-    // Save reservation summary in context
+    if (!quote) {
+      if (quoteError) {
+        // Ask again (the summary says it is calculating): the failure may
+        // have been the connection.
+        setQuoteRetries((count) => count + 1);
+        setError("");
+      } else {
+        setError("The price of your stay is still loading. Please try again in a moment.");
+      }
+      return;
+    }
+
+    // The quote shown here, until checkout holds the dates and the server
+    // prices the booking again (with the same function).
     const reservation = {
       villaId: selectedVillaId,
       villaName,
       checkIn: activeCheckIn,
       checkOut: activeCheckOut,
       guests: activeGuests,
-      nights: nightCount,
-      accommodationTotal,
-      cleaningFee,
-      serviceTax,
-      grandTotal,
+      nights: quote.nights,
+      accommodationTotal: quote.nightlyTotal,
+      cleaningFee: quote.cleaningFee,
+      taxRate: quote.taxRate,
+      serviceTax: quote.serviceTax,
+      grandTotal: quote.totalAmount,
       userEmail: currentUser.email,
     };
 
@@ -659,7 +676,17 @@ export default function BookingEngine({ onOpenAuth }) {
               </strong>
             </div>
 
-            {nightCount > 0 && (
+            {quoteKey && !quoteAnswered && (
+              <div style={{ fontSize: "13px", color: "var(--gray-500)" }}>Calculating your price…</div>
+            )}
+
+            {quoteError && (
+              <div style={{ fontSize: "13px", color: "#b91c1c" }} role="alert">
+                {quoteError}
+              </div>
+            )}
+
+            {quote && (
               <>
                 <div
                   style={{
@@ -670,14 +697,14 @@ export default function BookingEngine({ onOpenAuth }) {
 
                 <div className="flex justify-between">
                   <span>
-                    {usesSpecialPricing
-                      ? "Stay total (seasonal rates)"
-                      : `$${basePrice} x ${nightCount} nights`}
+                    {onePrice !== null
+                      ? `${formatUsd(onePrice)} x ${quote.nights} ${quote.nights === 1 ? "night" : "nights"}`
+                      : `Stay total (${quote.nights} nights, seasonal rates)`}
                   </span>
-                  <span>${accommodationTotal}</span>
+                  <span>{formatUsd(quote.nightlyTotal)}</span>
                 </div>
 
-                {usesSpecialPricing && (
+                {onePrice === null && (
                   <div
                     style={{
                       fontSize: "12px",
@@ -692,12 +719,12 @@ export default function BookingEngine({ onOpenAuth }) {
 
                 <div className="flex justify-between">
                   <span>Cleaning fee</span>
-                  <span>${cleaningFee}</span>
+                  <span>{formatUsd(quote.cleaningFee)}</span>
                 </div>
 
                 <div className="flex justify-between">
-                  <span>Taxes & service fee (12%)</span>
-                  <span>${serviceTax}</span>
+                  <span>Taxes & service fee ({taxPercent(quote.taxRate)}%)</span>
+                  <span>{formatUsd(quote.serviceTax)}</span>
                 </div>
 
                 <div
@@ -716,7 +743,7 @@ export default function BookingEngine({ onOpenAuth }) {
                   }}
                 >
                   <span>Total (USD)</span>
-                  <span>${grandTotal}</span>
+                  <span>{formatUsd(quote.totalAmount)}</span>
                 </div>
               </>
             )}

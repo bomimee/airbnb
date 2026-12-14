@@ -721,6 +721,59 @@ test("004: existing villas get the default stay rules, and rules that make no se
   });
 });
 
+// ── 008_property_pricing (PLAN P2-1) ──
+
+test("008: villas keep their prices and get the fees charged so far; villas whose config showed other values, or with impossible ones, are logged", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("007"), ...quiet });
+    const villas = [
+      // [villa, properties price, capacity, config]
+      ["agree", 180, 4, { price: 180, capacity: 4 }],
+      ["agree-text", 220.5, 6, { price: "220.50", capacity: "6" }],
+      ["no-copies", 150, 2, { name: "No copies" }],
+      ["price-differs", 100, 4, { price: 150, capacity: 4 }],
+      ["limit-differs", 100, 4, { price: 100, capacity: 6 }],
+      ["garbage", 100, 4, { price: "a lot", capacity: [4] }],
+      // Old host screens saved whatever was typed (parseInt(...) || 0).
+      ["negative", -1, 0, { price: -1, capacity: 0 }],
+    ];
+    for (const [villaId, price, capacity, config] of villas) {
+      await pool.query(`INSERT INTO villa_configs (villa_id, config) VALUES ($1, $2)`, [villaId, config]);
+      await pool.query(`INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ($1, $1, $2, $3)`, [
+        villaId,
+        price,
+        capacity,
+      ]);
+    }
+    const before = (await pool.query("SELECT villa_id, price_per_night, capacity FROM properties ORDER BY villa_id")).rows;
+    const configsBefore = (await pool.query("SELECT * FROM villa_configs ORDER BY villa_id")).rows;
+
+    const lines = [];
+    assert.deepEqual((await runMigrations(pool, { log: (line) => lines.push(line) })).applied, ["008_property_pricing.sql"]);
+
+    assert.deepEqual((await pool.query("SELECT villa_id, price_per_night, capacity FROM properties ORDER BY villa_id")).rows, before);
+    assert.deepEqual((await pool.query("SELECT * FROM villa_configs ORDER BY villa_id")).rows, configsBefore);
+    const fees = await pool.query("SELECT DISTINCT cleaning_fee, tax_rate, currency FROM properties");
+    assert.deepEqual(fees.rows, [{ cleaning_fee: "50.00", tax_rate: "0.1200", currency: "USD" }]);
+
+    const notice = lines.find((line) => line.includes("008_property_pricing.sql: villas whose host screen showed"));
+    assert.ok(notice, lines.join("\n"));
+    const logged = [...notice.matchAll(/([a-z-]+) \(charged/g)].map((match) => match[1]);
+    assert.deepEqual(logged, ["garbage", "limit-differs", "price-differs"]);
+    assert.match(notice, /price-differs \(charged 100\.00 USD for 4 guests; host screen showed 150 USD for 4 guests\)/);
+
+    const impossible = lines.find((line) => line.includes("008_property_pricing.sql: villas with a price below 1 USD"));
+    assert.match(impossible ?? "", /: negative \(-1\.00 USD a night, 0 guests\)$/);
+
+    for (const change of ["cleaning_fee = -1", "tax_rate = 1", "tax_rate = -0.01", "currency = 'IDR'"]) {
+      await assert.rejects(pool.query(`UPDATE properties SET ${change} WHERE villa_id = 'agree'`), (error) => error.code === "23514", change);
+    }
+    // No check on the price or guest limit: the copy the server makes on boot
+    // (INSERT ... ON CONFLICT DO NOTHING) would fail on such a row and stop it.
+    await pool.query("UPDATE properties SET price_per_night = -1, capacity = 0 WHERE villa_id = 'agree'");
+  });
+});
+
 // Checksums of migrations that may already be applied somewhere. Editing one of
 // these files (even a comment) makes the production server refuse to boot, so it
 // must fail here, before deploying. Add each new file; change an existing value
@@ -733,6 +786,7 @@ const PINNED_CHECKSUMS = {
   "005_paypal_checkout.sql": "3587d94e2f87e9096156a66d3d7509fa2baa2bdb5f7f414e19fda49a5f5867d2",
   "006_ical_sync.sql": "4d0c523ac13ede76f809050fa37099d6aabfca92c47b83c4c32b504503240ff6",
   "007_hold_abuse.sql": "72a7eb0e148cb156882ec406b88a7e6c0a5fe0e191549ecdd90cf75314257500",
+  "008_property_pricing.sql": "54bf4cef8e532a4cfd301f8590f4ca28781ae53fddf16f0b0d4dd2b03f5f2404",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {

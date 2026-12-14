@@ -10,6 +10,7 @@ import {
   nextHoldTerms,
   REHOLD_WINDOW_MINUTES,
 } from "./lib/holds.js";
+import { checkInput, villaCapacitySchema, villaPriceSchema } from "./lib/validation.js";
 
 dotenv.config();
 
@@ -49,11 +50,41 @@ export const getAllVillaConfigs = async () => {
   return configs;
 };
 
+// PLAN P2-1: a villa's price and guest limit live in properties, which is what
+// bookings are charged and checked against. villa_configs keeps the copies an
+// older host screen still edits there. During the transition such an edit
+// reaches properties: a price or limit that differs from the stored config is
+// the host's change and is written to properties too. One equal to the stored
+// config is only the copy coming back and leaves properties alone, so a screen
+// opened before a change in the pricing form does not undo it. A config
+// without them (the current screens) keeps the stored copies.
+const CONFIG_FIELDS_IN_PROPERTIES = [
+  { key: "price", column: "price_per_night", schema: villaPriceSchema },
+  { key: "capacity", column: "capacity", schema: villaCapacitySchema },
+];
+
 export const upsertVillaConfigs = async (configs) => {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    for (const [villaId, config] of Object.entries(configs)) {
+    for (const [villaId, incoming] of Object.entries(configs)) {
+      const stored = (
+        await client.query("SELECT config FROM villa_configs WHERE villa_id = $1 FOR UPDATE", [villaId])
+      ).rows[0]?.config;
+      const config = { ...incoming };
+      for (const { key, column, schema } of CONFIG_FIELDS_IN_PROPERTIES) {
+        if (!(key in incoming)) {
+          if (stored && key in stored) config[key] = stored[key];
+          continue;
+        }
+        if (stored && String(stored[key]) === String(incoming[key])) continue;
+        const { data, error } = checkInput(schema, incoming[key]);
+        if (error) throw Object.assign(new Error(`${villaId}.${key}: ${error}`), { status: 400 });
+        await client.query(
+          `UPDATE properties SET ${column} = $2, updated_at = NOW() WHERE villa_id = $1`,
+          [villaId, data],
+        );
+      }
       const configJson = JSON.stringify(config);
       console.log(
         `[DB upsert] villaId=${villaId} jsonLength=${configJson.length} ` +
@@ -1088,6 +1119,46 @@ export const getPropertyByVillaId = async (villaId) => {
     [villaId],
   );
   return result.rows[0] || null;
+};
+
+// What PUT /api/properties/:villaId edits and returns (PLAN P2-1), by API field.
+const PRICING_COLUMNS = {
+  pricePerNight: "price_per_night",
+  cleaningFee: "cleaning_fee",
+  taxRate: "tax_rate",
+  capacity: "capacity",
+  minNights: "min_nights",
+  maxNights: "max_nights",
+  bookingWindowMonths: "booking_window_months",
+};
+const PRICING_RETURNING = `villa_id, currency, ${Object.values(PRICING_COLUMNS).join(", ")}`;
+
+// Sets the given fields (already validated) of a villa's prices and stay
+// rules. Null when the villa has no properties row. Bookings already made keep
+// their amounts (invariant 5): only new quotes and holds read these. A minimum
+// above the stored maximum (or the reverse) is a 400 from properties_stay_rules.
+export const updatePropertyPricing = async (villaId, fields) => {
+  const values = [villaId];
+  const sets = [];
+  for (const [field, column] of Object.entries(PRICING_COLUMNS)) {
+    if (fields[field] === undefined) continue;
+    values.push(fields[field]);
+    sets.push(`${column} = $${values.length}`);
+  }
+  try {
+    const result = await pool.query(
+      `UPDATE properties SET ${sets.join(", ")}, updated_at = NOW()
+        WHERE villa_id = $1
+        RETURNING ${PRICING_RETURNING}`,
+      values,
+    );
+    return result.rows[0] || null;
+  } catch (error) {
+    if (error.code === "23514" && error.constraint === "properties_stay_rules") {
+      throw Object.assign(new Error("minNights: must not be more than maxNights"), { status: 400 });
+    }
+    throw error;
+  }
 };
 
 export const upsertProperty = async ({

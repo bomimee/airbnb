@@ -587,3 +587,33 @@ test("a price with cents holds the same stay once, not again on every click", as
   assert.equal(created.status, 201);
   assert.equal(callsOf("createOrder")[0].amountMinor, 38597);
 });
+
+test("a price change after the hold: PayPal charges the held total; asking for the stay again holds it at the new price (P2-1)", async () => {
+  // The checkout orders for the hold it has while that hold has time left. It
+  // asks for the stay again only when the hold is about to end, and stops
+  // before PayPal opens if the total that comes back is not the one shown.
+  const priceVilla = await env.seedVilla({ price: 100, capacity: 4 });
+  const body = { villaId: priceVilla, checkInDate: daysFromNow(420), checkOutDate: daysFromNow(422), guests: 4 };
+  const held = await env.api("/api/bookings", { token: guest.token, body });
+  assert.equal(held.status, 201);
+  assert.equal(Number(held.json.booking.total_amount), 274);
+
+  const priced = await env.api(`/api/properties/${priceVilla}`, {
+    method: "PUT",
+    token: host.token,
+    body: { pricePerNight: 300, capacity: 2 },
+  });
+  assert.equal(priced.status, 200);
+  assert.equal((await bookingRow(held.json.booking.id)).total_amount, "274.00", "the hold keeps its total (invariant 5)");
+  const created = await order(held.json.booking);
+  assert.equal(created.status, 201, JSON.stringify(created.json));
+  assert.equal(callsOf("createOrder")[0].amountMinor, 27400);
+
+  // Asking again is pricing the stay anew: under today's rules 4 guests no longer fit.
+  const again = await env.api("/api/bookings", { token: guest.token, body });
+  assert.equal(again.status, 400);
+  assert.equal((await bookingRow(held.json.booking.id)).booking_status, "pending", "the refused request leaves the hold");
+  const fewer = await env.api("/api/bookings", { token: guest.token, body: { ...body, guests: 2 } });
+  assert.equal(Number(fewer.json.booking.total_amount), 722);
+  assert.equal(fewer.json.priceBreakdown.totalAmount, 722);
+});

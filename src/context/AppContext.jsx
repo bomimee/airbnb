@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { AppContext } from "./AppContextStore";
-import { mergeVillaConfigs } from "../utils/villaHelpers";
+import { mergeVillaConfigs, villaPricingOf } from "../utils/villaHelpers";
 import { addDays } from "../../lib/dates.js";
 import { nightsFromCalendarDays } from "../../lib/stayPicker.js";
 
@@ -74,6 +74,10 @@ export const AppProvider = ({ children }) => {
   });
 
   const [villaConfigs, setVillaConfigs] = useState({});
+  // Each villa's prices, guest limit and stay rules from properties (PLAN
+  // P2-1), as villaPricingOf gives them. villa_configs still holds older
+  // copies of the price and limit; screens read these instead.
+  const [villaProperties, setVillaProperties] = useState({});
   const [propertyPhotos, setPropertyPhotos] = useState({});
   const [propertySections, setPropertySections] = useState({});
   const [datePricing, setDatePricing] = useState({});
@@ -291,7 +295,17 @@ export const AppProvider = ({ children }) => {
     clearLegacyVillaStorage();
 
     try {
-      const requestBody = JSON.stringify({ configs: newConfigs });
+      // The price and guest limit are edited in the pricing form (PLAN P2-1);
+      // left out here, the server keeps its stored copies and properties.
+      const configsToSave = Object.fromEntries(
+        Object.entries(newConfigs).map(([villaId, config]) => {
+          const rest = { ...config };
+          delete rest.price;
+          delete rest.capacity;
+          return [villaId, rest];
+        }),
+      );
+      const requestBody = JSON.stringify({ configs: configsToSave });
       console.log(
         `[saveVillaConfigs] sending ${(requestBody.length / 1024 / 1024).toFixed(2)}MB`,
       );
@@ -442,10 +456,13 @@ export const AppProvider = ({ children }) => {
       const data = await response.json();
       const photosMap = {};
       const sectionsMap = {};
+      const pricingMap = {};
       for (const villaId of Object.keys(data)) {
         photosMap[villaId] = data[villaId].photos || [];
+        pricingMap[villaId] = villaPricingOf(data[villaId]);
       }
       setPropertyPhotos(photosMap);
+      setVillaProperties(pricingMap);
       for (const villaId of Object.keys(data)) {
         try {
           const secRes = await fetch(
@@ -791,6 +808,44 @@ export const AppProvider = ({ children }) => {
     }
   }, [authToken]);
 
+  // Saves the given pricing fields of a villa (PLAN P2-1). { ok } or
+  // { ok: false, error } with the server's message.
+  const updateVillaPricing = useCallback(async (villaId, fields) => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/properties/${encodeURIComponent(villaId)}`, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          ...(authTokenRef.current ? { Authorization: `Bearer ${authTokenRef.current}` } : {}),
+        },
+        body: JSON.stringify(fields),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) return { ok: false, error: payload.error || `Save failed (${response.status})` };
+      setVillaProperties((current) => ({ ...current, [villaId]: villaPricingOf(payload.property) }));
+      return { ok: true };
+    } catch {
+      return { ok: false, error: "Could not reach the server. Please check your connection." };
+    }
+  }, []);
+
+  // The server's price for a stay (POST /api/quotes, PLAN P2-1): { quote } or
+  // { error }. The same function prices the booking, so this is what is charged.
+  const fetchStayQuote = useCallback(async ({ villaId, checkIn, checkOut, guests }) => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/quotes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ villaId, checkInDate: checkIn, checkOutDate: checkOut, guests }),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) return { error: payload.error || "Could not price this stay." };
+      return { quote: payload.quote };
+    } catch {
+      return { error: "Could not reach the server. Please check your connection." };
+    }
+  }, []);
+
   const createBooking = async (bookingData) => {
     if (!authToken || !currentUser) return null;
 
@@ -1097,6 +1152,9 @@ export const AppProvider = ({ children }) => {
         villaConfigs,
         saveVillaConfigs,
         updateVillaConfig,
+        villaProperties,
+        updateVillaPricing,
+        fetchStayQuote,
         contactEmail,
         saveContactEmail,
         propertyPhotos,

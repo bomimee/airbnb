@@ -61,14 +61,16 @@ import {
   deleteExternalCalendar,
   getImportConflicts,
   takeRateLimitSlot,
+  updatePropertyPricing,
 } from "./db.js";
 import { requireJwtSecret } from "./lib/secrets.js";
 import { limitSubjectOf, trustProxySetting } from "./lib/clientAddress.js";
 import { MAX_SIGNUPS_PER_IP_PER_HOUR } from "./lib/holds.js";
 import { describeSchemaProblems } from "./lib/migrations.js";
-import { addDays, nightsBetween, todayInVillaTz } from "./lib/dates.js";
+import { nightsBetween, todayInVillaTz } from "./lib/dates.js";
 import { calendarDays } from "./lib/availability.js";
-import { nightlyRate } from "./lib/pricing.js";
+import { nightlyRate, stayQuote, villaFees } from "./lib/pricing.js";
+import { cancellationPolicyFor, refundRateFor } from "./lib/cancellation.js";
 import { bookingWindowEnd, stayRuleError, stayRulesOf } from "./lib/stayRules.js";
 import { paypalAdapterFromEnv, PaymentProviderError } from "./lib/payments/paypal.js";
 import { captureOrderForBooking, createOrderForBooking, handleWebhookEvent, retryUnsentRefunds } from "./lib/payments/checkout.js";
@@ -85,8 +87,8 @@ import {
   calendarSyncSchema,
   checkInput,
   externalCalendarSchema,
-  MAX_STAY_NIGHTS,
   paypalCaptureSchema,
+  propertyPricingSchema,
   unblockQuerySchema,
   villaParamSchema,
 } from "./lib/validation.js";
@@ -266,12 +268,10 @@ app.param("villaId", (req, res, next, villaId) => {
   if (validInput(res, villaParamSchema, { villaId })) next();
 });
 
-const CLEANING_FEE = 50;
-const TAX_RATE = 0.12;
-
-// A villa's stay rules and the price of each of its nights. Booking totals,
-// the availability endpoint and the public calendar all use it, so the
-// calendar shows what a booking accepts and is charged (invariant 4).
+// A villa's stay rules, the price of each of its nights and its fees, all from
+// its properties row (PLAN P2-1). Quotes, booking totals, the availability
+// endpoint and the public calendar all use it, so the calendar and the quote
+// show what a booking accepts and is charged (invariant 4).
 const loadVilla = async (villaId) => {
   const property = await getPropertyByVillaId(villaId);
   if (!property) {
@@ -281,58 +281,39 @@ const loadVilla = async (villaId) => {
   const pricingRules = await getDatePricingByVillaId(villaId);
   return {
     stayRules: stayRulesOf(property),
+    basePrice,
     rateFor: (night) => nightlyRate(night, basePrice, pricingRules),
+    fees: villaFees(property),
   };
 };
 
-// The price of the stay [checkInDate, checkOutDate), priced night by night.
-// Callers check the villa's stay rules first (max_nights <= 365); the limit
-// here keeps a caller that forgets from walking millions of nights.
-const calculateStayTotal = (rateFor, checkInDate, checkOutDate) => {
-  const nights = nightsBetween(checkInDate, checkOutDate);
-  if (nights < 1) {
-    throw Object.assign(new Error("Check-out date must be after check-in date"), { status: 400 });
+// The price of a stay as a booking for it is charged: the villa's stay rules
+// first (so a stay never has more than max_nights nights; 400), then each
+// night's rate and the villa's fees. The quote API and booking creation both
+// call this, so the quote a guest is shown is the amount held and charged
+// (invariant 4). 404 for an unknown villa; 409 for one without a base price
+// (a villa copied from a config that had none, or an impossible one, P2-1
+// review), so it is never sold for its fees alone.
+const quoteStay = async ({ villaId, checkInDate, checkOutDate, guests }) => {
+  const { stayRules, rateFor, fees, basePrice } = await loadVilla(villaId);
+  if (!(basePrice >= 1)) {
+    throw Object.assign(new Error("This villa is not open for booking yet"), { status: 409 });
   }
-  if (nights > MAX_STAY_NIGHTS) {
-    throw Object.assign(new Error(`A stay may be at most ${MAX_STAY_NIGHTS} nights`), { status: 400 });
-  }
-
-  let nightlyTotal = 0;
-  for (let night = checkInDate; night < checkOutDate; night = addDays(night, 1)) {
-    nightlyTotal += rateFor(night);
-  }
-
-  // Rounded to cents: a sum of prices with cents is not exact in floating point
-  // (99.99 × 3 = 299.96999999999997), and the total is compared with the stored
-  // NUMERIC when a hold is reused. Payments already use integer cents
-  // (lib/payments/money.js); the booking total is still dollars (invariant 8).
-  const cents = (amount) => Math.round(amount * 100) / 100;
-  const cleaningFee = CLEANING_FEE;
-  const serviceTax = Math.round(nightlyTotal * TAX_RATE);
-  return {
-    nights,
-    nightlyTotal: cents(nightlyTotal),
-    cleaningFee,
-    serviceTax,
-    totalAmount: cents(nightlyTotal + cleaningFee + serviceTax),
-  };
+  const ruleError = stayRuleError({ checkIn: checkInDate, checkOut: checkOutDate, guests, today: todayInVillaTz(), rules: stayRules });
+  if (ruleError) throw Object.assign(new Error(ruleError), { status: 400 });
+  return stayQuote(rateFor, checkInDate, checkOutDate, fees);
 };
 
 const computeRefundPolicy = (booking) => {
   // Calendar days from today at the villa to check-in. Before P1-1 the DATE
   // column arrived as a Date object, this came out NaN and every refund was 0
-  // (defect #7). Policy values and who cancels are P3-1.
+  // (defect #7). Policy values and who cancels are P3-1. A half refund is
+  // rounded to whole dollars, as it always has been.
   const daysUntil = nightsBetween(todayInVillaTz(), booking.check_in_date);
-  if (daysUntil > 7) {
-    return { refundAmount: Number(booking.total_amount), refundRate: 1 };
-  }
-  if (daysUntil >= 2) {
-    return {
-      refundAmount: Math.round(Number(booking.total_amount) * 0.5),
-      refundRate: 0.5,
-    };
-  }
-  return { refundAmount: 0, refundRate: 0 };
+  const refundRate = refundRateFor(daysUntil);
+  const total = Number(booking.total_amount);
+  const refundAmount = refundRate === 1 ? total : Math.round(total * refundRate);
+  return { refundAmount, refundRate };
 };
 
 app.get("/api/health", (req, res) => {
@@ -504,8 +485,11 @@ app.put("/api/villa-configs", authenticate, requireRole("host", "admin"), async 
   }
   // A villa is created here, so its id must be one the :villaId routes accept
   // (P1-5); otherwise its photos, calendar and bookings could never be reached.
-  for (const villaId of Object.keys(configs)) {
+  for (const [villaId, config] of Object.entries(configs)) {
     if (!validInput(res, villaParamSchema, { villaId })) return;
+    if (!config || typeof config !== "object" || Array.isArray(config)) {
+      return res.status(400).json({ error: `${villaId}: must be a villa config object` });
+    }
   }
 
   try {
@@ -523,10 +507,12 @@ app.put("/api/villa-configs", authenticate, requireRole("host", "admin"), async 
       );
     }
 
+    // A price or guest limit edited here also goes to properties (P2-1).
     await upsertVillaConfigs(configs);
     console.log("[PUT villa-configs] SUCCESS");
     res.json({ success: true });
   } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
     console.error("[PUT villa-configs] FAILED:", error.message);
     res.status(500).json({ error: "Failed to save villa configs" });
   }
@@ -547,6 +533,23 @@ app.get("/api/properties", async (req, res) => {
   } catch (error) {
     console.error("[GET /api/properties] FAILED:", error.message);
     res.status(500).json({ error: "Failed to fetch properties" });
+  }
+});
+
+// A villa's prices, guest limit and stay rules (PLAN P2-1): properties is
+// where quotes and bookings read them. Bookings already made keep their
+// amounts (invariant 5).
+app.put("/api/properties/:villaId", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const fields = validInput(res, propertyPricingSchema, req.body);
+  if (!fields) return;
+  try {
+    const property = await updatePropertyPricing(req.params.villaId, fields);
+    if (!property) return res.status(404).json({ error: "Property not found" });
+    res.json({ property });
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error("[PUT /api/properties/:villaId] FAILED:", error.message);
+    res.status(500).json({ error: "Failed to save prices" });
   }
 });
 
@@ -1107,6 +1110,34 @@ app.delete("/api/properties/:villaId/pricing/:pricingId", authenticate, async (r
   }
 });
 
+// The price of a stay before booking it (PLAN P2-1): each night's rate, the
+// fees, the total and the cancellation policy that would apply. Same checks
+// and the same function as POST /api/bookings, so the total shown is the
+// amount held and charged (invariant 4); screens show this and compute no
+// amounts themselves. Holds nothing, so anyone may ask.
+app.post("/api/quotes", async (req, res) => {
+  const input = validInput(res, bookingRequestSchema, req.body);
+  if (!input) return;
+  const { villaId, checkInDate, checkOutDate, guests } = input;
+  try {
+    const quote = await quoteStay(input);
+    res.json({
+      quote: {
+        villaId,
+        checkInDate,
+        checkOutDate,
+        guests,
+        ...quote,
+        cancellationPolicy: cancellationPolicyFor(checkInDate, todayInVillaTz()),
+      },
+    });
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error("Failed to quote:", error);
+    res.status(500).json({ error: "Failed to quote" });
+  }
+});
+
 app.post("/api/bookings", authenticate, async (req, res) => {
   // Only villaId, the dates and guests are read: a client-sent amount is
   // dropped here (invariant 4).
@@ -1115,13 +1146,7 @@ app.post("/api/bookings", authenticate, async (req, res) => {
   const { villaId, checkInDate, checkOutDate, guests } = input;
 
   try {
-    const { stayRules, rateFor } = await loadVilla(villaId);
-    // Before pricing, so a stay never has more than max_nights nights.
-    const ruleError = stayRuleError({ checkIn: checkInDate, checkOut: checkOutDate, guests, today: todayInVillaTz(), rules: stayRules });
-    if (ruleError) {
-      return res.status(400).json({ error: ruleError });
-    }
-    const total = calculateStayTotal(rateFor, checkInDate, checkOutDate);
+    const total = await quoteStay({ villaId, checkInDate, checkOutDate, guests });
 
     // A payment hold (P1-4): booked, held or blocked nights are a 409, checked
     // and inserted under the villa lock with the database constraint behind it.

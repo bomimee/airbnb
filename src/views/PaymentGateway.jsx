@@ -1,5 +1,7 @@
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { AppContext } from "../context/AppContextStore";
+import { taxPercent } from "../utils/villaHelpers";
+import { MIN_MINUTES_LEFT_TO_PAY } from "../../lib/holds.js";
 import { CheckCircle, ChevronLeft, Clock, CreditCard, Info } from "lucide-react";
 
 // Checkout with PayPal (PLAN P3-3).
@@ -83,6 +85,9 @@ export default function PaymentGateway() {
   const [holdSeenAt, setHoldSeenAt] = useState(() => Date.now());
 
   const bookingRef = useRef(null);
+  // When the hold in bookingRef was received (Date.now()), to count down its
+  // hold_seconds_left without trusting this device's clock against the server's.
+  const holdSeenRef = useRef(0);
   const lastOrderRef = useRef(null);
   const buttonsRef = useRef(null);
   const containerRef = useRef(null);
@@ -105,6 +110,7 @@ export default function PaymentGateway() {
       return null;
     }
     bookingRef.current = res.data.booking;
+    holdSeenRef.current = Date.now();
     setBooking(res.data.booking);
     setQuote(res.data.priceBreakdown);
     setHoldSeenAt(Date.now());
@@ -213,9 +219,40 @@ export default function PaymentGateway() {
           style: { layout: "vertical", shape: "rect", label: "pay" },
           createOrder: async () => {
             setError("");
-            const held = await requestHold();
+            // The hold on screen is paid as it is while it has time left: its
+            // total was fixed when it was made, whatever the host has changed
+            // since (invariant 5). Only a hold about to end is asked for again
+            // (which extends it once, P1-8); that prices the stay anew, so a
+            // different total stops here, shown, before PayPal opens.
+            const shown = bookingRef.current;
+            // Holds the stay again; null (reason shown) when it cannot be held
+            // or its total is not the one on screen.
+            const holdAgain = async () => {
+              const held = await requestHold();
+              if (held && shown && Number(held.total_amount) !== Number(shown.total_amount)) {
+                setError(
+                  `The price of this stay is now ${money(held.total_amount)} (it was ${money(shown.total_amount)}). ` +
+                    "Please check the summary, then press the PayPal button again to pay the new price.",
+                );
+                return null;
+              }
+              return held;
+            };
+            const orderFor = (held) => apiRequest(`/api/bookings/${held.id}/paypal-order`, { method: "POST", body: {} });
+            const secondsLeft = shown
+              ? shown.hold_seconds_left - (Date.now() - holdSeenRef.current) / 1000
+              : 0;
+            let held = secondsLeft > MIN_MINUTES_LEFT_TO_PAY * 60 + 30 ? shown : await holdAgain();
             if (!held) throw new Error("hold");
-            const res = await apiRequest(`/api/bookings/${held.id}/paypal-order`, { method: "POST", body: {} });
+            let res = await orderFor(held);
+            // The hold on screen was cancelled meanwhile (another stay asked
+            // for in another tab, the host) or is ending sooner than counted
+            // here: hold the stay again, on the same terms as above.
+            if (held === shown && ["NOT_PAYABLE", "HOLD_ENDING"].includes(res.data.code)) {
+              held = await holdAgain();
+              if (!held) throw new Error("hold");
+              res = await orderFor(held);
+            }
             if (res.data.code === "PAYMENT_IN_PROGRESS") {
               setMessage(res.data.error);
               setPhase("processing");
@@ -487,7 +524,7 @@ export default function PaymentGateway() {
               <span>{money(quote?.cleaningFee ?? currentReservation.cleaningFee)}</span>
             </div>
             <div className="flex justify-between">
-              <span>Tax (12%)</span>
+              <span>Tax ({taxPercent(quote?.taxRate ?? currentReservation.taxRate)}%)</span>
               <span>{money(quote?.serviceTax ?? currentReservation.serviceTax)}</span>
             </div>
 

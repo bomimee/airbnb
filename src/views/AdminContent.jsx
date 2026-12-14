@@ -1,5 +1,6 @@
 import React, { useContext, useState, useEffect, useRef, useCallback } from "react";
 import { AppContext } from "../context/AppContextStore";
+import VillaPricingForm from "../components/VillaPricingForm";
 import {
   getCoverFromPhotos,
   getGalleryFromPhotos,
@@ -14,7 +15,6 @@ import {
   FileText,
   Tag,
   MapPin,
-  Users,
   Bed,
   Bath,
   CheckCircle,
@@ -55,6 +55,7 @@ const SPACE_OPTIONS = [
 export default function AdminContent() {
   const {
     villaConfigs,
+    villaProperties,
     updateVillaConfig,
     contactEmail,
     saveContactEmail,
@@ -908,22 +909,12 @@ export default function AdminContent() {
               />
             </div>
 
-            <div className="form-group">
-              <label
-                style={{ display: "flex", alignItems: "center", gap: "6px" }}
-              >
-                <DollarSign size={14} /> 1박 요금 (USD)
-              </label>
-              <input
-                type="number"
-                className="form-control"
-                min="1"
-                value={config.price}
-                onChange={(e) =>
-                  handleFieldChange("price", parseInt(e.target.value) || 0)
-                }
-              />
-            </div>
+            {/* Prices and the guest limit live in properties (PLAN P2-1) and
+                are saved on their own, not with the rest of this form. */}
+            <VillaPricingForm
+              key={`${activeVilla}|${villaProperties[activeVilla] ? "loaded" : "loading"}`}
+              villaId={activeVilla}
+            />
 
             <div className="form-group">
               <label
@@ -942,27 +933,10 @@ export default function AdminContent() {
             <div
               style={{
                 display: "grid",
-                gridTemplateColumns: "1fr 1fr 1fr",
+                gridTemplateColumns: "1fr 1fr",
                 gap: "12px",
               }}
             >
-              <div className="form-group" style={{ marginBottom: 0 }}>
-                <label
-                  style={{ display: "flex", alignItems: "center", gap: "4px" }}
-                >
-                  <Users size={13} /> 최대 인원
-                </label>
-                <input
-                  type="number"
-                  className="form-control"
-                  min="1"
-                  max="20"
-                  value={config.capacity}
-                  onChange={(e) =>
-                    handleFieldChange("capacity", parseInt(e.target.value) || 1)
-                  }
-                />
-              </div>
               <div className="form-group" style={{ marginBottom: 0 }}>
                 <label
                   style={{ display: "flex", alignItems: "center", gap: "4px" }}
