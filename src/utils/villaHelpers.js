@@ -92,7 +92,26 @@ export const villaPricingOf = (property) => ({
   minNights: Number(property.min_nights),
   maxNights: Number(property.max_nights),
   bookingWindowMonths: Number(property.booking_window_months),
+  // PLAN P2-3. null: weekend nights at the base price.
+  weekendPrice: property.weekend_price === null || property.weekend_price === undefined ? null : Number(property.weekend_price),
+  weeklyDiscount: Number(property.weekly_discount ?? 0),
+  monthlyDiscount: Number(property.monthly_discount ?? 0),
 });
+
+// The nightly prices of a quote, grouped for display: [{ price, nights }] in
+// the order they first appear. Counts only; the amounts come from the quote.
+export const rateGroupsOf = (nightly) => {
+  const groups = [];
+  for (const { price } of nightly) {
+    const group = groups.find((g) => g.price === price);
+    if (group) group.nights += 1;
+    else groups.push({ price, nights: 1 });
+  }
+  return groups;
+};
+
+// "7+ night stay discount (10%)" for a quote's discount.
+export const discountLabel = (discount) => `${discount.minNights}+ night stay discount (${taxPercent(discount.rate)}%)`;
 
 // "$1,250" or "$99.90": cents only when there are some.
 export const formatUsd = (amount) => {
@@ -104,5 +123,6 @@ export const formatUsd = (amount) => {
   })}`;
 };
 
-// A tax fraction as a percentage for display: 0.12 → "12", 0.105 → "10.5".
+// A fraction (tax rate, discount) as a percentage for display: 0.12 → "12",
+// 0.105 → "10.5".
 export const taxPercent = (taxRate) => String(Math.round(Number(taxRate) * 10000) / 100);

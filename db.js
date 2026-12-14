@@ -1121,7 +1121,8 @@ export const getPropertyByVillaId = async (villaId) => {
   return result.rows[0] || null;
 };
 
-// What PUT /api/properties/:villaId edits and returns (PLAN P2-1), by API field.
+// What PUT /api/properties/:villaId edits and returns (PLAN P2-1, P2-3), by API
+// field. weekendPrice may be null: weekends at the base price.
 const PRICING_COLUMNS = {
   pricePerNight: "price_per_night",
   cleaningFee: "cleaning_fee",
@@ -1130,6 +1131,9 @@ const PRICING_COLUMNS = {
   minNights: "min_nights",
   maxNights: "max_nights",
   bookingWindowMonths: "booking_window_months",
+  weekendPrice: "weekend_price",
+  weeklyDiscount: "weekly_discount",
+  monthlyDiscount: "monthly_discount",
 };
 const PRICING_RETURNING = `villa_id, currency, ${Object.values(PRICING_COLUMNS).join(", ")}`;
 

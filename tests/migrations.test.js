@@ -749,7 +749,10 @@ test("008: villas keep their prices and get the fees charged so far; villas whos
     const configsBefore = (await pool.query("SELECT * FROM villa_configs ORDER BY villa_id")).rows;
 
     const lines = [];
-    assert.deepEqual((await runMigrations(pool, { log: (line) => lines.push(line) })).applied, ["008_property_pricing.sql"]);
+    assert.deepEqual(
+      (await runMigrations(pool, { dir: await migrationsUpTo("008"), log: (line) => lines.push(line) })).applied,
+      ["008_property_pricing.sql"],
+    );
 
     assert.deepEqual((await pool.query("SELECT villa_id, price_per_night, capacity FROM properties ORDER BY villa_id")).rows, before);
     assert.deepEqual((await pool.query("SELECT * FROM villa_configs ORDER BY villa_id")).rows, configsBefore);
@@ -774,6 +777,34 @@ test("008: villas keep their prices and get the fees charged so far; villas whos
   });
 });
 
+// ── 009_weekend_and_long_stay (PLAN P2-3) ──
+
+test("009: villas keep every price and get no weekend price and no discounts; impossible values are refused", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("008"), ...quiet });
+    await pool.query(`INSERT INTO properties (villa_id, title, price_per_night, capacity, cleaning_fee, tax_rate)
+                      VALUES ('kept', 'Kept', 180, 4, 42.5, 0.105), ('old', 'Old', -1, 0, 50, 0.12)`);
+    const before = (await pool.query("SELECT * FROM properties ORDER BY villa_id")).rows;
+
+    assert.deepEqual((await runMigrations(pool, quiet)).applied, ["009_weekend_and_long_stay.sql"]);
+
+    const after = (await pool.query("SELECT * FROM properties ORDER BY villa_id")).rows;
+    assert.deepEqual(sameColumnsAs(after, before), before, "no existing value changed");
+    assert.equal(Object.keys(after[0]).length, Object.keys(before[0]).length + 3);
+    assert.deepEqual(
+      after.map((row) => [row.weekend_price, row.weekly_discount, row.monthly_discount]),
+      [[null, "0.0000", "0.0000"], [null, "0.0000", "0.0000"]],
+    );
+
+    for (const change of ["weekend_price = 0", "weekend_price = -1", "weekly_discount = 1", "weekly_discount = -0.01", "monthly_discount = 1", "monthly_discount = -0.01"]) {
+      await assert.rejects(pool.query(`UPDATE properties SET ${change} WHERE villa_id = 'kept'`), (error) => error.code === "23514", change);
+    }
+    await pool.query("UPDATE properties SET weekend_price = 1, weekly_discount = 0.9999, monthly_discount = 0 WHERE villa_id = 'kept'");
+    // The copy the server makes on boot inserts rows without these columns.
+    await pool.query("INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('copied', 'Copied', -5, 0)");
+  });
+});
+
 // Checksums of migrations that may already be applied somewhere. Editing one of
 // these files (even a comment) makes the production server refuse to boot, so it
 // must fail here, before deploying. Add each new file; change an existing value
@@ -787,6 +818,7 @@ const PINNED_CHECKSUMS = {
   "006_ical_sync.sql": "4d0c523ac13ede76f809050fa37099d6aabfca92c47b83c4c32b504503240ff6",
   "007_hold_abuse.sql": "72a7eb0e148cb156882ec406b88a7e6c0a5fe0e191549ecdd90cf75314257500",
   "008_property_pricing.sql": "54bf4cef8e532a4cfd301f8590f4ca28781ae53fddf16f0b0d4dd2b03f5f2404",
+  "009_weekend_and_long_stay.sql": "c14e2e8e8704760ed5f8df11ad15b984ef906713dd66104bb01b98817491ebc2",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {

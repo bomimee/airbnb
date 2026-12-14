@@ -69,7 +69,7 @@ import { MAX_SIGNUPS_PER_IP_PER_HOUR } from "./lib/holds.js";
 import { describeSchemaProblems } from "./lib/migrations.js";
 import { nightsBetween, todayInVillaTz } from "./lib/dates.js";
 import { calendarDays } from "./lib/availability.js";
-import { nightlyRate, stayQuote, villaFees } from "./lib/pricing.js";
+import { nightlyRate, stayQuote, villaFees, weekendPriceOf } from "./lib/pricing.js";
 import { cancellationPolicyFor, refundRateFor } from "./lib/cancellation.js";
 import { bookingWindowEnd, stayRuleError, stayRulesOf } from "./lib/stayRules.js";
 import { paypalAdapterFromEnv, PaymentProviderError } from "./lib/payments/paypal.js";
@@ -268,8 +268,9 @@ app.param("villaId", (req, res, next, villaId) => {
   if (validInput(res, villaParamSchema, { villaId })) next();
 });
 
-// A villa's stay rules, the price of each of its nights and its fees, all from
-// its properties row (PLAN P2-1). Quotes, booking totals, the availability
+// A villa's stay rules, the price of each of its nights (date rules, weekend
+// price, base price) and its fees and long-stay discounts, all from its
+// properties row (PLAN P2-1, P2-3). Quotes, booking totals, the availability
 // endpoint and the public calendar all use it, so the calendar and the quote
 // show what a booking accepts and is charged (invariant 4).
 const loadVilla = async (villaId) => {
@@ -278,11 +279,12 @@ const loadVilla = async (villaId) => {
     throw Object.assign(new Error("Property not found"), { status: 404 });
   }
   const basePrice = Number(property.price_per_night) || 0;
+  const weekendPrice = weekendPriceOf(property);
   const pricingRules = await getDatePricingByVillaId(villaId);
   return {
     stayRules: stayRulesOf(property),
     basePrice,
-    rateFor: (night) => nightlyRate(night, basePrice, pricingRules),
+    rateFor: (night) => nightlyRate(night, basePrice, pricingRules, weekendPrice),
     fees: villaFees(property),
   };
 };
@@ -301,7 +303,14 @@ const quoteStay = async ({ villaId, checkInDate, checkOutDate, guests }) => {
   }
   const ruleError = stayRuleError({ checkIn: checkInDate, checkOut: checkOutDate, guests, today: todayInVillaTz(), rules: stayRules });
   if (ruleError) throw Object.assign(new Error(ruleError), { status: 400 });
-  return stayQuote(rateFor, checkInDate, checkOutDate, fees);
+  const quote = stayQuote(rateFor, checkInDate, checkOutDate, fees);
+  // Nor for less than 1 USD of nights after a long-stay discount (a discount
+  // of 99.99% is valid input, P2-3 review): such a hold could not be paid.
+  // In cents: 1.13 − 0.13 is 0.9999999999999999 in floating point.
+  if (!(Math.round(quote.nightlyTotal * 100) - Math.round((quote.discount?.amount ?? 0) * 100) >= 100)) {
+    throw Object.assign(new Error("This villa is not open for booking yet"), { status: 409 });
+  }
+  return quote;
 };
 
 const computeRefundPolicy = (booking) => {

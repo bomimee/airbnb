@@ -23,7 +23,7 @@ import {
   NIGHTS_NOT_AVAILABLE,
   selectionProblem,
 } from "../../lib/stayPicker.js";
-import { formatUsd, taxPercent } from "../utils/villaHelpers";
+import { discountLabel, formatUsd, rateGroupsOf, taxPercent } from "../utils/villaHelpers";
 
 const MONTH_NAMES = [
   "January",
@@ -184,10 +184,11 @@ export default function BookingEngine({ onOpenAuth }) {
     );
   }
   const villaName = config.name;
-  // Nights at different rates (a seasonal price on some of them) are shown as
-  // one stay total.
-  const nightlyPrices = quote ? [...new Set(quote.nightly.map((night) => night.price))] : [];
-  const onePrice = nightlyPrices.length === 1 ? nightlyPrices[0] : null;
+  // Nights at different rates (weekend nights, special dates) are shown as one
+  // stay total with how many nights each rate covers.
+  const rateGroups = quote ? rateGroupsOf(quote.nightly) : [];
+  const onePrice = rateGroups.length === 1 ? rateGroups[0].price : null;
+  const nightsText = (n) => `${n} ${n === 1 ? "night" : "nights"}`;
 
   // Navigation Months
   const handlePrevMonth = () => {
@@ -267,6 +268,7 @@ export default function BookingEngine({ onOpenAuth }) {
       accommodationTotal: quote.nightlyTotal,
       cleaningFee: quote.cleaningFee,
       taxRate: quote.taxRate,
+      discount: quote.discount,
       serviceTax: quote.serviceTax,
       grandTotal: quote.totalAmount,
       userEmail: currentUser.email,
@@ -698,8 +700,8 @@ export default function BookingEngine({ onOpenAuth }) {
                 <div className="flex justify-between">
                   <span>
                     {onePrice !== null
-                      ? `${formatUsd(onePrice)} x ${quote.nights} ${quote.nights === 1 ? "night" : "nights"}`
-                      : `Stay total (${quote.nights} nights, seasonal rates)`}
+                      ? `${formatUsd(onePrice)} x ${nightsText(quote.nights)}`
+                      : `Stay (${nightsText(quote.nights)})`}
                   </span>
                   <span>{formatUsd(quote.nightlyTotal)}</span>
                 </div>
@@ -712,8 +714,14 @@ export default function BookingEngine({ onOpenAuth }) {
                       fontStyle: "italic",
                     }}
                   >
-                    Special seasonal pricing applies to some nights of your
-                    stay.
+                    {rateGroups.map((group) => `${formatUsd(group.price)} x ${nightsText(group.nights)}`).join(", ")}
+                  </div>
+                )}
+
+                {quote.discount && (
+                  <div className="flex justify-between" style={{ color: "#22783e" }}>
+                    <span>{discountLabel(quote.discount)}</span>
+                    <span>-{formatUsd(quote.discount.amount)}</span>
                   </div>
                 )}
 

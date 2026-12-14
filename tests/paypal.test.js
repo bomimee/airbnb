@@ -617,3 +617,34 @@ test("a price change after the hold: PayPal charges the held total; asking for t
   assert.equal(Number(fewer.json.booking.total_amount), 722);
   assert.equal(fewer.json.priceBreakdown.totalAmount, 722);
 });
+
+test("a long-stay discount: PayPal charges the discounted total; a discount changed after the hold only changes a new hold (P2-3)", async () => {
+  const discountVilla = await env.seedVilla({ price: 99.99 });
+  const setDiscount = (weeklyDiscount) =>
+    env.api(`/api/properties/${discountVilla}`, { method: "PUT", token: host.token, body: { weeklyDiscount } });
+  assert.equal((await setDiscount(0.125)).status, 200);
+  const body = { villaId: discountVilla, checkInDate: daysFromNow(440), checkOutDate: daysFromNow(447), guests: 2 };
+
+  const quoted = (await env.api("/api/quotes", { body })).json.quote;
+  const held = await env.api("/api/bookings", { token: guest.token, body });
+  assert.equal(held.status, 201);
+  // 7 × 99.99 = 699.93, less 12.5% (87.49) = 612.44, + 50 cleaning + 73 tax.
+  assert.equal(Number(held.json.booking.total_amount), 735.44);
+  assert.equal(quoted.totalAmount, 735.44);
+  assert.deepEqual(held.json.priceBreakdown.discount, { minNights: 7, rate: 0.125, amount: 87.49 });
+
+  assert.equal((await setDiscount(0.2)).status, 200);
+  assert.equal((await bookingRow(held.json.booking.id)).total_amount, "735.44", "the hold keeps its total (invariant 5)");
+  const created = await order(held.json.booking);
+  assert.equal(created.status, 201, JSON.stringify(created.json));
+  assert.equal(callsOf("createOrder")[0].amountMinor, 73544);
+
+  // Asking for the stay again prices it anew: a new hold at the new discount
+  // (699.93 less 20% = 559.94, + 50 + 67 tax) replaces the old one.
+  const again = await env.api("/api/bookings", { token: guest.token, body });
+  assert.equal(again.status, 201);
+  assert.notEqual(again.json.booking.id, held.json.booking.id);
+  assert.equal(Number(again.json.booking.total_amount), 676.94);
+  assert.equal(again.json.priceBreakdown.totalAmount, 676.94);
+  assert.equal((await bookingRow(held.json.booking.id)).booking_status, "cancelled");
+});
