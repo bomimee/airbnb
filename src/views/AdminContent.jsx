@@ -1,6 +1,7 @@
 import React, { useContext, useState, useEffect, useRef, useCallback } from "react";
 import { AppContext } from "../context/AppContextStore";
 import VillaPricingForm from "../components/VillaPricingForm";
+import CompetitorListings from "../components/CompetitorListings";
 import {
   getCoverFromPhotos,
   getGalleryFromPhotos,
@@ -863,6 +864,9 @@ export default function AdminContent() {
           </div>
         )}
       </div>
+
+      {/* Other channels' listings like this villa, against its prices (PLAN P2-6). */}
+      <CompetitorListings villaId={activeVilla} villaName={VILLA_LABELS[activeVilla] || activeVilla} />
 
       <div className="grid grid-cols-2 gap-4" style={{ alignItems: "start" }}>
         {/* Left: Basic Info & Pricing */}

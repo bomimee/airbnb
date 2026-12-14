@@ -110,6 +110,7 @@ const hasUniqueIndexOnVillaId = async (pool) =>
 const APP_TABLES = [
   "availability_blocks",
   "bookings",
+  "competitor_listings",
   "date_pricing",
   "external_calendars",
   "ical_exports",
@@ -813,7 +814,8 @@ test("010: discounts are capped at 20%; a villa already above stops it, naming t
     await pool.query(`INSERT INTO properties (villa_id, title, price_per_night, capacity, weekly_discount, monthly_discount)
                       VALUES ('fine', 'Fine', 180, 4, 0.1, 0.2), ('steep', 'Steep', 180, 4, 0.1, 0.35)`);
 
-    await assert.rejects(runMigrations(pool, quiet), /discount above 20%, lower it in the pricing form first: steep \(weekly 0\.1000, monthly 0\.3500\)/);
+    const upTo010 = { dir: await migrationsUpTo("010"), ...quiet };
+    await assert.rejects(runMigrations(pool, upTo010), /discount above 20%, lower it in the pricing form first: steep \(weekly 0\.1000, monthly 0\.3500\)/);
     assert.deepEqual(
       (await pool.query("SELECT villa_id, weekly_discount, monthly_discount FROM properties ORDER BY villa_id")).rows,
       [
@@ -824,12 +826,83 @@ test("010: discounts are capped at 20%; a villa already above stops it, naming t
     );
 
     await pool.query("UPDATE properties SET monthly_discount = 0.2 WHERE villa_id = 'steep'");
-    assert.deepEqual((await runMigrations(pool, quiet)).applied, ["010_discount_cap.sql"]);
+    assert.deepEqual((await runMigrations(pool, upTo010)).applied, ["010_discount_cap.sql"]);
     for (const change of ["weekly_discount = 0.2001", "monthly_discount = 0.25"]) {
       await assert.rejects(pool.query(`UPDATE properties SET ${change} WHERE villa_id = 'fine'`), (error) => error.code === "23514", change);
     }
     await pool.query("UPDATE properties SET weekly_discount = 0.2, monthly_discount = 0 WHERE villa_id = 'fine'");
     await pool.query("INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('copied', 'Copied', 100, 2)");
+  });
+});
+
+// ── 011_competitor_listings (PLAN P2-6, D13) ──
+
+test("011: a new table of comparable listings; nothing else changes, and impossible values are refused", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("010"), ...quiet });
+    await pool.query("INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('kept', 'Kept', 180, 4)");
+    const before = (await pool.query("SELECT * FROM properties")).rows;
+
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("011"), ...quiet })).applied, ["011_competitor_listings.sql"]);
+    assert.deepEqual((await pool.query("SELECT * FROM properties")).rows, before, "properties unchanged");
+
+    const insert = (columns, values) =>
+      pool.query(
+        `INSERT INTO competitor_listings (villa_id, url, name, bedrooms, weekday_price, checked_on${columns})
+         VALUES ('kept', $1, 'Villa next door', 3, 200, '2026-12-01'${values})`,
+        [`https://www.airbnb.com/rooms/${Math.random()}`],
+      );
+    await insert("", "");
+    const row = (await pool.query("SELECT * FROM competitor_listings")).rows[0];
+    assert.deepEqual(
+      [row.weekend_price, row.weekly_discount, row.monthly_discount, row.cleaning_fee, row.area, row.note, row.checked_on],
+      [null, "0.0000", "0.0000", null, "", "", "2026-12-01"],
+    );
+
+    for (const [column, value] of [
+      ["weekend_price", "0"],
+      ["weekly_discount", "1"],
+      ["monthly_discount", "-0.01"],
+      ["cleaning_fee", "-1"],
+      ["baths", "0"],
+      ["max_guests", "0"],
+      ["note", "repeat('x', 501)"],
+      ["area", "repeat('x', 61)"],
+    ]) {
+      await assert.rejects(insert(`, ${column}`, `, ${value}`), (error) => error.code === "23514", column);
+    }
+    for (const url of ["javascript:alert(1)", "ftp://example.com/x"]) {
+      await assert.rejects(
+        pool.query(
+          `INSERT INTO competitor_listings (villa_id, url, name, bedrooms, weekday_price, checked_on)
+           VALUES ('kept', $1, 'Bad link', 3, 200, '2026-12-01')`,
+          [url],
+        ),
+        (error) => error.code === "23514",
+        url,
+      );
+    }
+    for (const [bedrooms, weekdayPrice] of [[0, 200], [3, 0.99]]) {
+      await assert.rejects(
+        pool.query(
+          `INSERT INTO competitor_listings (villa_id, url, name, bedrooms, weekday_price, checked_on)
+           VALUES ('kept', 'https://example.com/a', 'Bad', $1, $2, '2026-12-01')`,
+          [bedrooms, weekdayPrice],
+        ),
+        (error) => error.code === "23514",
+        `${bedrooms} bedrooms at ${weekdayPrice}`,
+      );
+    }
+    // The same link twice for one villa is refused; for another villa it is fine.
+    const twice = (villaId) =>
+      pool.query(
+        `INSERT INTO competitor_listings (villa_id, url, name, bedrooms, weekday_price, checked_on)
+         VALUES ($1, 'https://www.booking.com/hotel/id/x.html', 'Twice', 3, 200, '2026-12-01')`,
+        [villaId],
+      );
+    await twice("kept");
+    await assert.rejects(twice("kept"), (error) => error.code === "23505");
+    await twice("other");
   });
 });
 
@@ -848,6 +921,7 @@ const PINNED_CHECKSUMS = {
   "008_property_pricing.sql": "54bf4cef8e532a4cfd301f8590f4ca28781ae53fddf16f0b0d4dd2b03f5f2404",
   "009_weekend_and_long_stay.sql": "c14e2e8e8704760ed5f8df11ad15b984ef906713dd66104bb01b98817491ebc2",
   "010_discount_cap.sql": "3af0d8039d75e425aae51249cfa05e1443f75fc2cf070e7c081dadc2703eae82",
+  "011_competitor_listings.sql": "bf1bf34d4ed2b5308caa348d97a3f6fa4701c886a133b5aafe52dee80a66a146",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {

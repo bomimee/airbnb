@@ -1121,6 +1121,90 @@ export const getPropertyByVillaId = async (villaId) => {
   return result.rows[0] || null;
 };
 
+// The villa's content config (what the host's content form saves), or null.
+export const getVillaConfig = async (villaId) => {
+  const result = await pool.query("SELECT config FROM villa_configs WHERE villa_id = $1", [villaId]);
+  return result.rows[0]?.config ?? null;
+};
+
+// Listings like a villa on other channels, kept by the host to compare prices
+// (PLAN P2-6, D13). Fields arrive validated (competitorListingSchema), every one
+// of them: an edit replaces the row's values.
+const COMPETITOR_COLUMNS = {
+  url: "url",
+  name: "name",
+  bedrooms: "bedrooms",
+  baths: "baths",
+  maxGuests: "max_guests",
+  privatePool: "private_pool",
+  area: "area",
+  weekdayPrice: "weekday_price",
+  weekendPrice: "weekend_price",
+  weeklyDiscount: "weekly_discount",
+  monthlyDiscount: "monthly_discount",
+  cleaningFee: "cleaning_fee",
+  checkedOn: "checked_on",
+  note: "note",
+};
+const competitorLock = (villaId) => `competitors:${villaId}`;
+const DUPLICATE_LINK = "This link is already in the villa's list";
+
+export const listCompetitorListings = async (villaId) => {
+  const result = await pool.query(
+    "SELECT * FROM competitor_listings WHERE villa_id = $1 ORDER BY created_at, id",
+    [villaId],
+  );
+  return result.rows;
+};
+
+// The new row, or a 409 when the villa already has `maxPerVilla` listings or
+// this link. The count and the insert hold the villa's list lock.
+export const createCompetitorListing = (villaId, fields, maxPerVilla) =>
+  withLocks([competitorLock(villaId)], async (client) => {
+    const count = await client.query("SELECT COUNT(*)::int AS n FROM competitor_listings WHERE villa_id = $1", [villaId]);
+    if (count.rows[0].n >= maxPerVilla) {
+      throw conflict(`A villa can keep at most ${maxPerVilla} listings to compare. Remove one first.`);
+    }
+    const columns = Object.values(COMPETITOR_COLUMNS);
+    const values = Object.keys(COMPETITOR_COLUMNS).map((field) => fields[field]);
+    try {
+      const result = await client.query(
+        `INSERT INTO competitor_listings (villa_id, ${columns.join(", ")})
+         VALUES ($1, ${columns.map((_, i) => `$${i + 2}`).join(", ")})
+         RETURNING *`,
+        [villaId, ...values],
+      );
+      return result.rows[0];
+    } catch (error) {
+      if (error.code === "23505") throw conflict(DUPLICATE_LINK);
+      throw error;
+    }
+  });
+
+// The updated row; null when the villa has no such listing.
+export const updateCompetitorListing = async (villaId, listingId, fields) => {
+  const fieldNames = Object.keys(COMPETITOR_COLUMNS);
+  const sets = fieldNames.map((field, i) => `${COMPETITOR_COLUMNS[field]} = $${i + 3}`);
+  try {
+    const result = await pool.query(
+      `UPDATE competitor_listings SET ${sets.join(", ")}, updated_at = NOW()
+        WHERE villa_id = $1 AND id = $2
+        RETURNING *`,
+      [villaId, listingId, ...fieldNames.map((field) => fields[field])],
+    );
+    return result.rows[0] || null;
+  } catch (error) {
+    if (error.code === "23505") throw conflict(DUPLICATE_LINK);
+    throw error;
+  }
+};
+
+// True when the villa had the listing.
+export const deleteCompetitorListing = async (villaId, listingId) => {
+  const result = await pool.query("DELETE FROM competitor_listings WHERE villa_id = $1 AND id = $2", [villaId, listingId]);
+  return result.rowCount > 0;
+};
+
 // What PUT /api/properties/:villaId edits and returns (PLAN P2-1, P2-3), by API
 // field. weekendPrice may be null: weekends at the base price.
 const PRICING_COLUMNS = {
