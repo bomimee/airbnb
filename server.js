@@ -1,4 +1,5 @@
 import path from "node:path";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import express from "express";
 import cors from "cors";
@@ -6,7 +7,6 @@ import dotenv from "dotenv";
 import bcrypt from "bcrypt";
 import jwt from "jsonwebtoken";
 import {
-  createTables,
   getAllVillaConfigs,
   upsertVillaConfigs,
   getUserByEmail,
@@ -15,16 +15,16 @@ import {
   createUser,
   getBookingsByUserId,
   getAllBookings,
-  isBookingConflict,
-  createBooking,
+  createBookingHold,
   cancelBookingForHost,
   cancelPendingBooking,
   getBookingById,
   markBookingRefunded,
   completePastBookings,
   getAllBlockedDates,
-  toggleBlockedDate,
-  createPropertyTables,
+  getTakenRanges,
+  createBlockUnlessBooked,
+  unblockNights,
   getPropertyByVillaId,
   getPropertyPhotos,
   addPropertyPhoto,
@@ -47,12 +47,68 @@ import {
   createVillaReview,
   updateVillaReview,
   deleteVillaReview,
+  getSchemaStatus,
+  getBookingForPayment,
+  hasSucceededPayment,
+  ensureIcalExportToken,
+  getIcalExportToken,
+  replaceIcalExportToken,
+  getExportRanges,
+  listExternalCalendars,
+  listAllExternalCalendars,
+  getExternalCalendar,
+  createExternalCalendar,
+  deleteExternalCalendar,
+  getImportConflicts,
+  takeRateLimitSlot,
+  updatePropertyPricing,
 } from "./db.js";
 import { requireJwtSecret } from "./lib/secrets.js";
+import { limitSubjectOf, trustProxySetting } from "./lib/clientAddress.js";
+import { MAX_SIGNUPS_PER_IP_PER_HOUR } from "./lib/holds.js";
+import { describeSchemaProblems } from "./lib/migrations.js";
+import { nightsBetween, todayInVillaTz } from "./lib/dates.js";
+import { calendarDays } from "./lib/availability.js";
+import { nightlyRate, stayQuote, villaFees } from "./lib/pricing.js";
+import { cancellationPolicyFor, refundRateFor } from "./lib/cancellation.js";
+import { bookingWindowEnd, stayRuleError, stayRulesOf } from "./lib/stayRules.js";
+import { paypalAdapterFromEnv, PaymentProviderError } from "./lib/payments/paypal.js";
+import { captureOrderForBooking, createOrderForBooking, handleWebhookEvent, retryUnsentRefunds } from "./lib/payments/checkout.js";
+import { buildCalendar, exportUid, icalTimestamp } from "./lib/ical.js";
+import { checkFeedUrl, FeedError } from "./lib/icalFetch.js";
+import { EMPTY_FEED_HELD, startCalendarSyncSchedule, SYNC_INTERVAL_MINUTES, syncExternalCalendar } from "./lib/channelSync.js";
+import {
+  availabilityQuerySchema,
+  blockRequestSchema,
+  bookingParamSchema,
+  bookingRequestSchema,
+  calendarParamSchema,
+  calendarQuerySchema,
+  calendarSyncSchema,
+  checkInput,
+  externalCalendarSchema,
+  paypalCaptureSchema,
+  propertyPricingSchema,
+  unblockQuerySchema,
+  villaParamSchema,
+} from "./lib/validation.js";
 
 dotenv.config();
 
 const app = express();
+// req.ip is the guest's address behind TRUST_PROXY proxies (P1-8). Throws at
+// import for a setting that would let guests choose their own address.
+app.set("trust proxy", trustProxySetting(process.env.TRUST_PROXY));
+// Behind a proxy without TRUST_PROXY every guest has the proxy's address and
+// they all share one sign-up limit: said once in the log.
+let proxyWarningLogged = false;
+app.use((req, res, next) => {
+  if (!proxyWarningLogged && req.headers["x-forwarded-for"] && !app.get("trust proxy")) {
+    proxyWarningLogged = true;
+    console.warn("[proxy] Requests arrive through a proxy (X-Forwarded-For) but TRUST_PROXY is not set: every guest shares the proxy's address. Set TRUST_PROXY (see .env.example).");
+  }
+  next();
+});
 const PORT = process.env.PORT || 4000;
 const ORIGIN = process.env.CORS_ORIGIN || "http://localhost:5173";
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "http://localhost:5173";
@@ -62,8 +118,90 @@ const SALT_ROUNDS = 10;
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || "";
 const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || "";
 
+// The payment provider (PLAN P3-3): PayPal when PAYPAL_ENV, PAYPAL_CLIENT_ID
+// and PAYPAL_CLIENT_SECRET are set (lib/payments/config.js), otherwise none and
+// online payment is off. `npm run dev:local` blanks these keys (#31).
+let paymentAdapter = paypalAdapterFromEnv(process.env);
+
+// Tests swap in lib/payments/fake.js; nothing else calls this.
+export const setPaymentAdapter = (adapter) => {
+  paymentAdapter = adapter;
+};
+
 app.use(cors({ origin: ORIGIN }));
+
+const parseJsonOrNull = (text) => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+};
+
+// PayPal webhooks (PLAN P3-3). The signature covers the raw body, so this route
+// has its own parser and comes before express.json. Express matches it in any
+// letter case and with a trailing slash, and every variant arrives here: no
+// path comparison decides whether a body is verified (#29).
+//   503  PayPal or PAYPAL_WEBHOOK_ID not configured, or PayPal could not be
+//        asked: PayPal retries (#30)
+//   400  not a JSON object    401  signature not confirmed by PayPal
+//   500  handling failed: PayPal retries; a handled event is stored once
+app.post("/api/webhooks/paypal", express.raw({ type: () => true, limit: "1mb" }), async (req, res) => {
+  const adapter = paymentAdapter;
+  if (!adapter || !adapter.canVerifyWebhooks) {
+    console.error("[payments] PayPal webhook received, but PayPal or PAYPAL_WEBHOOK_ID is not configured");
+    return res.status(503).json({ error: "Payments are not configured" });
+  }
+  const rawBody = Buffer.isBuffer(req.body) ? req.body.toString("utf8") : "";
+  const event = parseJsonOrNull(rawBody);
+  if (!event || typeof event !== "object" || Array.isArray(event)) {
+    return res.status(400).json({ error: "Invalid webhook body" });
+  }
+  let verified;
+  try {
+    verified = await adapter.verifyWebhook({ headers: req.headers, rawBody });
+  } catch (error) {
+    console.error("[payments] could not verify a PayPal webhook:", error.message);
+    return res.status(503).json({ error: "Could not verify the webhook" });
+  }
+  if (!verified) {
+    return res.status(401).json({ error: "Invalid webhook signature" });
+  }
+  try {
+    const outcome = await handleWebhookEvent(adapter, event);
+    res.json({ received: true, outcome });
+  } catch (error) {
+    console.error("[payments] PayPal webhook handling failed:", error);
+    res.status(500).json({ error: "Webhook handling failed" });
+  }
+});
+
 app.use(express.json({ limit: "100mb" }));
+
+// A 429 with Retry-After, in seconds.
+const sendTooMany = (res, retryAfterSeconds, body) => {
+  res.set("Retry-After", String(retryAfterSeconds));
+  return res.status(429).json({ ...body, retryAfterSeconds });
+};
+
+// One account created from this request's address (P1-8). Taken just before
+// the account is made; null when allowed, else the seconds until it would be.
+let unknownAddressLogged = false;
+const signupRefusedFor = async (req) => {
+  const subject = limitSubjectOf(req.ip);
+  if (subject === "unknown" && !unknownAddressLogged) {
+    unknownAddressLogged = true;
+    console.warn("[proxy] A guest's address could not be read; such guests share one sign-up limit. Check TRUST_PROXY and the proxy's X-Forwarded-For.");
+  }
+  const slot = await takeRateLimitSlot({
+    bucket: "signup-ip",
+    subject,
+    limit: MAX_SIGNUPS_PER_IP_PER_HOUR,
+    windowMinutes: 60,
+  });
+  return slot.allowed ? null : slot.retryAfterSeconds;
+};
+const TOO_MANY_SIGNUPS = "Too many accounts were created from your network in the last hour. Please try again later.";
 
 const createToken = (user) => {
   return jwt.sign({ userId: user.id, role: user.role }, JWT_SECRET, {
@@ -91,6 +229,21 @@ const authenticate = async (req, res, next) => {
   }
 };
 
+// The signed-in user's id on a public route, or null. A missing, malformed or
+// expired token makes an anonymous request, never an error: these routes
+// answer everyone. Used to show a guest their own holds as open (PLAN P1-6).
+const optionalViewerId = async (req) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) return null;
+  try {
+    const payload = jwt.verify(authHeader.slice("Bearer ".length), JWT_SECRET);
+    const user = await getUserById(payload.userId);
+    return user ? user.id : null;
+  } catch {
+    return null;
+  }
+};
+
 const requireRole = (...roles) => (req, res, next) => {
   if (!req.user || !roles.includes(req.user.role)) {
     return res.status(403).json({ error: "Host access required" });
@@ -98,81 +251,69 @@ const requireRole = (...roles) => (req, res, next) => {
   next();
 };
 
-const CLEANING_FEE = 50;
-const TAX_RATE = 0.12;
+// Validates `input` with a schema from lib/validation.js (PLAN P1-5). Returns
+// the parsed data, or answers 400 with the first problem and returns null.
+const validInput = (res, schema, input) => {
+  const { data, error } = checkInput(schema, input);
+  if (error) {
+    res.status(400).json({ error });
+    return null;
+  }
+  return data;
+};
 
-const calculateStayTotal = async (villaId, checkInDate, checkOutDate) => {
+// Every route with a :villaId checks its format first, so a malformed id (a
+// NUL byte used to be a database error, #38) is a 400 and never reaches a query.
+app.param("villaId", (req, res, next, villaId) => {
+  if (validInput(res, villaParamSchema, { villaId })) next();
+});
+
+// A villa's stay rules, the price of each of its nights and its fees, all from
+// its properties row (PLAN P2-1). Quotes, booking totals, the availability
+// endpoint and the public calendar all use it, so the calendar and the quote
+// show what a booking accepts and is charged (invariant 4).
+const loadVilla = async (villaId) => {
   const property = await getPropertyByVillaId(villaId);
   if (!property) {
     throw Object.assign(new Error("Property not found"), { status: 404 });
   }
   const basePrice = Number(property.price_per_night) || 0;
-  const pricing = await getDatePricingByVillaId(villaId);
-
-  const checkIn = new Date(`${checkInDate}T00:00:00`);
-  const checkOut = new Date(`${checkOutDate}T00:00:00`);
-  const nights = Math.max(
-    1,
-    Math.round((checkOut.getTime() - checkIn.getTime()) / (1000 * 60 * 60 * 24)),
-  );
-
-  let nightlyTotal = 0;
-  for (let i = 0; i < nights; i++) {
-    const day = new Date(checkIn.getTime() + i * (1000 * 60 * 60 * 24));
-    const dayStr = day.toISOString().slice(0, 10);
-    const rule = pricing.find(
-      (p) => dayStr >= p.start_date && dayStr <= p.end_date,
-    );
-    nightlyTotal += rule ? Number(rule.price_per_night) : basePrice;
-  }
-
-  const cleaningFee = nights > 0 ? CLEANING_FEE : 0;
-  const serviceTax = Math.round(nightlyTotal * TAX_RATE);
+  const pricingRules = await getDatePricingByVillaId(villaId);
   return {
-    nights,
-    nightlyTotal,
-    cleaningFee,
-    serviceTax,
-    totalAmount: nightlyTotal + cleaningFee + serviceTax,
+    stayRules: stayRulesOf(property),
+    basePrice,
+    rateFor: (night) => nightlyRate(night, basePrice, pricingRules),
+    fees: villaFees(property),
   };
 };
 
-const assertDatesValid = (checkInDate, checkOutDate) => {
-  const checkIn = new Date(`${checkInDate}T00:00:00`);
-  const checkOut = new Date(`${checkOutDate}T00:00:00`);
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  if (
-    !checkInDate ||
-    !checkOutDate ||
-    Number.isNaN(checkIn.getTime()) ||
-    Number.isNaN(checkOut.getTime())
-  ) {
-    throw Object.assign(new Error("Invalid dates"), { status: 400 });
+// The price of a stay as a booking for it is charged: the villa's stay rules
+// first (so a stay never has more than max_nights nights; 400), then each
+// night's rate and the villa's fees. The quote API and booking creation both
+// call this, so the quote a guest is shown is the amount held and charged
+// (invariant 4). 404 for an unknown villa; 409 for one without a base price
+// (a villa copied from a config that had none, or an impossible one, P2-1
+// review), so it is never sold for its fees alone.
+const quoteStay = async ({ villaId, checkInDate, checkOutDate, guests }) => {
+  const { stayRules, rateFor, fees, basePrice } = await loadVilla(villaId);
+  if (!(basePrice >= 1)) {
+    throw Object.assign(new Error("This villa is not open for booking yet"), { status: 409 });
   }
-  if (checkIn < today) {
-    throw Object.assign(new Error("Check-in date cannot be in the past"), { status: 400 });
-  }
-  if (checkOut <= checkIn) {
-    throw Object.assign(new Error("Check-out date must be after check-in date"), { status: 400 });
-  }
+  const ruleError = stayRuleError({ checkIn: checkInDate, checkOut: checkOutDate, guests, today: todayInVillaTz(), rules: stayRules });
+  if (ruleError) throw Object.assign(new Error(ruleError), { status: 400 });
+  return stayQuote(rateFor, checkInDate, checkOutDate, fees);
 };
 
 const computeRefundPolicy = (booking) => {
-  const checkIn = new Date(`${booking.check_in_date}T00:00:00`);
-  const daysUntil = Math.ceil(
-    (checkIn.getTime() - Date.now()) / (1000 * 60 * 60 * 24),
-  );
-  if (daysUntil > 7) {
-    return { refundAmount: Number(booking.total_amount), refundRate: 1 };
-  }
-  if (daysUntil >= 2) {
-    return {
-      refundAmount: Math.round(Number(booking.total_amount) * 0.5),
-      refundRate: 0.5,
-    };
-  }
-  return { refundAmount: 0, refundRate: 0 };
+  // Calendar days from today at the villa to check-in. Before P1-1 the DATE
+  // column arrived as a Date object, this came out NaN and every refund was 0
+  // (defect #7). Policy values and who cancels are P3-1. A half refund is
+  // rounded to whole dollars, as it always has been.
+  const daysUntil = nightsBetween(todayInVillaTz(), booking.check_in_date);
+  const refundRate = refundRateFor(daysUntil);
+  const total = Number(booking.total_amount);
+  const refundAmount = refundRate === 1 ? total : Math.round(total * refundRate);
+  return { refundAmount, refundRate };
 };
 
 app.get("/api/health", (req, res) => {
@@ -189,6 +330,10 @@ app.post("/api/auth/register", async (req, res) => {
     const existing = await getUserByEmail(email);
     if (existing) {
       return res.status(409).json({ error: "Email already registered" });
+    }
+    const retryAfterSeconds = await signupRefusedFor(req);
+    if (retryAfterSeconds) {
+      return sendTooMany(res, retryAfterSeconds, { error: TOO_MANY_SIGNUPS, code: "TOO_MANY_SIGNUPS" });
     }
 
     const passwordHash = await bcrypt.hash(password, SALT_ROUNDS);
@@ -292,6 +437,11 @@ app.get("/auth/google/callback", async (req, res) => {
       user = await getUserByEmail(email);
     }
     if (!user) {
+      const retryAfterSeconds = await signupRefusedFor(req);
+      if (retryAfterSeconds) {
+        res.set("Retry-After", String(retryAfterSeconds));
+        return res.status(429).send(TOO_MANY_SIGNUPS);
+      }
       user = await createUser({ name, email, google_id: googleId });
     }
 
@@ -329,9 +479,17 @@ app.get("/api/villa-configs", async (req, res) => {
 });
 
 app.put("/api/villa-configs", authenticate, requireRole("host", "admin"), async (req, res) => {
-  const { configs } = req.body;
+  const { configs } = req.body || {};
   if (!configs || typeof configs !== "object") {
     return res.status(400).json({ error: "Invalid config payload" });
+  }
+  // A villa is created here, so its id must be one the :villaId routes accept
+  // (P1-5); otherwise its photos, calendar and bookings could never be reached.
+  for (const [villaId, config] of Object.entries(configs)) {
+    if (!validInput(res, villaParamSchema, { villaId })) return;
+    if (!config || typeof config !== "object" || Array.isArray(config)) {
+      return res.status(400).json({ error: `${villaId}: must be a villa config object` });
+    }
   }
 
   try {
@@ -349,10 +507,12 @@ app.put("/api/villa-configs", authenticate, requireRole("host", "admin"), async 
       );
     }
 
+    // A price or guest limit edited here also goes to properties (P2-1).
     await upsertVillaConfigs(configs);
     console.log("[PUT villa-configs] SUCCESS");
     res.json({ success: true });
   } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
     console.error("[PUT villa-configs] FAILED:", error.message);
     res.status(500).json({ error: "Failed to save villa configs" });
   }
@@ -373,6 +533,23 @@ app.get("/api/properties", async (req, res) => {
   } catch (error) {
     console.error("[GET /api/properties] FAILED:", error.message);
     res.status(500).json({ error: "Failed to fetch properties" });
+  }
+});
+
+// A villa's prices, guest limit and stay rules (PLAN P2-1): properties is
+// where quotes and bookings read them. Bookings already made keep their
+// amounts (invariant 5).
+app.put("/api/properties/:villaId", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const fields = validInput(res, propertyPricingSchema, req.body);
+  if (!fields) return;
+  try {
+    const property = await updatePropertyPricing(req.params.villaId, fields);
+    if (!property) return res.status(404).json({ error: "Property not found" });
+    res.json({ property });
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error("[PUT /api/properties/:villaId] FAILED:", error.message);
+    res.status(500).json({ error: "Failed to save prices" });
   }
 });
 
@@ -595,31 +772,284 @@ app.get("/api/blocked-dates", authenticate, async (req, res) => {
   }
 
   try {
-    const blockedDates = await getAllBlockedDates();
-    res.json({ blockedDates });
+    const { blockedDates, importedDates } = await getAllBlockedDates();
+    res.json({ blockedDates, importedDates });
   } catch (error) {
     console.error("Failed to fetch blocked dates:", error);
     res.status(500).json({ error: "Failed to fetch blocked dates" });
   }
 });
 
-app.post("/api/blocked-dates", authenticate, async (req, res) => {
-  if (!["host", "admin"].includes(req.user.role)) {
-    return res.status(403).json({ error: "Host access required" });
-  }
-
-  const { villaId, date } = req.body;
-  if (!villaId || !date) {
-    return res.status(400).json({ error: "Missing villaId or date" });
-  }
+// Host blocks cover the nights [startDate, endDate), like stays (PLAN P1-3).
+// Dates are checked strictly: DATE columns are read back as YYYY-MM-DD only
+// (lib/pgTypes.js), so one stored "0050-01-01" or "2031-07-08 BC" would make
+// every later read of the blocks fail.
+app.post("/api/properties/:villaId/blocks", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const { villaId } = req.params;
+  const input = validInput(res, blockRequestSchema, req.body);
+  if (!input) return;
+  const { startDate, endDate, reason } = input;
 
   try {
-    await toggleBlockedDate(villaId, date);
-    const blockedDates = await getAllBlockedDates();
-    res.json({ blockedDates });
+    const property = await getPropertyByVillaId(villaId);
+    if (!property) {
+      return res.status(404).json({ error: "Property not found" });
+    }
+    // Checked and inserted under the villa lock that booking creation also
+    // takes, so a booking and a block never land on the same night.
+    const block = await createBlockUnlessBooked({ villaId, startDate, endDate, reason: reason?.trim() || null });
+    if (!block) {
+      return res.status(409).json({
+        error: "These dates include a booking or a guest's payment hold and cannot be blocked",
+      });
+    }
+    res.status(201).json({ block });
   } catch (error) {
-    console.error("Failed to toggle blocked date:", error);
-    res.status(500).json({ error: "Failed to update blocked dates" });
+    console.error("Failed to block dates:", error);
+    res.status(500).json({ error: "Failed to block dates" });
+  }
+});
+
+// Unblocks the nights [startDate, endDate) given in the query string. Parts of
+// a longer block outside that range stay blocked, and so do nights imported
+// from another channel (importedKept: true when one of them is in the range).
+app.delete("/api/properties/:villaId/blocks", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const { villaId } = req.params;
+  const input = validInput(res, unblockQuerySchema, req.query);
+  if (!input) return;
+  const { startDate, endDate } = input;
+
+  try {
+    const property = await getPropertyByVillaId(villaId);
+    if (!property) {
+      return res.status(404).json({ error: "Property not found" });
+    }
+    const { importedKept } = await unblockNights(villaId, startDate, endDate);
+    res.json({ success: true, importedKept });
+  } catch (error) {
+    console.error("Failed to unblock dates:", error);
+    res.status(500).json({ error: "Failed to unblock dates" });
+  }
+});
+
+// ───────────── Channel calendars, iCal (PLAN P1-7) ─────────────
+
+const EXPORT_TOKEN_PATTERN = /^[A-Za-z0-9_-]{32}$/;
+const newExportToken = () => randomBytes(24).toString("base64url");
+const exportPathOf = (villaId, token) => `/ical/${encodeURIComponent(villaId)}/${token}.ics`;
+const sameToken = (expected, given) =>
+  typeof expected === "string" &&
+  expected.length === given.length &&
+  timingSafeEqual(Buffer.from(expected), Buffer.from(given));
+
+const notFoundText = (res) => res.status(404).type("text/plain").send("Not found");
+
+// Public, for other channels to import: the villa's confirmed stays and the
+// host's own blocks as all-day "Not available" events. Nothing about guests or
+// bookings (invariant 10). The token is the only key; a wrong one is the same
+// 404 as an unknown villa.
+app.get("/ical/:villaId/:token.ics", async (req, res) => {
+  const { villaId, token } = req.params;
+  res.set("Cache-Control", "no-store");
+  res.set("X-Robots-Tag", "noindex");
+  if (!EXPORT_TOKEN_PATTERN.test(token)) return notFoundText(res);
+  try {
+    const stored = await getIcalExportToken(villaId);
+    if (!sameToken(stored, token)) return notFoundText(res);
+    const property = await getPropertyByVillaId(villaId);
+    if (!property) return notFoundText(res);
+    const ranges = (await getExportRanges(villaId, todayInVillaTz())).map((range) => ({
+      uid: exportUid(token, range.kind, range.id),
+      start: range.start_date,
+      end: range.end_date,
+    }));
+    res
+      .type("text/calendar; charset=utf-8")
+      .send(buildCalendar({ name: `${property.title || villaId} - Sentilow`, ranges, stamp: icalTimestamp() }));
+  } catch (error) {
+    console.error("iCal export failed:", error.message);
+    res.status(500).type("text/plain").send("Calendar unavailable");
+  }
+});
+
+const calendarView = (calendar) => ({
+  id: calendar.id,
+  name: calendar.name,
+  url: calendar.url,
+  lastSyncedAt: calendar.last_synced_at,
+  lastError: calendar.last_error,
+  importedStays: calendar.imported_stays,
+  // The last feed was empty and is held back until the host releases it.
+  needsConfirmation: calendar.last_error === EMPTY_FEED_HELD,
+});
+
+const conflictView = (conflict) => ({
+  bookingId: conflict.booking_id,
+  bookingNumber: conflict.booking_number,
+  villaId: conflict.villa_id,
+  bookingStatus: conflict.booking_status,
+  checkIn: conflict.check_in_date,
+  checkOut: conflict.check_out_date,
+  calendarId: conflict.calendar_id,
+  channel: conflict.channel,
+  overlapStart: conflict.start_date,
+  overlapEnd: conflict.end_date,
+});
+
+// The villa's export path, its channel calendars and the direct bookings that
+// clash with an imported one.
+app.get("/api/properties/:villaId/ical", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const { villaId } = req.params;
+  try {
+    if (!(await getPropertyByVillaId(villaId))) return res.status(404).json({ error: "Property not found" });
+    const token = await ensureIcalExportToken(villaId, newExportToken());
+    const calendars = await listExternalCalendars(villaId);
+    const conflicts = (await getImportConflicts(todayInVillaTz())).filter((c) => c.villa_id === villaId);
+    res.json({
+      exportPath: exportPathOf(villaId, token),
+      syncIntervalMinutes: SYNC_INTERVAL_MINUTES,
+      calendars: calendars.map(calendarView),
+      conflicts: conflicts.map(conflictView),
+    });
+  } catch (error) {
+    console.error("Failed to load channel calendars:", error.message);
+    res.status(500).json({ error: "Failed to load channel calendars" });
+  }
+});
+
+// Every villa's clashes and the channel calendars whose last sync failed (or
+// is held back), for the dashboard's warning: a calendar that stopped syncing
+// leaves its nights as they were, which the host must know about.
+app.get("/api/ical/conflicts", authenticate, requireRole("host", "admin"), async (req, res) => {
+  try {
+    const conflicts = await getImportConflicts(todayInVillaTz());
+    const failing = (await listAllExternalCalendars()).filter((c) => c.last_error);
+    res.json({
+      conflicts: conflicts.map(conflictView),
+      failingCalendars: failing.map((c) => ({ villaId: c.villa_id, ...calendarView(c) })),
+    });
+  } catch (error) {
+    console.error("Failed to load channel conflicts:", error.message);
+    res.status(500).json({ error: "Failed to load channel conflicts" });
+  }
+});
+
+// A new export URL; the old one stops working.
+app.post("/api/properties/:villaId/ical/export-token", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const { villaId } = req.params;
+  try {
+    if (!(await getPropertyByVillaId(villaId))) return res.status(404).json({ error: "Property not found" });
+    const token = await replaceIcalExportToken(villaId, newExportToken());
+    res.json({ exportPath: exportPathOf(villaId, token) });
+  } catch (error) {
+    console.error("Failed to replace the export link:", error.message);
+    res.status(500).json({ error: "Failed to replace the export link" });
+  }
+});
+
+const syncOutcomeView = (outcome) =>
+  outcome.ok
+    ? { ok: true, result: outcome.result }
+    : { ok: false, error: outcome.error, needsConfirmation: Boolean(outcome.needsConfirmation) };
+
+// Adds a channel calendar and imports it once right away. The calendar is kept
+// even if that first import fails (the error shows on it).
+app.post("/api/properties/:villaId/ical/calendars", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const { villaId } = req.params;
+  const input = validInput(res, externalCalendarSchema, req.body);
+  if (!input) return;
+  let url;
+  try {
+    url = checkFeedUrl(input.url).href;
+  } catch (error) {
+    return res.status(400).json({ error: `url: ${error instanceof FeedError ? error.message : "not a calendar address"}` });
+  }
+  try {
+    if (!(await getPropertyByVillaId(villaId))) return res.status(404).json({ error: "Property not found" });
+    const calendarId = await createExternalCalendar({ villaId, name: input.name, url });
+    const sync = syncOutcomeView(await syncExternalCalendar(await getExternalCalendar(villaId, calendarId)));
+    res.status(201).json({ calendar: calendarView(await getExternalCalendar(villaId, calendarId)), sync });
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error("Failed to add a channel calendar:", error.message);
+    res.status(500).json({ error: "Failed to add the channel calendar" });
+  }
+});
+
+app.delete("/api/properties/:villaId/ical/calendars/:calendarId", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const { villaId } = req.params;
+  const input = validInput(res, calendarParamSchema, { calendarId: req.params.calendarId });
+  if (!input) return;
+  try {
+    const removed = await deleteExternalCalendar(villaId, input.calendarId);
+    if (!removed) return res.status(404).json({ error: "Channel calendar not found" });
+    res.json({ success: true, removedStays: removed.removedStays });
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error("Failed to remove a channel calendar:", error.message);
+    res.status(500).json({ error: "Failed to remove the channel calendar" });
+  }
+});
+
+// "Sync now". A feed that cannot be fetched, read or saved is a 502 and
+// changes nothing. An empty feed while the calendar still blocks nights is a
+// 409 (needsConfirmation) and changes nothing, unless { releaseAll: true }.
+app.post("/api/properties/:villaId/ical/calendars/:calendarId/sync", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const { villaId } = req.params;
+  const input = validInput(res, calendarParamSchema, { calendarId: req.params.calendarId });
+  if (!input) return;
+  const options = validInput(res, calendarSyncSchema, req.body ?? {});
+  if (!options) return;
+  try {
+    const calendar = await getExternalCalendar(villaId, input.calendarId);
+    if (!calendar) return res.status(404).json({ error: "Channel calendar not found" });
+    const outcome = syncOutcomeView(await syncExternalCalendar(calendar, { releaseAll: options.releaseAll === true }));
+    const after = await getExternalCalendar(villaId, input.calendarId);
+    const status = outcome.ok ? 200 : outcome.needsConfirmation ? 409 : 502;
+    res.status(status).json({ ...outcome, calendar: after && calendarView(after) });
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error("Channel calendar sync failed:", error.message);
+    res.status(500).json({ error: "Failed to sync the channel calendar" });
+  }
+});
+
+// Public: which nights of [from, to) can be booked, their price, and the
+// villa's stay rules (P1-5). Says nothing about who booked or why a night is
+// blocked (invariant 10). A signed-in guest's own holds count as open for
+// them (P1-6); the answer then differs per user, hence Vary.
+app.get("/api/properties/:villaId/calendar", async (req, res) => {
+  const { villaId } = req.params;
+  const input = validInput(res, calendarQuerySchema, req.query);
+  if (!input) return;
+  const { from, to } = input;
+  res.vary("Authorization");
+
+  try {
+    const { stayRules, rateFor } = await loadVilla(villaId);
+    const takenRanges = await getTakenRanges(villaId, from, to, undefined, {
+      openHoldsOf: await optionalViewerId(req),
+    });
+    const today = todayInVillaTz();
+    const windowEnd = bookingWindowEnd(today, stayRules);
+    res.json({
+      villaId,
+      from,
+      to,
+      stayRules: {
+        minNights: stayRules.minNights,
+        maxNights: stayRules.maxNights,
+        maxGuests: stayRules.maxGuests,
+        lastCheckOut: windowEnd,
+      },
+      days: calendarDays({ from, to, today, windowEnd, takenRanges, rateFor }),
+    });
+  } catch (error) {
+    if (error.status) {
+      return res.status(error.status).json({ error: error.message });
+    }
+    console.error("Calendar failed:", error);
+    res.status(500).json({ error: "Failed to load calendar" });
   }
 });
 
@@ -680,52 +1110,203 @@ app.delete("/api/properties/:villaId/pricing/:pricingId", authenticate, async (r
   }
 });
 
-app.post("/api/bookings", authenticate, async (req, res) => {
-  const {
-    villaId,
-    checkInDate,
-    checkOutDate,
-    guests,
-  } = req.body;
-
-  if (!villaId || !checkInDate || !checkOutDate) {
-    return res.status(400).json({ error: "Missing booking information" });
+// The price of a stay before booking it (PLAN P2-1): each night's rate, the
+// fees, the total and the cancellation policy that would apply. Same checks
+// and the same function as POST /api/bookings, so the total shown is the
+// amount held and charged (invariant 4); screens show this and compute no
+// amounts themselves. Holds nothing, so anyone may ask.
+app.post("/api/quotes", async (req, res) => {
+  const input = validInput(res, bookingRequestSchema, req.body);
+  if (!input) return;
+  const { villaId, checkInDate, checkOutDate, guests } = input;
+  try {
+    const quote = await quoteStay(input);
+    res.json({
+      quote: {
+        villaId,
+        checkInDate,
+        checkOutDate,
+        guests,
+        ...quote,
+        cancellationPolicy: cancellationPolicyFor(checkInDate, todayInVillaTz()),
+      },
+    });
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error("Failed to quote:", error);
+    res.status(500).json({ error: "Failed to quote" });
   }
+});
+
+app.post("/api/bookings", authenticate, async (req, res) => {
+  // Only villaId, the dates and guests are read: a client-sent amount is
+  // dropped here (invariant 4).
+  const input = validInput(res, bookingRequestSchema, req.body);
+  if (!input) return;
+  const { villaId, checkInDate, checkOutDate, guests } = input;
 
   try {
-    assertDatesValid(checkInDate, checkOutDate);
+    const total = await quoteStay({ villaId, checkInDate, checkOutDate, guests });
 
-    const conflict = await isBookingConflict(
-      villaId,
-      checkInDate,
-      checkOutDate,
-    );
-    if (conflict) {
-      return res
-        .status(409)
-        .json({ error: "Selected dates are no longer available" });
-    }
-
-    const total = await calculateStayTotal(villaId, checkInDate, checkOutDate);
-
-    const booking = await createBooking({
+    // A payment hold (P1-4): booked, held or blocked nights are a 409, checked
+    // and inserted under the villa lock with the database constraint behind it.
+    // Asking again for the same stay returns the same hold (200).
+    const { booking, reused } = await createBookingHold({
       villaId,
       guestId: req.user.id,
       checkInDate,
       checkOutDate,
-      guests: guests || 1,
+      guests,
       nights: total.nights,
       pricePerNight: Math.round(total.nightlyTotal / total.nights),
       totalAmount: total.totalAmount,
     });
 
-    res.status(201).json({ booking, priceBreakdown: total });
+    res.status(reused ? 200 : 201).json({ booking, priceBreakdown: total });
   } catch (error) {
+    // 409 HOLD_ENDED and 429 TOO_MANY_HOLDS say when to try again (P1-8).
+    if (error.retryAfterSeconds) res.set("Retry-After", String(error.retryAfterSeconds));
     if (error.status) {
-      return res.status(error.status).json({ error: error.message });
+      return res.status(error.status).json({
+        error: error.message,
+        ...(error.code ? { code: error.code } : {}),
+        ...(error.retryAfterSeconds ? { retryAfterSeconds: error.retryAfterSeconds } : {}),
+      });
     }
     console.error("Failed to create booking:", error);
     res.status(500).json({ error: "Failed to create booking" });
+  }
+});
+
+// What the browser needs to show the PayPal buttons, or paypal: null when
+// online payment is off.
+app.get("/api/payments/config", (req, res) => {
+  res.json({ paypal: paymentAdapter ? paymentAdapter.publicConfig() : null });
+});
+
+// The fields of a booking its guest (or the host) is shown while paying.
+const bookingForGuest = (booking) => ({
+  id: booking.id,
+  booking_number: booking.booking_number,
+  villa_id: booking.villa_id,
+  check_in_date: booking.check_in_date,
+  check_out_date: booking.check_out_date,
+  guests: booking.guests,
+  nights: booking.nights,
+  total_amount: booking.total_amount,
+  payment_status: booking.payment_status,
+  booking_status: booking.booking_status,
+  hold_expires_at: booking.hold_expires_at,
+  hold_seconds_left: booking.booking_status === "pending" ? Math.max(0, Math.floor(booking.hold_seconds_left ?? 0)) : null,
+});
+
+// The booking `id` from the path, after checking the caller may see it (its
+// guest, or with hostToo the host). Answers 400/404/403 and returns null.
+const bookingFor = async (req, res, { hostToo }) => {
+  const params = validInput(res, bookingParamSchema, req.params);
+  if (!params) return null;
+  const booking = await getBookingForPayment(params.id);
+  if (!booking) {
+    res.status(404).json({ error: "Booking not found" });
+    return null;
+  }
+  const isHost = ["host", "admin"].includes(req.user.role);
+  if (booking.guest_id !== req.user.id && !(hostToo && isHost)) {
+    res.status(403).json({ error: "Not your booking" });
+    return null;
+  }
+  return booking;
+};
+
+app.get("/api/bookings/:id", authenticate, async (req, res) => {
+  try {
+    const booking = await bookingFor(req, res, { hostToo: true });
+    if (booking) res.json({ booking: bookingForGuest(booking) });
+  } catch (error) {
+    console.error("Failed to fetch booking:", error);
+    res.status(500).json({ error: "Failed to fetch booking" });
+  }
+});
+
+const PAYMENTS_OFF = { error: "Online payment is not available yet", code: "PAYMENTS_OFF" };
+const PAYMENT_IN_PROGRESS = {
+  error: "PayPal is still processing an earlier payment for this booking. Please wait a few minutes instead of paying again.",
+  code: "PAYMENT_IN_PROGRESS",
+};
+const PROVIDER_UNREACHABLE = {
+  error: "We could not get an answer from PayPal. Please try again in a moment; you will not be charged twice.",
+  code: "PAYMENT_PROVIDER_ERROR",
+};
+
+// Creates a PayPal order for the booking's stored total (PLAN P3-3). Only its
+// guest may pay; anything the client sends about amounts is ignored
+// (invariant 4). 409 when it is not a hold with enough time left to pay.
+app.post("/api/bookings/:id/paypal-order", authenticate, async (req, res) => {
+  if (!paymentAdapter) return res.status(503).json(PAYMENTS_OFF);
+  try {
+    const booking = await bookingFor(req, res, { hostToo: false });
+    if (!booking) return;
+    const result = await createOrderForBooking(paymentAdapter, booking.id);
+    if (result.outcome === "not_payable") {
+      return res.status(409).json({ error: "This booking is not waiting for payment.", code: "NOT_PAYABLE" });
+    }
+    if (result.outcome === "payment_in_progress") return res.status(409).json(PAYMENT_IN_PROGRESS);
+    if (result.outcome === "hold_ending") {
+      return res.status(409).json({
+        error: "Your hold on these dates is about to end. Please start the booking again.",
+        code: "HOLD_ENDING",
+      });
+    }
+    res.status(201).json({ orderId: result.orderId });
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (error instanceof PaymentProviderError) {
+      console.error("[payments] PayPal order failed:", error.message, error.debugId ?? "");
+      return res.status(502).json(PROVIDER_UNREACHABLE);
+    }
+    console.error("Failed to create PayPal order:", error);
+    res.status(500).json({ error: "Failed to start the payment" });
+  }
+});
+
+// Captures the PayPal order the guest approved and confirms the booking
+// (PLAN P3-3). Never captures for a booking that is paid already, cancelled,
+// or whose hold ended (see lib/payments/checkout.js).
+const CAPTURE_ANSWERS = {
+  confirmed: [200, {}],
+  capture_pending: [202, { message: "PayPal is still processing this payment. Your booking is confirmed as soon as it completes." }],
+  refunding: [409, { error: "We could not confirm the booking with this payment, so it is being refunded in full.", code: "NOT_CONFIRMED" }],
+  payment_not_found: [404, { error: "Payment not found" }],
+  already_paid: [409, { error: "This booking is already paid. This payment was not taken.", code: "ALREADY_PAID" }],
+  hold_expired: [409, { error: "Your hold on these dates ended before the payment went through. You have not been charged.", code: "HOLD_EXPIRED" }],
+  dates_taken: [409, { error: "These dates were just booked on another channel. You have not been charged.", code: "DATES_TAKEN" }],
+  restart: [422, { error: "PayPal could not use that payment method. Please choose another one.", code: "PAYMENT_METHOD_DECLINED" }],
+  declined: [422, { error: "PayPal declined this payment. You have not been charged.", code: "PAYMENT_DECLINED" }],
+  not_approved: [409, { error: "The payment has not been approved in PayPal yet.", code: "ORDER_NOT_APPROVED" }],
+  payment_in_progress: [409, PAYMENT_IN_PROGRESS],
+  review: [202, { message: "We are checking this payment with PayPal. The host will contact you about this booking.", code: "UNDER_REVIEW" }],
+};
+
+app.post("/api/bookings/:id/paypal-capture", authenticate, async (req, res) => {
+  if (!paymentAdapter) return res.status(503).json(PAYMENTS_OFF);
+  const input = validInput(res, paypalCaptureSchema, req.body);
+  if (!input) return;
+  try {
+    const booking = await bookingFor(req, res, { hostToo: false });
+    if (!booking) return;
+    const result = await captureOrderForBooking(paymentAdapter, booking.id, input.orderId);
+    const [status, body] = CAPTURE_ANSWERS[result.outcome];
+    const current = bookingForGuest(await getBookingForPayment(booking.id));
+    res.status(status).json({ outcome: result.outcome, booking: current, ...body });
+  } catch (error) {
+    // 503 when the villa's locks were busy: nothing was captured, try again.
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (error instanceof PaymentProviderError) {
+      console.error("[payments] PayPal capture got no answer:", error.message, error.debugId ?? "");
+      return res.status(502).json(PROVIDER_UNREACHABLE);
+    }
+    console.error("Failed to capture PayPal order:", error);
+    res.status(500).json({ error: "Failed to complete the payment" });
   }
 });
 
@@ -759,7 +1340,25 @@ app.post("/api/bookings/:id/cancel", authenticate, async (req, res) => {
     let refundRate = 0;
 
     if (booking.booking_status === "pending") {
-      await cancelPendingBooking(booking.id);
+      if (!(await cancelPendingBooking(booking.id))) {
+        // It stopped being pending meanwhile (a payment confirmed it).
+        return res.status(409).json({ error: "This booking has just changed. Please reload it and try again." });
+      }
+    } else if (booking.payment_status === "paid" && (await hasSucceededPayment(booking.id))) {
+      // Money was taken through a payment provider, and refunds are not
+      // issued from here until P3-2. Recording "refunded" without a refund
+      // would be defect #8, so: the guest asks the host, and the host's
+      // cancellation frees the nights without claiming a refund.
+      if (!isHostOrAdmin) {
+        return res.status(409).json({
+          error: "Paid bookings cannot be cancelled online yet. Please contact the host to cancel.",
+          code: "CONTACT_HOST",
+        });
+      }
+      await cancelBookingForHost(booking.id);
+      console.warn(`[payments] booking ${booking.id} was cancelled by the host; no refund was issued (refund it in PayPal)`);
+      const updated = await getBookingById(booking.id);
+      return res.json({ booking: updated, refundAmount: 0, refundRate: 0, refundIssued: false });
     } else if (booking.payment_status === "paid") {
       const policy = computeRefundPolicy(booking);
       refundAmount = policy.refundAmount;
@@ -781,21 +1380,39 @@ app.post("/api/bookings/:id/cancel", authenticate, async (req, res) => {
   }
 });
 
+// Whether the stay [checkInDate, checkOutDate) can be booked: the same stay
+// rules and taken nights as booking creation (guests are not asked for). A stay
+// that cannot be booked comes with a reason for the guest. An inverted or
+// malformed range is a 400, not an answer (#24).
 app.get("/api/properties/:villaId/availability", async (req, res) => {
   const { villaId } = req.params;
-  const { checkInDate, checkOutDate } = req.query;
-
-  if (!villaId || !checkInDate || !checkOutDate) {
-    return res.status(400).json({ error: "Missing availability query" });
-  }
+  const input = validInput(res, availabilityQuerySchema, req.query);
+  if (!input) return;
+  const { checkInDate, checkOutDate } = input;
+  // A signed-in guest's own holds count as open for them, as in the calendar.
+  res.vary("Authorization");
 
   try {
-    const conflict = await isBookingConflict(
-      villaId,
-      checkInDate,
-      checkOutDate,
-    );
-    res.json({ available: !conflict });
+    const property = await getPropertyByVillaId(villaId);
+    if (!property) {
+      return res.status(404).json({ error: "Property not found" });
+    }
+    const reason = stayRuleError({
+      checkIn: checkInDate,
+      checkOut: checkOutDate,
+      today: todayInVillaTz(),
+      rules: stayRulesOf(property),
+    });
+    if (reason) {
+      return res.json({ available: false, reason });
+    }
+    const taken = await getTakenRanges(villaId, checkInDate, checkOutDate, undefined, {
+      openHoldsOf: await optionalViewerId(req),
+    });
+    if (taken.length > 0) {
+      return res.json({ available: false, reason: "Some of these nights are not available" });
+    }
+    res.json({ available: true });
   } catch (error) {
     console.error("Availability check failed:", error);
     res.status(500).json({ error: "Failed to check availability" });
@@ -876,28 +1493,52 @@ app.delete("/api/reviews/:reviewId", authenticate, async (req, res) => {
 // Express error middleware requires the 4-arity signature; _next is intentionally unused.
 // eslint-disable-next-line no-unused-vars
 app.use((err, req, res, _next) => {
+  // Express and its body parser mark bad requests with a 4xx status: a path
+  // whose percent-encoding cannot be decoded, a body that is not JSON. They
+  // are the client's mistake, not a server error (P1-5).
+  if (Number.isInteger(err.status) && err.status >= 400 && err.status < 500) {
+    return res.status(err.status).json({ error: err.expose ? err.message : "Invalid request" });
+  }
   console.error("Unhandled error:", err);
   res.status(500).json({ error: err.message || "Internal server error" });
 });
 
-// Initialises the schema, then listens. Exported so scripts/harness/dev-local.mjs
-// can boot the same server against a local embedded database.
-export const startServer = (port = PORT) =>
-  app.listen(port, async () => {
-    try {
-      await createTables();
-      await createPropertyTables();
+// Checks that the database schema matches sql/migrations (read-only: booting
+// never changes the schema, `npm run migrate` does), runs the boot-time data
+// jobs, then listens. Exported so scripts/harness/dev-local.mjs can boot the same
+// server against a local embedded database.
+export const startServer = async (port = PORT) => {
+  let schemaProblems;
+  try {
+    schemaProblems = describeSchemaProblems(await getSchemaStatus());
+    if (!schemaProblems) {
       await migrateVillaConfigsToNewTables();
+      // Refunds queued before a restart that never reached PayPal (P3-3).
+      if (paymentAdapter) await retryUnsentRefunds(paymentAdapter);
       const completed = await completePastBookings();
       if (completed > 0) {
         console.log(`[Bookings] ${completed} past bookings marked as completed`);
       }
-      console.log(`Server listening on http://localhost:${port}`);
-    } catch (error) {
-      console.error("Failed to initialize database:", error);
-      process.exit(1);
     }
+  } catch (error) {
+    console.error("Failed to initialize database:", error);
+    process.exit(1);
+  }
+  if (schemaProblems) {
+    console.error(`Refusing to start:\n${schemaProblems}`);
+    process.exit(1);
+  }
+  const payments = paymentAdapter
+    ? `PayPal ${paymentAdapter.mode}${paymentAdapter.canVerifyWebhooks ? "" : " (webhooks off: PAYPAL_WEBHOOK_ID is not set)"}`
+    : "off";
+  console.log(`[payments] ${payments}`);
+  const server = app.listen(port, () => {
+    console.log(`Server listening on http://localhost:${server.address().port}`);
   });
+  // Other channels' calendars, every SYNC_INTERVAL_MINUTES (PLAN P1-7).
+  startCalendarSyncSchedule();
+  return server;
+};
 
 export { app };
 

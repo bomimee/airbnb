@@ -1,12 +1,35 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { AppContext } from "./AppContextStore";
-import { mergeVillaConfigs } from "../utils/villaHelpers";
+import { mergeVillaConfigs, villaPricingOf } from "../utils/villaHelpers";
+import { addDays } from "../../lib/dates.js";
+import { nightsFromCalendarDays } from "../../lib/stayPicker.js";
 
 const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL || "http://localhost:4000";
 
 const clearLegacyVillaStorage = () => {
   localStorage.removeItem("sentilow_villa_configs");
+};
+
+// Copies of bookings and host blocks that earlier versions kept in the
+// browser. Availability now always comes from the server (PLAN P1-6); a stale
+// copy could show a guest nights as free or taken when they are not.
+const clearLegacyAvailabilityStorage = () => {
+  localStorage.removeItem("sentilow_bookings");
+  localStorage.removeItem("sentilow_blocked_dates");
+};
+
+// What the Google sign-in popup posts to the tab that opened it.
+const OAUTH_TOKEN_MESSAGE = "sentilow:google-sign-in-token";
+
+// True when this window was opened by a page of this same site (the sign-in
+// popup). Reading another origin's location throws, which means "no".
+const openerOnThisSite = () => {
+  try {
+    return Boolean(window.opener && !window.opener.closed && window.opener.location.origin === window.location.origin);
+  } catch {
+    return false;
+  }
 };
 
 const mapServerReview = (r) => ({
@@ -31,27 +54,19 @@ export const AppProvider = ({ children }) => {
     authTokenRef.current = authToken;
   }, [authToken]);
 
-  const [bookings, setBookings] = useState(() => {
-    const stored = localStorage.getItem("sentilow_bookings");
-    return stored ? JSON.parse(stored) : [];
-  });
-  const [blockedDates, setBlockedDates] = useState(() => {
-    const stored = localStorage.getItem("sentilow_blocked_dates");
-    return stored
-      ? JSON.parse(stored)
-      : {
-          sunrise: [
-            "2026-07-10",
-            "2026-07-11",
-            "2026-07-12",
-            "2026-07-13",
-            "2026-07-14",
-          ],
-          sunset: ["2026-07-18", "2026-07-19", "2026-07-20", "2026-07-21"],
-        };
-  });
+  // The signed-in user's bookings (all of them for a host) and the host's
+  // blocked nights, as the server last answered. Kept in memory only.
+  const [bookings, setBookings] = useState([]);
+  // "idle" (signed out), "loading", "ready" or "error", so the dashboards can
+  // tell "no bookings" from "not loaded".
+  const [bookingsStatus, setBookingsStatus] = useState("idle");
+  const [blockedDates, setBlockedDates] = useState({});
+  // Nights imported from other channels' calendars (PLAN P1-7), with the
+  // channel names: { villaId: { "YYYY-MM-DD": "Airbnb" } }. Not the host's to unblock.
+  const [importedDates, setImportedDates] = useState({});
   const [blockedDatesLoading, setBlockedDatesLoading] = useState(false);
   const [blockedDatesError, setBlockedDatesError] = useState(null);
+  const blockUpdateInFlight = useRef(false);
 
   const [reviews, setReviews] = useState(() => {
     const stored = localStorage.getItem("sentilow_reviews");
@@ -59,6 +74,10 @@ export const AppProvider = ({ children }) => {
   });
 
   const [villaConfigs, setVillaConfigs] = useState({});
+  // Each villa's prices, guest limit and stay rules from properties (PLAN
+  // P2-1), as villaPricingOf gives them. villa_configs still holds older
+  // copies of the price and limit; screens read these instead.
+  const [villaProperties, setVillaProperties] = useState({});
   const [propertyPhotos, setPropertyPhotos] = useState({});
   const [propertySections, setPropertySections] = useState({});
   const [datePricing, setDatePricing] = useState({});
@@ -74,31 +93,28 @@ export const AppProvider = ({ children }) => {
     guests: 2,
   });
 
-  const saveBookings = (newBookings) => {
-    setBookings(newBookings);
-    localStorage.setItem("sentilow_bookings", JSON.stringify(newBookings));
-  };
-
-  const saveBlockedDates = (newBlocks) => {
-    setBlockedDates(newBlocks);
-    localStorage.setItem("sentilow_blocked_dates", JSON.stringify(newBlocks));
-  };
-
+  // The ref is set at once (not only after the next render) so a response to a
+  // request made with an older token can tell it is stale.
   const setToken = (token) => {
+    authTokenRef.current = token;
     setAuthToken(token);
     localStorage.setItem("sentilow_auth_token", token);
   };
 
   const clearAuthToken = useCallback(() => {
+    authTokenRef.current = null;
     setAuthToken(null);
     localStorage.removeItem("sentilow_auth_token");
     setCurrentUser(null);
+    setBookings([]);
+    setBookingsStatus("idle");
   }, []);
 
   const fetchBookings = useCallback(
     async (user, token, userEmail) => {
       if (!token || !user) return;
 
+      setBookingsStatus("loading");
       try {
         const endpoint =
           user.role === "host" || user.role === "admin"
@@ -113,6 +129,8 @@ export const AppProvider = ({ children }) => {
 
         if (!response.ok) throw new Error("Failed to load bookings");
         const payload = await response.json();
+        // Signed out or in as someone else meanwhile: this list is not theirs.
+        if (token !== authTokenRef.current) return;
         const nextBookings = (payload.bookings || []).map((booking) => ({
           id: booking.id,
           bookingNumber: booking.booking_number,
@@ -135,9 +153,11 @@ export const AppProvider = ({ children }) => {
                     : booking.booking_status,
           createdAt: booking.created_at,
         }));
-        saveBookings(nextBookings);
+        setBookings(nextBookings);
+        setBookingsStatus("ready");
       } catch (error) {
         console.warn("Booking sync failed:", error);
+        if (token === authTokenRef.current) setBookingsStatus("error");
       }
     },
     [villaConfigs],
@@ -145,6 +165,7 @@ export const AppProvider = ({ children }) => {
 
   useEffect(() => {
     let isMounted = true;
+    clearLegacyAvailabilityStorage();
 
     const loadVillaConfigs = async () => {
       try {
@@ -182,13 +203,14 @@ export const AppProvider = ({ children }) => {
           Authorization: `Bearer ${token}`,
         },
       });
-      if (!response.ok) throw new Error("Failed to load blocked dates");
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const payload = await response.json();
       if (payload.blockedDates) {
-        saveBlockedDates(payload.blockedDates);
+        setBlockedDates(payload.blockedDates);
+        setImportedDates(payload.importedDates || {});
       }
     } catch (error) {
-      setBlockedDatesError(error.message);
+      setBlockedDatesError(`Failed to load blocked dates: ${error.message}`);
       console.warn("Blocked dates sync failed:", error);
     } finally {
       setBlockedDatesLoading(false);
@@ -226,11 +248,33 @@ export const AppProvider = ({ children }) => {
     syncAuthState();
   }, [authToken, clearAuthToken, fetchBookings, fetchBlockedDates]);
 
+  // Google sign-in runs in a popup (AuthModal). The popup ends on this site
+  // with ?token=... and hands the token to the tab that opened it; that tab
+  // signs in here. Only messages from this site's own origin are accepted.
+  useEffect(() => {
+    const onMessage = (event) => {
+      if (event.origin !== window.location.origin) return;
+      const { type, token } = event.data || {};
+      if (type !== OAUTH_TOKEN_MESSAGE || typeof token !== "string" || !token) return;
+      authTokenRef.current = token;
+      setAuthToken(token);
+      localStorage.setItem("sentilow_auth_token", token);
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, []);
+
   // Handle token provided via redirect (e.g., /?token=... after OAuth)
   useEffect(() => {
     try {
       const params = new URLSearchParams(window.location.search);
       const tokenParam = params.get("token");
+      if (tokenParam && openerOnThisSite()) {
+        // This is the sign-in popup: sign in the tab that opened it, not this one.
+        window.opener.postMessage({ type: OAUTH_TOKEN_MESSAGE, token: tokenParam }, window.location.origin);
+        window.close();
+        return;
+      }
       if (tokenParam) {
         setToken(tokenParam);
         // remove token from URL
@@ -251,7 +295,17 @@ export const AppProvider = ({ children }) => {
     clearLegacyVillaStorage();
 
     try {
-      const requestBody = JSON.stringify({ configs: newConfigs });
+      // The price and guest limit are edited in the pricing form (PLAN P2-1);
+      // left out here, the server keeps its stored copies and properties.
+      const configsToSave = Object.fromEntries(
+        Object.entries(newConfigs).map(([villaId, config]) => {
+          const rest = { ...config };
+          delete rest.price;
+          delete rest.capacity;
+          return [villaId, rest];
+        }),
+      );
+      const requestBody = JSON.stringify({ configs: configsToSave });
       console.log(
         `[saveVillaConfigs] sending ${(requestBody.length / 1024 / 1024).toFixed(2)}MB`,
       );
@@ -402,10 +456,13 @@ export const AppProvider = ({ children }) => {
       const data = await response.json();
       const photosMap = {};
       const sectionsMap = {};
+      const pricingMap = {};
       for (const villaId of Object.keys(data)) {
         photosMap[villaId] = data[villaId].photos || [];
+        pricingMap[villaId] = villaPricingOf(data[villaId]);
       }
       setPropertyPhotos(photosMap);
+      setVillaProperties(pricingMap);
       for (const villaId of Object.keys(data)) {
         try {
           const secRes = await fetch(
@@ -710,50 +767,84 @@ export const AppProvider = ({ children }) => {
     setCurrentView("home");
   };
 
-  const isDateRangeAvailable = (
-    villaId,
-    checkIn,
-    checkOut,
-    excludeBookingId = null,
-  ) => {
-    if (!checkIn || !checkOut) return false;
-    const start = new Date(checkIn);
-    const end = new Date(checkOut);
-
-    if (start >= end) return false;
-
-    const dates = getDatesInRange(start, end);
-    const villaBlocks = blockedDates[villaId] || [];
-    const hasBlockedDate = dates.some((d) => villaBlocks.includes(d));
-    if (hasBlockedDate) return false;
-
-    const activeBookings = bookings.filter(
-      (b) =>
-        b.villaId === villaId &&
-        b.status === "Confirmed" &&
-        b.id !== excludeBookingId,
-    );
-
-    for (const booking of activeBookings) {
-      const bStart = new Date(booking.checkIn);
-      const bEnd = new Date(booking.checkOut);
-      if (start < bEnd && end > bStart) {
-        return false;
+  // Which nights of [from, to) can be booked at a villa, and its stay rules,
+  // from the public calendar (PLAN P1-3/P1-6). Other guests' bookings and
+  // holds count, with nothing about who made them. Signed in, the guest's own
+  // holds count as open (a new request of theirs replaces them).
+  // Never throws: { ok: true, nights, rules } or { ok: false, error }.
+  const fetchVillaCalendar = useCallback(async (villaId, from, to) => {
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/api/properties/${encodeURIComponent(villaId)}/calendar?${new URLSearchParams({ from, to })}`,
+        { headers: authToken ? { Authorization: `Bearer ${authToken}` } : {} },
+      );
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        return { ok: false, error: payload.error || "Could not load availability." };
       }
+      return { ok: true, nights: nightsFromCalendarDays(payload.days), rules: payload.stayRules || null };
+    } catch {
+      return { ok: false, error: "Could not reach the server. Please check your connection." };
     }
+  }, [authToken]);
 
-    return true;
-  };
-
-  const getDatesInRange = (startDate, endDate) => {
-    const date = new Date(startDate.getTime());
-    const dates = [];
-    while (date < endDate) {
-      dates.push(date.toISOString().split("T")[0]);
-      date.setDate(date.getDate() + 1);
+  // Whether the stay [checkIn, checkOut) can be booked at a villa, by the same
+  // rules as a booking request. { available: true|false, reason } or, when the
+  // server could not answer, { available: null, reason }.
+  const checkStayAvailability = useCallback(async (villaId, checkIn, checkOut) => {
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/api/properties/${encodeURIComponent(villaId)}/availability?${new URLSearchParams({
+          checkInDate: checkIn,
+          checkOutDate: checkOut,
+        })}`,
+        { headers: authToken ? { Authorization: `Bearer ${authToken}` } : {} },
+      );
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) return { available: null, reason: payload.error || "Could not check availability." };
+      return { available: payload.available === true, reason: payload.reason || null };
+    } catch {
+      return { available: null, reason: "Could not reach the server. Please check your connection." };
     }
-    return dates;
-  };
+  }, [authToken]);
+
+  // Saves the given pricing fields of a villa (PLAN P2-1). { ok } or
+  // { ok: false, error } with the server's message.
+  const updateVillaPricing = useCallback(async (villaId, fields) => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/properties/${encodeURIComponent(villaId)}`, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          ...(authTokenRef.current ? { Authorization: `Bearer ${authTokenRef.current}` } : {}),
+        },
+        body: JSON.stringify(fields),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) return { ok: false, error: payload.error || `Save failed (${response.status})` };
+      setVillaProperties((current) => ({ ...current, [villaId]: villaPricingOf(payload.property) }));
+      return { ok: true };
+    } catch {
+      return { ok: false, error: "Could not reach the server. Please check your connection." };
+    }
+  }, []);
+
+  // The server's price for a stay (POST /api/quotes, PLAN P2-1): { quote } or
+  // { error }. The same function prices the booking, so this is what is charged.
+  const fetchStayQuote = useCallback(async ({ villaId, checkIn, checkOut, guests }) => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/quotes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ villaId, checkInDate: checkIn, checkOutDate: checkOut, guests }),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) return { error: payload.error || "Could not price this stay." };
+      return { quote: payload.quote };
+    } catch {
+      return { error: "Could not reach the server. Please check your connection." };
+    }
+  }, []);
 
   const createBooking = async (bookingData) => {
     if (!authToken || !currentUser) return null;
@@ -797,7 +888,7 @@ export const AppProvider = ({ children }) => {
         createdAt: booking.created_at,
       };
       const updatedBookings = [nextBooking, ...bookings];
-      saveBookings(updatedBookings);
+      setBookings(updatedBookings);
       await fetchBookings(currentUser, authToken, currentUser.email);
       return nextBooking;
     } catch (error) {
@@ -806,8 +897,9 @@ export const AppProvider = ({ children }) => {
     }
   };
 
+  // Returns { ok: true } or { ok: false, error } with the server's reason.
   const cancelBooking = async (bookingId) => {
-    if (!authToken || !currentUser) return;
+    if (!authToken || !currentUser) return { ok: false, error: "Please sign in again." };
 
     try {
       const response = await fetch(
@@ -822,7 +914,7 @@ export const AppProvider = ({ children }) => {
       const payload = await response.json();
       if (!response.ok) {
         console.warn(payload.error || "Failed to cancel booking");
-        return;
+        return { ok: false, error: payload.error || "The booking could not be cancelled." };
       }
 
       const updatedBookings = bookings.map((booking) => {
@@ -831,46 +923,82 @@ export const AppProvider = ({ children }) => {
         }
         return booking;
       });
-      saveBookings(updatedBookings);
+      setBookings(updatedBookings);
       await fetchBookings(currentUser, authToken, currentUser.email);
+      return { ok: true };
     } catch (error) {
       console.error("Failed to cancel booking:", error);
+      return { ok: false, error: "The booking could not be cancelled. Please try again." };
     }
   };
 
+  // Blocks or unblocks one night. Blocks are ranges [startDate, endDate) on the
+  // server (PLAN P1-3). If the server refuses (e.g. 409: the night is booked),
+  // nothing changes here and the reason is shown: the calendar only ever shows
+  // blocks the server stored. One change at a time, so a reload started before
+  // a later change cannot arrive last and show its stale list.
   const toggleDateBlock = async (villaId, dateString) => {
-    if (currentUser && ["host", "admin"].includes(currentUser.role)) {
-      try {
-        const response = await fetch(`${API_BASE_URL}/api/blocked-dates`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${authToken}`,
-          },
-          body: JSON.stringify({ villaId, date: dateString }),
-        });
-        if (response.ok) {
-          const payload = await response.json();
-          if (payload.blockedDates) {
-            saveBlockedDates(payload.blockedDates);
-            return;
-          }
-        }
-      } catch (error) {
-        console.warn("Failed to toggle blocked date on server:", error);
-      }
+    if (!authToken || !currentUser || !["host", "admin"].includes(currentUser.role)) {
+      return;
     }
-
-    const villaBlocks = blockedDates[villaId] || [];
-    let updatedBlocks;
-    if (villaBlocks.includes(dateString)) {
-      updatedBlocks = villaBlocks.filter((d) => d !== dateString);
-    } else {
-      updatedBlocks = [...villaBlocks, dateString].sort();
+    if (blockUpdateInFlight.current) return;
+    blockUpdateInFlight.current = true;
+    try {
+      await updateDateBlock(villaId, dateString);
+    } finally {
+      blockUpdateInFlight.current = false;
     }
-    const newBlocks = { ...blockedDates, [villaId]: updatedBlocks };
-    saveBlockedDates(newBlocks);
   };
+
+  const updateDateBlock = async (villaId, dateString) => {
+    const range = { startDate: dateString, endDate: addDays(dateString, 1) };
+    const isBlocked = (blockedDates[villaId] || []).includes(dateString);
+    const blocksUrl = `${API_BASE_URL}/api/properties/${encodeURIComponent(villaId)}/blocks`;
+    setBlockedDatesError(null);
+    try {
+      const response = isBlocked
+        ? await fetch(`${blocksUrl}?${new URLSearchParams(range)}`, {
+            method: "DELETE",
+            headers: { Authorization: `Bearer ${authToken}` },
+          })
+        : await fetch(blocksUrl, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${authToken}`,
+            },
+            body: JSON.stringify(range),
+          });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(payload.error || `HTTP ${response.status}`);
+      }
+      if (payload.importedKept) {
+        setBlockedDatesError(
+          `${dateString} stays blocked: it is booked on another channel. Cancel it there; the next sync frees it here.`,
+        );
+      }
+    } catch (error) {
+      setBlockedDatesError(`Could not update ${dateString}: ${error.message}`);
+      return;
+    }
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/blocked-dates`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const payload = await response.json();
+      setBlockedDates(payload.blockedDates || {});
+      setImportedDates(payload.importedDates || {});
+    } catch (error) {
+      setBlockedDatesError(`Saved, but failed to reload blocked dates: ${error.message}`);
+    }
+  };
+
+  // After a channel calendar is added, synced or removed (HostDashboard).
+  const reloadBlockedDates = useCallback(async () => {
+    if (authToken) await fetchBlockedDates(authToken);
+  }, [authToken, fetchBlockedDates]);
 
   const fetchReviews = useCallback(async (villaId) => {
     try {
@@ -964,9 +1092,33 @@ export const AppProvider = ({ children }) => {
     }
   };
 
+  // A request to the API as the signed-in user, for the checkout (PLAN P3-3).
+  // Never throws: { ok, status, data } with status 0 when the server could not
+  // be reached.
+  const apiRequest = useCallback(
+    async (path, { method = "GET", body } = {}) => {
+      try {
+        const response = await fetch(`${API_BASE_URL}${path}`, {
+          method,
+          headers: {
+            ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+            ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+          },
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+        });
+        const data = await response.json().catch(() => ({}));
+        return { ok: response.ok, status: response.status, data: data || {} };
+      } catch {
+        return { ok: false, status: 0, data: { error: "Could not reach the server. Please check your connection." } };
+      }
+    },
+    [authToken],
+  );
+
   return (
     <AppContext.Provider
       value={{
+        apiRequest,
         currentView,
         setCurrentView,
         selectedVillaId,
@@ -978,11 +1130,16 @@ export const AppProvider = ({ children }) => {
         register,
         logout,
         bookings,
+        bookingsStatus,
+        apiBaseUrl: API_BASE_URL,
         blockedDates,
+        importedDates,
+        reloadBlockedDates,
         blockedDatesLoading,
         blockedDatesError,
         toggleDateBlock,
-        isDateRangeAvailable,
+        fetchVillaCalendar,
+        checkStayAvailability,
         createBooking,
         cancelBooking,
         reviews,
@@ -995,6 +1152,9 @@ export const AppProvider = ({ children }) => {
         villaConfigs,
         saveVillaConfigs,
         updateVillaConfig,
+        villaProperties,
+        updateVillaPricing,
+        fetchStayQuote,
         contactEmail,
         saveContactEmail,
         propertyPhotos,

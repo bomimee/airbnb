@@ -1,6 +1,7 @@
 import React, { useContext, useState, useEffect } from "react";
 import { AppContext } from "../context/AppContextStore";
 import {
+  formatUsd,
   getCoverFromPhotos,
   getGalleryFromPhotos,
   getSpaceSectionsFromPhotos,
@@ -33,6 +34,7 @@ export default function VillaDetails({ onOpenAuth }) {
     currentUser,
     bookings,
     villaConfigs,
+    villaProperties,
     propertyPhotos,
     propertySections,
     searchDates,
@@ -56,6 +58,8 @@ export default function VillaDetails({ onOpenAuth }) {
   }, [selectedVillaId, fetchReviews]);
 
   const config = villaConfigs[selectedVillaId] || villaConfigs.sunrise;
+  // The price and guest limit bookings use (properties, PLAN P2-1).
+  const pricing = villaProperties[selectedVillaId] || null;
   if (!config) {
     return (
       <div
@@ -253,7 +257,7 @@ export default function VillaDetails({ onOpenAuth }) {
           <div className="villa-detail-stats">
             <div>
               <span>Capacity</span>
-              <strong>{config.capacity} Guests</strong>
+              <strong>{pricing ? `${pricing.capacity} Guests` : "–"}</strong>
             </div>
             <div>
               <span>Beds</span>
@@ -271,7 +275,7 @@ export default function VillaDetails({ onOpenAuth }) {
             <div>
               <span className="villa-price-label">Rate per night</span>
               <div className="villa-price-row">
-                <span className="villa-price-value">${config.price}</span>
+                <span className="villa-price-value">{pricing ? formatUsd(pricing.pricePerNight) : "–"}</span>
                 <span className="villa-price-unit">/ night</span>
               </div>
             </div>

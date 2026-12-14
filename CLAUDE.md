@@ -3,7 +3,7 @@
 발리에서 실제 운영 중인 빌라의 직접 예약 사이트. 게스트의 돈과 숙박 일정이 걸려 있으므로 **중복 예약 0건, 청구·환불 금액 정확**이 다른 모든 것보다 우선한다.
 
 - 프론트: React 19 + Vite ([src/](src/)), 상태는 [src/context/AppContext.jsx](src/context/AppContext.jsx)
-- API: Express 단일 파일 [server.js](server.js), 쿼리는 [db.js](db.js), PostgreSQL(Neon). 결제는 **PayPal을 먼저 붙이고(PLAN P3-3) Xendit을 나중에 추가**한다(P3-5). Stripe는 쓰지 않기로 해 코드를 제거했다(P0-5). 그 전까지 결제사가 연결되어 있지 않아 예약이 확정되지 않는다
+- API: Express 단일 파일 [server.js](server.js), 쿼리는 [db.js](db.js), PostgreSQL(Neon). 결제는 **PayPal을 먼저 붙이고(PLAN P3-3) Xendit을 나중에 추가**한다(P3-5). Stripe는 쓰지 않기로 해 코드를 제거했다(P0-5). P3-3(2026-12-11)부터 PayPal 결제로 예약이 확정된다. 결제된 예약의 취소 환불은 P3-2 전까지 막혀 있다
 - 작업 목록과 현재 결함: **[docs/PLAN.md](docs/PLAN.md)** ← 먼저 읽는다
 
 ## 작업 루프
@@ -14,7 +14,7 @@
 4. `npm run verify`가 통과할 때까지 반복한다.
 5. 끝난 작업의 테스트에서 `todo` 옵션을 지우고, PLAN 체크박스와 진행 로그를 갱신한다.
 6. PLAN에 "리뷰 필수"라고 적힌 작업과 예약·결제·환불 로직을 건드린 변경은 `booking-reviewer` 서브에이전트에게 리뷰를 맡기고 지적을 반영한다.
-7. 커밋은 사용자가 요청할 때만. 작업 하나에 커밋 하나, 메시지에 작업 ID를 넣는다.
+7. 작업이 끝나면(verify 통과, 리뷰 반영, PLAN 갱신) 그 작업을 바로 커밋한다(2026-12-10 소유자 지시). 작업 하나에 커밋 하나, 메시지에 작업 ID를 넣는다. 이 작업에서 바꾼 파일만 넣고, 푸시는 사용자가 요청할 때만 한다. 방법과 `/loop /next-task` 자동 진행의 중단 조건은 [.claude/commands/next-task.md](.claude/commands/next-task.md).
 
 🔶 표시 항목은 소유자 결정 사항이다. 추측으로 확정하지 말고 PLAN의 "기본 가정"대로 설정값으로 구현한 뒤, 결정이 필요하다는 사실을 보고에 적는다.
 
@@ -25,16 +25,17 @@
 | `npm run verify` | **완료 판정.** lint 래칫 → 빌드 → API 테스트. 이게 통과해야 작업이 끝난 것 |
 | `npm test` | 테스트만. 일부만: `npm test -- --test-name-pattern="refund"` |
 | `npm run dev:local` | 로컬 임베디드 DB로 API 서버 실행(4000). 계정 `host@local.test` / `guest@local.test`, 비밀번호 `localdev123` |
+| `npm run dev:local:paypal` | 위와 같지만 `.env`의 PayPal **sandbox** 키를 싣는다(수동 결제 확인용). 기본 `dev:local`은 결제 키를 모두 비운다. `PAYPAL_ENV`가 sandbox가 아니면 시작하지 않는다 |
 | `npm run dev` | 프론트(5173). UI 확인은 `dev:local`과 함께 띄워서 한다 |
 | `npm run lint` | 전체 ESLint 출력(기존 오류 포함) |
+| `npm run migrate` | `.env`의 DB에 [sql/migrations/](sql/migrations/)를 적용(`-- --status`는 조회만). **소유자가 배포 때 실행한다.** 에이전트는 실행하지 않는다(가드가 막는다). 서버는 적용 안 된 마이그레이션이 있으면 부팅을 거부한다 |
 
-테스트는 [tests/helpers/testEnv.js](tests/helpers/testEnv.js)가 파일마다 임시 PostgreSQL을 띄우고 실제 Express 앱을 붙인다. 결제사 호출은 꺼져 있다. 시간대는 발리(`Asia/Makassar`)로 고정된다.
+테스트는 [tests/helpers/testEnv.js](tests/helpers/testEnv.js)가 파일마다 임시 PostgreSQL을 띄우고 마이그레이션을 적용한 뒤 실제 Express 앱을 붙인다. 결제사 호출은 꺼져 있다. 시간대는 발리(`Asia/Makassar`)로 고정된다.
 
 ## 절대 규칙
 
-- **`.env`의 데이터베이스에 접속하지 않는다.** 운영 DB일 수 있고, `server.js`는 부팅할 때 스키마를 바꾼다. `npm run server`/`node server.js` 대신 `npm run dev:local`을 쓴다. `.env`는 읽지도 고치지도 않는다. 새 환경변수는 `.env.example`에 추가하고 사용자에게 알린다.
-- [sql/airbnb_like_schema.sql](sql/airbnb_like_schema.sql)은 `DROP TABLE`로 시작한다. 실행 금지.
-- 스키마 변경은 전진 전용이다. 기존 예약·결제 행을 지우거나 의미를 바꾸는 변경은 사용자 승인 없이 하지 않는다.
+- **`.env`의 데이터베이스에 접속하지 않는다.** 운영 DB일 수 있고, `server.js`는 부팅할 때 데이터를 쓰며(예약 완료 처리 등) `npm run migrate`는 스키마를 바꾼다. `npm run server`/`node server.js`/`npm run migrate` 대신 `npm run dev:local`(로컬 DB, 마이그레이션 자동 적용)과 `npm test`를 쓴다. `.env`는 읽지도 고치지도 않는다. 새 환경변수는 `.env.example`에 추가하고 사용자에게 알린다.
+- 스키마 변경은 전진 전용이다. [sql/migrations/](sql/migrations/)에 다음 번호의 새 파일(`NNN_설명.sql`)로만 하고, 적용된 파일은 고치지 않는다(체크섬이 달라지면 서버가 부팅을 거부한다). `DROP TABLE/COLUMN`, `TRUNCATE`, `DELETE`와 `BEGIN/COMMIT`은 넣지 않는다(테스트가 막는다). 기존 예약·결제 행을 지우거나 의미를 바꾸는 변경은 사용자 승인 없이 하지 않는다. git 기록에 남은 옛 `sql/airbnb_like_schema.sql`은 `DROP TABLE`로 시작하니 되살려 실행하지 않는다.
 - 실제 결제사(PayPal live, Xendit) 키로 결제·환불을 호출하는 코드를 테스트나 스크립트에서 실행하지 않는다.
 - 위 규칙 일부는 [scripts/harness/guard.mjs](scripts/harness/guard.mjs) 훅이 차단한다. 차단되면 우회하지 말고 메시지가 안내하는 방법을 쓴다.
 

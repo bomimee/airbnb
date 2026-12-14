@@ -6,7 +6,7 @@ let env;
 before(async () => {
   env = await startTestEnv();
 });
-after(() => env.stop());
+after(() => env?.stop());
 
 test("health endpoint responds", async () => {
   const res = await env.api("/api/health");
@@ -39,7 +39,9 @@ test("host-only endpoints reject anonymous and guest callers", async () => {
   const villaId = await env.seedVilla();
   const cases = [
     ["/api/bookings", "GET", undefined],
-    ["/api/blocked-dates", "POST", { villaId, date: "2031-01-01" }],
+    ["/api/blocked-dates", "GET", undefined],
+    [`/api/properties/${villaId}/blocks`, "POST", { startDate: "2031-01-01", endDate: "2031-01-02" }],
+    [`/api/properties/${villaId}/blocks?startDate=2031-01-01&endDate=2031-01-02`, "DELETE", undefined],
     [`/api/properties/${villaId}/pricing`, "POST", { startDate: "2031-01-01", endDate: "2031-01-05", pricePerNight: 200 }],
     ["/api/villa-configs", "PUT", { configs: {} }],
   ];

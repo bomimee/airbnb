@@ -9,10 +9,12 @@
     "lint": "eslint .",
     "preview": "vite preview",
     "server": "node server.js",
+    "migrate": "node scripts/migrate.mjs",
     "test": "node scripts/harness/run-tests.mjs",
     "lint:ratchet": "node scripts/harness/lint-ratchet.mjs",
     "verify": "node scripts/harness/verify.mjs",
-    "dev:local": "node scripts/harness/dev-local.mjs"
+    "dev:local": "node scripts/harness/dev-local.mjs",
+    "dev:local:paypal": "node scripts/harness/dev-local.mjs --paypal-sandbox"
   },
   "dependencies": {
     "bcrypt": "^5.1.1",
@@ -23,7 +25,8 @@
     "lucide-react": "^1.21.0",
     "pg": "^8.11.2",
     "react": "^19.2.6",
-    "react-dom": "^19.2.6"
+    "react-dom": "^19.2.6",
+    "zod": "^4.4.3"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

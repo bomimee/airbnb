@@ -10,7 +10,7 @@ before(async () => {
   guest = await env.createUser();
   host = await env.createUser({ role: "host" });
 });
-after(() => env.stop());
+after(() => env?.stop());
 
 const addRule = (villaId, startDate, endDate, pricePerNight, label = "Peak") =>
   env.api(`/api/properties/${villaId}/pricing`, {
@@ -34,11 +34,9 @@ test("overlapping seasonal rules are rejected", async () => {
   assert.equal((await addRule(villaId, "2031-08-15", "2031-09-10", 280)).status, 409);
 });
 
-// ───────────── Known gaps. Remove `todo` when the PLAN task is done. ─────────────
-
-test("seasonal price applies to exactly the nights inside the rule", { todo: "PLAN P1-1" }, async () => {
-  // Rule covers the 2nd night only. Correct: 100 + 300 = 400 accommodation.
-  // The current code keys nights by UTC date, so east of UTC it shifts a day.
+test("seasonal price applies to exactly the nights inside the rule", async () => {
+  // Rule covers the 2nd night only: 100 + 300 = 400 accommodation. Nights used
+  // to be keyed by the UTC date of local midnight, a day early east of UTC.
   const villaId = await env.seedVilla({ price: 100 });
   const checkIn = daysFromNow(200);
   const secondNight = daysFromNow(201);
@@ -52,6 +50,31 @@ test("seasonal price applies to exactly the nights inside the rule", { todo: "PL
   assert.equal(res.json.priceBreakdown.nightlyTotal, 400);
 });
 
+test("a rule prices both of its end dates and no night after them", async () => {
+  // The rule covers d211..d212, both ends inclusive.
+  const villaId = await env.seedVilla({ price: 100 });
+  await addRule(villaId, daysFromNow(211), daysFromNow(212), 300);
+
+  // Nights d210, d211, d212 (checkout d213).
+  const inside = await env.api("/api/bookings", {
+    token: guest.token,
+    body: { villaId, checkInDate: daysFromNow(210), checkOutDate: daysFromNow(213), guests: 2 },
+  });
+  assert.equal(inside.status, 201);
+  assert.equal(inside.json.priceBreakdown.nights, 3);
+  assert.equal(inside.json.priceBreakdown.nightlyTotal, 100 + 300 + 300);
+
+  // Nights d213, d214: the rule ended on d212.
+  const after = await env.api("/api/bookings", {
+    token: guest.token,
+    body: { villaId, checkInDate: daysFromNow(213), checkOutDate: daysFromNow(215), guests: 2 },
+  });
+  assert.equal(after.status, 201);
+  assert.equal(after.json.priceBreakdown.nightlyTotal, 100 + 100);
+});
+
+// ───────────── Known gaps. Remove `todo` when the PLAN task is done. ─────────────
+
 test("a rule ending the day after another one ends is not an overlap, same-day is", { todo: "PLAN P2-2" }, async () => {
   // Rules are inclusive on both ends: 08-01..08-10 and 08-10..08-20 share the 10th.
   const villaId = await env.seedVilla();
@@ -60,9 +83,9 @@ test("a rule ending the day after another one ends is not an overlap, same-day i
   assert.equal((await addRule(villaId, "2032-08-11", "2032-08-20", 280)).status, 201);
 });
 
-test("base price edited by the host is the price guests are charged", { todo: "PLAN P2-1" }, async () => {
-  // Today the UI reads villa_configs.price while the server charges
-  // properties.price_per_night, which is copied once and never updated.
+test("base price edited by the host is the price guests are charged", async () => {
+  // The server charges properties.price_per_night. Before P2-1 a price edited
+  // in villa_configs was copied there once and never again (#11).
   const villaId = await env.seedVilla({ price: 100 });
   const save = await env.api("/api/villa-configs", {
     method: "PUT",

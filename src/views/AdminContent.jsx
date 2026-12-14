@@ -1,5 +1,6 @@
 import React, { useContext, useState, useEffect, useRef, useCallback } from "react";
 import { AppContext } from "../context/AppContextStore";
+import VillaPricingForm from "../components/VillaPricingForm";
 import {
   getCoverFromPhotos,
   getGalleryFromPhotos,
@@ -14,7 +15,6 @@ import {
   FileText,
   Tag,
   MapPin,
-  Users,
   Bed,
   Bath,
   CheckCircle,
@@ -27,6 +27,13 @@ import {
   Lock,
   Unlock,
 } from "lucide-react";
+import {
+  dayOfMonth,
+  firstOfMonth,
+  monthGrid,
+  monthParts,
+  todayInVillaTz,
+} from "../../lib/dates.js";
 
 const VILLA_IDS = ["sunrise", "sunset"];
 const VILLA_LABELS = { sunrise: "Sunrise Villa", sunset: "Sunset Villa" };
@@ -48,6 +55,7 @@ const SPACE_OPTIONS = [
 export default function AdminContent() {
   const {
     villaConfigs,
+    villaProperties,
     updateVillaConfig,
     contactEmail,
     saveContactEmail,
@@ -62,6 +70,8 @@ export default function AdminContent() {
     createPropertySection,
     removePropertySection,
     blockedDates,
+    importedDates,
+    blockedDatesError,
     toggleDateBlock,
     datePricing,
     fetchDatePricing,
@@ -84,7 +94,8 @@ export default function AdminContent() {
   const galleryInputRef = useRef(null);
   const spaceInputRefs = useRef({});
 
-  const [calendarDate, setCalendarDate] = useState(new Date());
+  // First day of the month on display (YYYY-MM-DD), starting at the villa's month.
+  const [calendarMonth, setCalendarMonth] = useState(() => firstOfMonth(todayInVillaTz()));
   const [calendarMode, setCalendarMode] = useState("block");
   const [pricingRange, setPricingRange] = useState({ start: null, end: null });
   const [pricingDraft, setPricingDraft] = useState({ price: "", label: "" });
@@ -524,20 +535,37 @@ export default function AdminContent() {
           </div>
         )}
 
+        {calendarMode === "block" && blockedDatesError && (
+          <div
+            role="alert"
+            style={{
+              marginBottom: "16px",
+              padding: "10px 14px",
+              borderRadius: "10px",
+              backgroundColor: "rgba(231, 111, 81, 0.12)",
+              color: "var(--accent)",
+              fontSize: "13px",
+              border: "1px solid rgba(231, 111, 81, 0.2)",
+            }}
+          >
+            {blockedDatesError}
+          </div>
+        )}
+
         {/* Month Navigation */}
         <div className="flex align-center justify-between" style={{ marginBottom: "16px" }}>
           <button
-            onClick={() => setCalendarDate(new Date(calendarDate.getFullYear(), calendarDate.getMonth() - 1, 1))}
+            onClick={() => setCalendarMonth(firstOfMonth(calendarMonth, -1))}
             className="btn btn-secondary"
             style={{ padding: "4px 8px", borderRadius: "6px" }}
           >
             &larr;
           </button>
           <strong style={{ fontSize: "14.5px" }}>
-            {calendarDate.getFullYear()}년 {calendarDate.getMonth() + 1}월
+            {monthParts(calendarMonth).year}년 {monthParts(calendarMonth).month}월
           </strong>
           <button
-            onClick={() => setCalendarDate(new Date(calendarDate.getFullYear(), calendarDate.getMonth() + 1, 1))}
+            onClick={() => setCalendarMonth(firstOfMonth(calendarMonth, 1))}
             className="btn btn-secondary"
             style={{ padding: "4px 8px", borderRadius: "6px" }}
           >
@@ -565,45 +593,29 @@ export default function AdminContent() {
 
         {/* Days Grid */}
         {(() => {
-          const year = calendarDate.getFullYear();
-          const month = calendarDate.getMonth();
-          const firstDayIndex = new Date(year, month, 1).getDay();
-          const totalDays = new Date(year, month + 1, 0).getDate();
-          const prevMonthDays = new Date(year, month, 0).getDate();
-          const days = [];
-          for (let i = firstDayIndex - 1; i >= 0; i--) {
-            days.push({ date: new Date(year, month - 1, prevMonthDays - i), isCurrentMonth: false });
-          }
-          for (let i = 1; i <= totalDays; i++) {
-            days.push({ date: new Date(year, month, i), isCurrentMonth: true });
-          }
-          const remainingDays = 42 - days.length;
-          for (let i = 1; i <= remainingDays; i++) {
-            days.push({ date: new Date(year, month + 1, i), isCurrentMonth: false });
-          }
-
+          // Days are YYYY-MM-DD strings, which compare in date order.
+          const days = monthGrid(calendarMonth);
           const villaBlocks = blockedDates[activeVilla] || [];
+          // Nights booked on other channels (PLAN P1-7): not unblockable here.
+          const villaImported = importedDates[activeVilla] || {};
           const villaPricing = datePricing[activeVilla] || [];
-          const today = new Date();
-          today.setHours(0, 0, 0, 0);
+          const today = todayInVillaTz();
 
-          const isDateBlocked = (d) => villaBlocks.includes(d.toISOString().split("T")[0]);
-          const getPricingForDate = (d) => {
-            const ds = d.toISOString().split("T")[0];
-            return villaPricing.find((p) => ds >= p.start_date && ds <= p.end_date);
-          };
-          const isInRange = (d) => {
+          const isDateBlocked = (ds) => villaBlocks.includes(ds);
+          const getPricingForDate = (ds) =>
+            villaPricing.find((p) => ds >= p.start_date && ds <= p.end_date);
+          const isInRange = (ds) => {
             if (!pricingRange.start || !pricingRange.end) return false;
-            const ds = d.toISOString().split("T")[0];
             return ds >= pricingRange.start && ds <= pricingRange.end;
           };
-          const isSelectedStart = (d) => pricingRange.start === d.toISOString().split("T")[0];
+          const isSelectedStart = (ds) => pricingRange.start === ds;
 
           const handleDayClick = (day) => {
-            const ds = day.date.toISOString().split("T")[0];
-            if (day.date < today) return;
+            const ds = day.date;
+            if (ds < today) return;
 
             if (calendarMode === "block") {
+              if (villaImported[ds] && !isDateBlocked(ds)) return;
               toggleDateBlock(activeVilla, ds);
             } else {
               if (!pricingRange.start || (pricingRange.start && pricingRange.end)) {
@@ -620,8 +632,9 @@ export default function AdminContent() {
 
           return (
             <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: "4px", textAlign: "center" }}>
-              {days.map((day, idx) => {
+              {days.map((day) => {
                 const blocked = isDateBlocked(day.date);
+                const channel = villaImported[day.date];
                 const pricing = getPricingForDate(day.date);
                 const inRange = isInRange(day.date);
                 const selStart = isSelectedStart(day.date);
@@ -636,6 +649,9 @@ export default function AdminContent() {
                 } else if (blocked) {
                   bg = "var(--primary)";
                   color = "#fff";
+                } else if (channel) {
+                  bg = "rgba(37, 99, 235, 0.08)";
+                  color = "#1D4ED8";
                 } else if (selStart) {
                   bg = "var(--secondary)";
                   color = "#fff";
@@ -651,9 +667,10 @@ export default function AdminContent() {
 
                 return (
                   <button
-                    key={idx}
+                    key={day.date}
                     onClick={() => handleDayClick(day)}
                     disabled={past}
+                    title={channel ? `Booked on ${channel} (imported; cancel it on that channel)` : undefined}
                     style={{
                       height: "44px",
                       display: "flex",
@@ -662,7 +679,11 @@ export default function AdminContent() {
                       justifyContent: "center",
                       backgroundColor: bg,
                       color: color,
-                      border: selStart ? "2px solid var(--secondary)" : "1px solid transparent",
+                      border: selStart
+                        ? "2px solid var(--secondary)"
+                        : channel && !blocked && day.isCurrentMonth
+                          ? "1px dashed #2563EB"
+                          : "1px solid transparent",
                       borderRadius: "var(--border-radius-sm)",
                       fontSize: "13px",
                       fontWeight,
@@ -671,7 +692,7 @@ export default function AdminContent() {
                       position: "relative",
                     }}
                   >
-                    <span>{day.date.getDate()}</span>
+                    <span>{dayOfMonth(day.date)}</span>
                     {pricing && day.isCurrentMonth && !blocked && (
                       <span style={{ fontSize: "9px", lineHeight: 1, marginTop: "1px" }}>
                         ${pricing.price_per_night}
@@ -888,22 +909,12 @@ export default function AdminContent() {
               />
             </div>
 
-            <div className="form-group">
-              <label
-                style={{ display: "flex", alignItems: "center", gap: "6px" }}
-              >
-                <DollarSign size={14} /> 1박 요금 (USD)
-              </label>
-              <input
-                type="number"
-                className="form-control"
-                min="1"
-                value={config.price}
-                onChange={(e) =>
-                  handleFieldChange("price", parseInt(e.target.value) || 0)
-                }
-              />
-            </div>
+            {/* Prices and the guest limit live in properties (PLAN P2-1) and
+                are saved on their own, not with the rest of this form. */}
+            <VillaPricingForm
+              key={`${activeVilla}|${villaProperties[activeVilla] ? "loaded" : "loading"}`}
+              villaId={activeVilla}
+            />
 
             <div className="form-group">
               <label
@@ -922,27 +933,10 @@ export default function AdminContent() {
             <div
               style={{
                 display: "grid",
-                gridTemplateColumns: "1fr 1fr 1fr",
+                gridTemplateColumns: "1fr 1fr",
                 gap: "12px",
               }}
             >
-              <div className="form-group" style={{ marginBottom: 0 }}>
-                <label
-                  style={{ display: "flex", alignItems: "center", gap: "4px" }}
-                >
-                  <Users size={13} /> 최대 인원
-                </label>
-                <input
-                  type="number"
-                  className="form-control"
-                  min="1"
-                  max="20"
-                  value={config.capacity}
-                  onChange={(e) =>
-                    handleFieldChange("capacity", parseInt(e.target.value) || 1)
-                  }
-                />
-              </div>
               <div className="form-group" style={{ marginBottom: 0 }}>
                 <label
                   style={{ display: "flex", alignItems: "center", gap: "4px" }}

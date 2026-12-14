@@ -1,5 +1,6 @@
-// Test environment: a throwaway embedded PostgreSQL + the real Express app on an
-// ephemeral port. Nothing here ever touches the database in `.env`.
+// Test environment: a throwaway embedded PostgreSQL with sql/migrations applied
+// + the real Express app on an ephemeral port. Nothing here ever touches the
+// database in `.env`.
 //
 // Usage (one env per test file):
 //   const env = await startTestEnv();
@@ -13,6 +14,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import EmbeddedPostgres from "embedded-postgres";
 import pkg from "pg";
+import { addDays, todayInVillaTz } from "../../lib/dates.js";
+import { PAYMENT_KEY_NAMES } from "../../lib/payments/config.js";
 
 const getFreePort = () =>
   new Promise((resolve, reject) => {
@@ -32,7 +35,10 @@ export const startTestEnv = async () => {
     user: "postgres",
     password: "postgres",
     port,
-    persistent: false,
+    // stop() below deletes the data directory itself. With persistent: false the
+    // library deletes it right after taskkill on Windows, while child processes
+    // may still hold files: EBUSY then failed the whole test file (PLAN #48).
+    persistent: true,
     // PostgreSQL 18 starts io_worker child processes that can outlive stop() on
     // Windows and keep the test runner's pipes open. Synchronous I/O avoids them.
     postgresFlags: ["-c", "io_method=sync"],
@@ -51,15 +57,18 @@ export const startTestEnv = async () => {
   process.env.JWT_SECRET = "test-only-secret";
   process.env.GOOGLE_CLIENT_ID = "";
   process.env.GOOGLE_CLIENT_SECRET = "";
+  // The test client is a proxy on loopback: each test user signs up from its
+  // own X-Forwarded-For address, so the per-address sign-up limit (P1-8)
+  // applies per user, as for real guests.
+  process.env.TRUST_PROXY = "loopback";
   // Payment providers stay off: tests never call the network (fake adapters only).
-  for (const key of ["PAYPAL_CLIENT_ID", "PAYPAL_CLIENT_SECRET", "PAYPAL_WEBHOOK_ID", "XENDIT_SECRET_KEY", "XENDIT_WEBHOOK_TOKEN"]) {
+  for (const key of PAYMENT_KEY_NAMES) {
     process.env[key] = "";
   }
 
   const db = await import("../../db.js");
   const { app } = await import("../../server.js");
-  await db.createTables();
-  await db.createPropertyTables();
+  await db.migrateSchema({ log: () => {} });
 
   const server = app.listen(0, "127.0.0.1");
   await new Promise((resolve) => server.once("listening", resolve));
@@ -68,12 +77,13 @@ export const startTestEnv = async () => {
   // Separate pool for seeding/inspecting rows directly.
   const pool = new pkg.Pool({ connectionString: databaseUrl });
 
-  const api = async (urlPath, { method, token, body } = {}) => {
+  const api = async (urlPath, { method, token, body, headers = {} } = {}) => {
     const response = await fetch(`${baseUrl}${urlPath}`, {
       method: method || (body ? "POST" : "GET"),
       headers: {
         ...(body ? { "Content-Type": "application/json" } : {}),
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...headers,
       },
       body: body ? JSON.stringify(body) : undefined,
     });
@@ -84,13 +94,22 @@ export const startTestEnv = async () => {
     } catch {
       /* non-JSON body */
     }
-    return { status: response.status, json, text };
+    return { status: response.status, headers: response.headers, json, text };
   };
 
+  let addressCounter = 0;
+  // A new address (198.18.0.0/15, set aside for tests) for each caller.
+  const newClientAddress = () => {
+    addressCounter += 1;
+    return `198.18.${Math.floor(addressCounter / 250)}.${(addressCounter % 250) + 1}`;
+  };
   const createUser = async ({ role = "guest", name = "Test User" } = {}) => {
     const email = `${role}-${randomUUID()}@example.test`;
     const password = "correct-horse-battery";
-    const res = await api("/api/auth/register", { body: { name, email, password } });
+    const res = await api("/api/auth/register", {
+      body: { name, email, password },
+      headers: { "X-Forwarded-For": newClientAddress() },
+    });
     if (res.status !== 200) throw new Error(`register failed: ${res.status} ${res.text}`);
     const { user } = res.json;
     if (role !== "guest") {
@@ -134,20 +153,28 @@ export const startTestEnv = async () => {
     return Number(result.rows[0].id);
   };
 
+  // An extra empty database on the same server, for tests that need their own
+  // schema (e.g. migrations). Returns its connection string.
+  const createDatabase = async () => {
+    const name = `scratch_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    await pool.query(`CREATE DATABASE ${name}`);
+    return databaseUrl.replace(/\/sentilow_test$/, `/${name}`);
+  };
+
   const stop = async () => {
     await new Promise((resolve) => server.close(resolve));
     await pool.end();
     await db.closePool();
     await postgres.stop();
-    await rm(dataDir, { recursive: true, force: true }).catch(() => {});
+    // Retried while Windows releases the files; a temp directory left behind
+    // must not fail the run.
+    await rm(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(() => {});
   };
 
-  return { api, pool, baseUrl, createUser, seedVilla, seedBooking, stop };
+  return { api, pool, baseUrl, databaseUrl, createDatabase, createUser, newClientAddress, seedVilla, seedBooking, stop };
 };
 
-// YYYY-MM-DD for "today + n days", computed in UTC to stay timezone-neutral.
-export const daysFromNow = (n) => {
-  const d = new Date();
-  d.setUTCDate(d.getUTCDate() + n);
-  return d.toISOString().slice(0, 10);
-};
+// YYYY-MM-DD for "today + n days", where today is the villa's date (Bali), the
+// same "today" the server uses. The UTC date is a day behind it from 00:00 to
+// 08:00 Bali time, which would shift boundary tests (e.g. "7 days before").
+export const daysFromNow = (n) => addDays(todayInVillaTz(), n);

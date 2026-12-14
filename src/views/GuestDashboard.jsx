@@ -16,6 +16,7 @@ export default function GuestDashboard() {
   const {
     currentUser,
     bookings,
+    bookingsStatus,
     cancelBooking,
     setSelectedVillaId,
     setCurrentView,
@@ -68,11 +69,14 @@ export default function GuestDashboard() {
     setCancellingId(bookingId);
   };
 
-  const confirmCancel = () => {
-    cancelBooking(cancellingId);
+  // Shows what the server answered: a paid booking may have to be cancelled
+  // by the host (P3-3).
+  const confirmCancel = async () => {
+    const id = cancellingId;
     setCancellingId(null);
-    setSuccessMsg("Your reservation has been successfully cancelled.");
-    setTimeout(() => setSuccessMsg(""), 4000);
+    const result = await cancelBooking(id);
+    setSuccessMsg(result?.ok ? "Your reservation has been successfully cancelled." : result?.error || "The booking could not be cancelled.");
+    setTimeout(() => setSuccessMsg(""), result?.ok ? 4000 : 8000);
   };
 
   return (
@@ -256,7 +260,11 @@ export default function GuestDashboard() {
                 }}
               >
                 <p style={{ marginBottom: "16px" }}>
-                  You don't have any bookings yet.
+                  {bookingsStatus === "error"
+                    ? "We couldn't load your bookings. Please refresh the page."
+                    : bookingsStatus === "ready"
+                      ? "You don't have any bookings yet."
+                      : "Loading your bookings..."}
                 </p>
               </div>
             ) : (

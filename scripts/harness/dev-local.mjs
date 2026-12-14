@@ -5,13 +5,36 @@
 // Seeds on first run:  host@local.test / guest@local.test  (password: localdev123)
 // and the two villas the frontend expects (sunrise, sunset).
 // Reset everything by deleting the .test-tools/dev-db folder.
+//
+// Payment keys in .env are blanked (#31), so this server holds no payment
+// credentials. `npm run dev:local:paypal` keeps the PayPal keys, and only when
+// PAYPAL_ENV=sandbox; live PayPal keys stop it from starting.
 import { existsSync } from "node:fs";
 import path from "node:path";
+import dotenv from "dotenv";
 import EmbeddedPostgres from "embedded-postgres";
 import bcrypt from "bcrypt";
 import pkg from "pg";
+import { devLocalPaymentEnv } from "../../lib/payments/config.js";
 
 const PG_PORT = Number(process.env.DEV_PG_PORT || 54329);
+
+// Set before .env is read: dotenv never overrides a variable that exists, so
+// the database in .env is never used here.
+process.env.DATABASE_URL = `postgresql://postgres:postgres@127.0.0.1:${PG_PORT}/sentilow_dev`;
+// Local tokens are signed with a local secret, never the one in .env.
+process.env.JWT_SECRET ||= "local-dev-secret";
+dotenv.config();
+try {
+  const payment = devLocalPaymentEnv(process.env, { paypalSandbox: process.argv.includes("--paypal-sandbox") });
+  // Blank, not deleted: db.js and server.js call dotenv.config() again.
+  Object.assign(process.env, payment.overrides);
+  console.log(`[dev-local] ${payment.notice}`);
+} catch (error) {
+  console.error(`[dev-local] ${error.message}`);
+  process.exit(1);
+}
+
 const dataDir = path.resolve(".test-tools", "dev-db");
 const postgres = new EmbeddedPostgres({
   databaseDir: dataDir,
@@ -29,12 +52,8 @@ if (firstRun) await postgres.initialise();
 await postgres.start();
 if (firstRun) await postgres.createDatabase("sentilow_dev");
 
-process.env.DATABASE_URL = `postgresql://postgres:postgres@127.0.0.1:${PG_PORT}/sentilow_dev`;
-process.env.JWT_SECRET ||= "local-dev-secret";
-
 const db = await import("../../db.js");
-await db.createTables();
-await db.createPropertyTables();
+await db.migrateSchema(); // local embedded DB only; same runner as `npm run migrate`
 
 const pool = new pkg.Pool({ connectionString: process.env.DATABASE_URL });
 const users = await pool.query("SELECT COUNT(*)::int AS n FROM users");

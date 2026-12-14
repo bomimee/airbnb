@@ -1,6 +1,7 @@
-import React, { useContext, useState } from "react";
+import { useCallback, useContext, useEffect, useState } from "react";
 import { AppContext } from "../context/AppContextStore";
-import { getCoverFromPhotos } from "../utils/villaHelpers";
+import { formatUsd, getCoverFromPhotos } from "../utils/villaHelpers";
+import { isDateString, todayInVillaTz } from "../../lib/dates.js";
 import {
   Calendar,
   Users,
@@ -18,19 +19,38 @@ export default function Home({ onOpenAuth }) {
   const {
     setCurrentView,
     setSelectedVillaId,
-    isDateRangeAvailable,
+    checkStayAvailability,
     villaConfigs,
+    villaProperties,
     reviews,
     propertyPhotos,
     searchDates,
     setSearchDates,
   } = useContext(AppContext);
 
+  // Guest limits and prices come from properties (PLAN P2-1), what bookings
+  // are checked against and charged. Unknown until loaded.
+  const capacityOf = (villaId) => villaProperties[villaId]?.capacity ?? null;
+  const largestCapacity = Math.max(0, ...VILLA_IDS.map((id) => capacityOf(id) ?? 0));
+
   // Search Widget State
   const [checkIn, setCheckIn] = useState(searchDates.checkIn || "");
   const [checkOut, setCheckOut] = useState(searchDates.checkOut || "");
   const [guests, setGuests] = useState(searchDates.guests || 2);
   const [searchError, setSearchError] = useState("");
+  const [searching, setSearching] = useState(false);
+  // The server's answer for each villa about the searched stay (PLAN P1-6):
+  // { key: "checkIn|checkOut", byVilla: { sunrise: { available, reason } } }.
+  // available is null when the server could not be asked.
+  const [availability, setAvailability] = useState({ key: "", byVilla: {} });
+
+  const askVillas = useCallback(
+    async (inDate, outDate) => {
+      const answers = await Promise.all(VILLA_IDS.map((id) => checkStayAvailability(id, inDate, outDate)));
+      return Object.fromEntries(VILLA_IDS.map((id, i) => [id, answers[i]]));
+    },
+    [checkStayAvailability],
+  );
 
   const handleExploreVilla = (villaId) => {
     setSelectedVillaId(villaId);
@@ -42,37 +62,46 @@ export default function Home({ onOpenAuth }) {
     setCurrentView(`booking-${villaId}`);
   };
 
-  const handleSearchAvailability = (e) => {
+  const handleSearchAvailability = async (e) => {
     e.preventDefault();
     setSearchError("");
 
-    if (!checkIn || !checkOut) {
+    if (!isDateString(checkIn) || !isDateString(checkOut)) {
       setSearchError("Please select both Check-In and Check-Out dates.");
       return;
     }
 
-    const start = new Date(checkIn);
-    const end = new Date(checkOut);
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
-    if (start < today) {
+    // YYYY-MM-DD strings compare in date order. "Today" is the villa's date.
+    if (checkIn < todayInVillaTz()) {
       setSearchError("Check-in date cannot be in the past.");
       return;
     }
 
-    if (start >= end) {
+    if (checkIn >= checkOut) {
       setSearchError("Check-out date must be after check-in.");
       return;
     }
 
-    // Check which villas are available
-    const sunriseAvail = isDateRangeAvailable("sunrise", checkIn, checkOut);
-    const sunsetAvail = isDateRangeAvailable("sunset", checkIn, checkOut);
+    // Ask the server which villas take this stay: the same rules and taken
+    // nights as a booking request.
+    setSearching(true);
+    const byVilla = await askVillas(checkIn, checkOut);
+    setSearching(false);
+    setAvailability({ key: `${checkIn}|${checkOut}`, byVilla });
+    const answers = Object.values(byVilla);
+    const fitsGroup = (villaId) => capacityOf(villaId) === null || guests <= capacityOf(villaId);
 
-    if (!sunriseAvail && !sunsetAvail) {
+    if (!VILLA_IDS.some(fitsGroup)) {
+      setSearchError(`Our villas sleep up to ${largestCapacity} guests. Please choose fewer guests.`);
+      setSearchDates({ checkIn: "", checkOut: "", guests });
+    } else if (answers.every((answer) => answer.available === null)) {
+      setSearchError(answers[0]?.reason || "Could not check availability. Please try again.");
+    } else if (answers.every((answer) => answer.available === false)) {
+      const reasons = [...new Set(answers.map((answer) => answer.reason).filter(Boolean))];
       setSearchError(
-        "Sorry, neither villa is available for those dates. Try other dates.",
+        reasons.length === 1
+          ? `${reasons[0]}. Try other dates.`
+          : "Sorry, neither villa is available for those dates. Try other dates.",
       );
       setSearchDates({ checkIn: "", checkOut: "", guests });
     } else {
@@ -88,9 +117,39 @@ export default function Home({ onOpenAuth }) {
   const heroImg = getCoverFromPhotos(propertyPhotos.sunrise || [], FALLBACK_HUES.sunrise, villaConfigs.sunrise);
 
   const searchActive = Boolean(searchDates.checkIn && searchDates.checkOut);
-  const availabilityByVilla = {
-    sunrise: searchActive && isDateRangeAvailable("sunrise", searchDates.checkIn, searchDates.checkOut),
-    sunset: searchActive && isDateRangeAvailable("sunset", searchDates.checkIn, searchDates.checkOut),
+  const searchKey = searchActive ? `${searchDates.checkIn}|${searchDates.checkOut}` : "";
+
+  // Dates kept from an earlier search or from the booking calendar: ask again.
+  useEffect(() => {
+    if (!searchKey || availability.key === searchKey) return undefined;
+    let stale = false;
+    const [inDate, outDate] = searchKey.split("|");
+    (async () => {
+      const byVilla = await askVillas(inDate, outDate);
+      if (!stale) setAvailability({ key: searchKey, byVilla });
+    })();
+    return () => {
+      stale = true;
+    };
+  }, [searchKey, availability.key, askVillas]);
+
+  // true or false from the server; null while asking or when it could not answer.
+  const availableFor = (villaId) =>
+    searchActive && availability.key === searchKey ? (availability.byVilla[villaId]?.available ?? null) : null;
+  // A group larger than the villa sleeps cannot book it (#49).
+  const tooSmall = (villaId) =>
+    searchActive && capacityOf(villaId) !== null && searchDates.guests > capacityOf(villaId);
+  const unavailable = (villaId) => tooSmall(villaId) || (searchActive && availableFor(villaId) === false);
+  const badgeFor = (villaId) => {
+    if (tooSmall(villaId)) {
+      return { text: `Sleeps up to ${capacityOf(villaId)} guests`, color: "var(--accent)", tint: "231,111,81" };
+    }
+    const available = availableFor(villaId);
+    if (available === true) return { text: "Available for your dates", color: "#22783e", tint: "34,120,62" };
+    if (available === false) return { text: "Not available", color: "var(--accent)", tint: "231,111,81" };
+    return availability.key === searchKey
+      ? { text: "Could not check availability", color: "var(--gray-500)", tint: "120,120,120" }
+      : { text: "Checking availability...", color: "var(--gray-500)", tint: "120,120,120" };
   };
 
   const getReviewStats = (villaId) => {
@@ -318,10 +377,11 @@ export default function Home({ onOpenAuth }) {
                     appearance: "none",
                   }}
                 >
-                  <option value={1}>1 Guest</option>
-                  <option value={2}>2 Guests</option>
-                  <option value={3}>3 Guests</option>
-                  <option value={4}>4 Guests</option>
+                  {Array.from({ length: Math.max(largestCapacity || 4, guests) }, (_, i) => i + 1).map((count) => (
+                    <option key={count} value={count}>
+                      {count} {count === 1 ? "Guest" : "Guests"}
+                    </option>
+                  ))}
                 </select>
               </div>
             </div>
@@ -329,9 +389,10 @@ export default function Home({ onOpenAuth }) {
             <button
               type="submit"
               className="btn btn-primary"
+              disabled={searching}
               style={{ padding: "0 28px", height: "46px", alignSelf: "end" }}
             >
-              Check
+              {searching ? "Checking..." : "Check"}
             </button>
           </form>
           {searchError && (
@@ -549,12 +610,13 @@ export default function Home({ onOpenAuth }) {
                         borderRadius: "24px",
                         fontSize: "12px",
                         fontWeight: "600",
-                        backgroundColor: availabilityByVilla[villaId] ? "rgba(34,120,62,0.08)" : "rgba(231,111,81,0.08)",
-                        color: availabilityByVilla[villaId] ? "#22783e" : "var(--accent)",
-                        border: `1px solid ${availabilityByVilla[villaId] ? "rgba(34,120,62,0.25)" : "rgba(231,111,81,0.25)"}`,
+                        backgroundColor: `rgba(${badgeFor(villaId).tint},0.08)`,
+                        color: badgeFor(villaId).color,
+                        border: `1px solid rgba(${badgeFor(villaId).tint},0.25)`,
                       }}
+                      title={availability.byVilla[villaId]?.reason || undefined}
                     >
-                      {availabilityByVilla[villaId] ? "Available for your dates" : "Not available"}
+                      {badgeFor(villaId).text}
                     </div>
                   )}
 
@@ -574,7 +636,7 @@ export default function Home({ onOpenAuth }) {
                     }}
                   >
                     <div>
-                      <strong>{config.capacity}</strong> Guests max
+                      <strong>{capacityOf(villaId) ?? "–"}</strong> Guests max
                     </div>
                     <div
                       style={{
@@ -617,7 +679,7 @@ export default function Home({ onOpenAuth }) {
                           color: "var(--primary)",
                         }}
                       >
-                        ${config.price}
+                        {villaProperties[villaId] ? formatUsd(villaProperties[villaId].pricePerNight) : "–"}
                       </span>
                       <span
                         style={{ fontSize: "14px", color: "var(--gray-500)" }}
@@ -636,16 +698,16 @@ export default function Home({ onOpenAuth }) {
                       </button>
                       <button
                         className="btn btn-primary"
-                        disabled={searchActive && !availabilityByVilla[villaId]}
+                        disabled={unavailable(villaId)}
                         onClick={() => handleBookVillaDirectly(villaId)}
                         style={{
                           padding: "10px 18px",
                           fontSize: "14px",
-                          opacity: searchActive && !availabilityByVilla[villaId] ? 0.6 : 1,
-                          cursor: searchActive && !availabilityByVilla[villaId] ? "not-allowed" : "pointer",
+                          opacity: unavailable(villaId) ? 0.6 : 1,
+                          cursor: unavailable(villaId) ? "not-allowed" : "pointer",
                         }}
                       >
-                        {searchActive && !availabilityByVilla[villaId] ? "Dates Unavailable" : "Book Now"}
+                        {tooSmall(villaId) ? "Too Small for Your Group" : unavailable(villaId) ? "Dates Unavailable" : "Book Now"}
                       </button>
                     </div>
                   </div>

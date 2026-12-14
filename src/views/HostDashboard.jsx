@@ -1,6 +1,7 @@
 import React, { useContext, useState } from "react";
 import { AppContext } from "../context/AppContextStore";
 import AdminContent from "./AdminContent";
+import ChannelCalendars, { ChannelConflictBanner } from "../components/ChannelCalendars";
 import {
   TrendingUp,
   DollarSign,
@@ -10,12 +11,15 @@ import {
   LayoutDashboard,
   Edit3,
 } from "lucide-react";
+import { dayOfMonth, firstOfMonth, monthGrid, monthParts, todayInVillaTz } from "../../lib/dates.js";
 
 export default function HostDashboard() {
   const {
     currentUser,
     bookings,
+    bookingsStatus,
     blockedDates,
+    importedDates,
     blockedDatesLoading,
     blockedDatesError,
     toggleDateBlock,
@@ -25,10 +29,10 @@ export default function HostDashboard() {
   const [activeTab, setActiveTab] = useState("dashboard");
   const [activeVillaTab, setActiveVillaTab] = useState("sunrise");
 
-  // Date blocker states
-  const [calendarDate, setCalendarDate] = useState(new Date(2026, 6, 1)); // July 2026 for consistency
-  const month = calendarDate.getMonth();
-  const year = calendarDate.getFullYear();
+  // Date blocker state: the first day of the month on display (YYYY-MM-DD),
+  // starting on this month at the villa.
+  const [calendarMonth, setCalendarMonth] = useState(() => firstOfMonth(todayInVillaTz()));
+  const { year, month: monthNumber } = monthParts(calendarMonth);
 
   if (!currentUser || !["host", "admin"].includes(currentUser.role)) {
     return (
@@ -98,65 +102,33 @@ export default function HostDashboard() {
   ];
   const weekdays = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
 
-  const getDaysInMonth = () => {
-    const firstDayIndex = new Date(year, month, 1).getDay();
-    const totalDays = new Date(year, month + 1, 0).getDate();
-    const days = [];
-
-    // Pad previous month
-    const prevMonthDays = new Date(year, month, 0).getDate();
-    for (let i = firstDayIndex - 1; i >= 0; i--) {
-      days.push({
-        date: new Date(year, month - 1, prevMonthDays - i),
-        isCurrentMonth: false,
-      });
-    }
-
-    // Current month days
-    for (let i = 1; i <= totalDays; i++) {
-      days.push({
-        date: new Date(year, month, i),
-        isCurrentMonth: true,
-      });
-    }
-
-    // Pad next month
-    const remainingDays = 42 - days.length;
-    for (let i = 1; i <= remainingDays; i++) {
-      days.push({
-        date: new Date(year, month + 1, i),
-        isCurrentMonth: false,
-      });
-    }
-
-    return days;
-  };
-
+  // Calendar days are YYYY-MM-DD strings (lib/dates.js).
   const handleDateClick = (day) => {
-    const dateString = day.date.toISOString().split("T")[0];
-    toggleDateBlock(activeVillaTab, dateString);
+    toggleDateBlock(activeVillaTab, day.date);
   };
 
   const isBlocked = (date) => {
-    const dateString = date.toISOString().split("T")[0];
     const villaBlocks = blockedDates[activeVillaTab] || [];
-    return villaBlocks.includes(dateString);
+    return villaBlocks.includes(date);
   };
 
-  const isBooked = (date) => {
-    const dateString = date.toISOString().split("T")[0];
-    const villaBookings = bookings.filter(
-      (b) => b.villaId === activeVillaTab && b.status === "Confirmed",
+  // The channel names of a night imported from other channels' calendars
+  // (PLAN P1-7), or undefined. Those are bookings there: not unblockable here.
+  const importedFrom = (date) => (importedDates[activeVillaTab] || {})[date];
+
+  const villaNames = { sunrise: "Sunrise Villa", sunset: "Sunset Villa" };
+
+  // A stay occupies [checkIn, checkOut).
+  const isBooked = (date) =>
+    bookings.some(
+      (b) =>
+        b.villaId === activeVillaTab &&
+        b.status === "Confirmed" &&
+        date >= b.checkIn &&
+        date < b.checkOut,
     );
 
-    return villaBookings.some((b) => {
-      const start = new Date(b.checkIn);
-      const end = new Date(b.checkOut);
-      return date >= start && date < end;
-    });
-  };
-
-  const days = getDaysInMonth();
+  const days = monthGrid(calendarMonth);
 
   return (
     <div
@@ -238,6 +210,8 @@ export default function HostDashboard() {
         <AdminContent />
       ) : (
         <>
+          <ChannelConflictBanner villaNames={villaNames} />
+
           {/* Analytics Grid */}
           <div
             className="grid grid-cols-3 gap-3"
@@ -490,7 +464,7 @@ export default function HostDashboard() {
                     border: "1px solid rgba(231, 111, 81, 0.2)",
                   }}
                 >
-                  Failed to load blocked dates: {blockedDatesError}
+                  {blockedDatesError}
                 </div>
               )}
 
@@ -500,17 +474,17 @@ export default function HostDashboard() {
                 style={{ marginBottom: "16px" }}
               >
                 <button
-                  onClick={() => setCalendarDate(new Date(year, month - 1, 1))}
+                  onClick={() => setCalendarMonth(firstOfMonth(calendarMonth, -1))}
                   className="btn btn-secondary"
                   style={{ padding: "4px 8px", borderRadius: "6px" }}
                 >
                   &larr;
                 </button>
                 <strong style={{ fontSize: "14.5px" }}>
-                  {monthNames[month]} {year}
+                  {monthNames[monthNumber - 1]} {year}
                 </strong>
                 <button
-                  onClick={() => setCalendarDate(new Date(year, month + 1, 1))}
+                  onClick={() => setCalendarMonth(firstOfMonth(calendarMonth, 1))}
                   className="btn btn-secondary"
                   style={{ padding: "4px 8px", borderRadius: "6px" }}
                 >
@@ -545,9 +519,12 @@ export default function HostDashboard() {
                   textAlign: "center",
                 }}
               >
-                {days.map((day, idx) => {
+                {days.map((day) => {
                   const booked = isBooked(day.date);
                   const blocked = isBlocked(day.date);
+                  const channel = importedFrom(day.date);
+                  // A night only another channel holds cannot be changed here.
+                  const locked = booked || (channel && !blocked);
 
                   let bg = "transparent";
                   let color = "var(--neutral-dark)";
@@ -561,6 +538,10 @@ export default function HostDashboard() {
                     bg = "rgba(231, 111, 81, 0.15)";
                     color = "var(--accent)";
                     border = "1px solid var(--accent)";
+                  } else if (channel) {
+                    bg = "rgba(37, 99, 235, 0.12)";
+                    color = "#1D4ED8";
+                    border = "1px dashed #2563EB";
                   } else if (blocked) {
                     bg = "var(--primary)";
                     color = "var(--neutral-white)";
@@ -568,9 +549,9 @@ export default function HostDashboard() {
 
                   return (
                     <button
-                      key={idx}
-                      onClick={() => !booked && handleDateClick(day)}
-                      disabled={booked}
+                      key={day.date}
+                      onClick={() => !locked && handleDateClick(day)}
+                      disabled={locked}
                       style={{
                         height: "36px",
                         display: "flex",
@@ -581,19 +562,23 @@ export default function HostDashboard() {
                         border: border,
                         borderRadius: "var(--border-radius-sm)",
                         fontSize: "13px",
-                        cursor: booked ? "not-allowed" : "pointer",
+                        cursor: locked ? "not-allowed" : "pointer",
                         transition: "all 0.15s ease",
                       }}
                       className={`host-calendar-day ${booked ? "booked" : "avail"}`}
                       title={
                         booked
                           ? "Booked by Guest"
+                          : channel
+                            ? blocked
+                              ? `Booked on ${channel}, also blocked by you (click to remove your block)`
+                              : `Booked on ${channel} (imported; cancel it on that channel)`
                           : blocked
                             ? "Blocked for Maintenance (Click to Unblock)"
                             : "Click to Block Date"
                       }
                     >
-                      {day.date.getDate()}
+                      {dayOfMonth(day.date)}
                     </button>
                   );
                 })}
@@ -640,6 +625,18 @@ export default function HostDashboard() {
                     style={{
                       width: "10px",
                       height: "10px",
+                      backgroundColor: "rgba(37, 99, 235, 0.12)",
+                      border: "1px dashed #2563EB",
+                      borderRadius: "2px",
+                    }}
+                  />{" "}
+                  Other Channel
+                </span>
+                <span className="flex align-center gap-1">
+                  <span
+                    style={{
+                      width: "10px",
+                      height: "10px",
                       backgroundColor: "var(--neutral-white)",
                       border: "1px solid var(--gray-300)",
                       borderRadius: "2px",
@@ -678,7 +675,11 @@ export default function HostDashboard() {
                       padding: "20px",
                     }}
                   >
-                    No bookings on the platform.
+                    {bookingsStatus === "error"
+                      ? "Could not load bookings. Please refresh the page."
+                      : bookingsStatus === "ready"
+                        ? "No bookings on the platform."
+                        : "Loading bookings..."}
                   </p>
                 ) : (
                   bookings.map((booking) => {
@@ -809,6 +810,8 @@ export default function HostDashboard() {
               </div>
             </div>
           </div>
+
+          <ChannelCalendars villaId={activeVillaTab} villaName={villaNames[activeVillaTab] || activeVillaTab} />
         </>
       )}
     </div>

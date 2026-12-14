@@ -1,0 +1,26 @@
+BEGIN:VCALENDAR
+PRODID:-//Example Channel//Hosting Calendar 1.0//EN
+CALSCALE:GREGORIAN
+VERSION:2.0
+BEGIN:VEVENT
+DTEND;VALUE=DATE:20270513
+DTSTART;VALUE=DATE:20270510
+UID:1418fb94e984-a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6@example-channel.test
+DESCRIPTION:Reservation URL: https://www.example-channel.test/hosting/reser
+ vations/details/HMABCDEFGH\nPhone Number (Last 4 Digits): 0000
+SUMMARY:Reserved
+END:VEVENT
+BEGIN:VEVENT
+DTSTAMP:20270101T000000Z
+DTSTART;VALUE=DATE:20270520
+DTEND;VALUE=DATE:20270601
+UID:folded-uid-part-one-
+	part-two@example-channel.test
+SUMMARY:Example Channel (Not available)
+END:VEVENT
+BEGIN:VEVENT
+DTSTART:20270605
+UID:date-without-value-param@example-channel.test
+SUMMARY:One night, no DTEND
+END:VEVENT
+END:VCALENDAR

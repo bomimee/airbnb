@@ -1,4 +1,4 @@
-import React, { useContext, useState, useEffect } from "react";
+import { useContext, useState, useEffect } from "react";
 import { AppContext } from "../context/AppContextStore";
 import {
   Calendar as CalendarIcon,
@@ -6,26 +6,176 @@ import {
   ChevronLeft,
   ChevronRight,
   Info,
-  Star,
 } from "lucide-react";
+import {
+  dayOfMonth,
+  firstOfMonth,
+  isDateString,
+  monthGrid,
+  monthParts,
+  todayInVillaTz,
+} from "../../lib/dates.js";
+import {
+  calendarFetchRange,
+  canCheckIn,
+  canCheckOut,
+  checkOutProblem,
+  NIGHTS_NOT_AVAILABLE,
+  selectionProblem,
+} from "../../lib/stayPicker.js";
+import { formatUsd, taxPercent } from "../utils/villaHelpers";
 
+const MONTH_NAMES = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+];
+
+// The guest booking calendar. Which nights can be booked comes from the
+// server's public calendar (PLAN P1-6), so every guest sees the same nights
+// taken, whoever booked them. The booking request on the checkout page has the
+// last word: when it is refused (409), the guest comes back here, the calendar
+// loads again and says the dates were taken.
 export default function BookingEngine({ onOpenAuth }) {
   const {
     selectedVillaId,
     setCurrentView,
-    bookings,
-    blockedDates,
-    isDateRangeAvailable,
     setCurrentReservation,
     currentUser,
     villaConfigs,
-    datePricing,
-    fetchDatePricing,
+    fetchVillaCalendar,
+    fetchStayQuote,
     searchDates,
     setSearchDates,
   } = useContext(AppContext);
 
   const config = villaConfigs[selectedVillaId] || villaConfigs.sunrise;
+
+  // Dates are YYYY-MM-DD strings (lib/dates.js); "" means not chosen yet.
+  const initialCheckIn = isDateString(searchDates.checkIn) ? searchDates.checkIn : "";
+  const initialCheckOut =
+    initialCheckIn && isDateString(searchDates.checkOut) && searchDates.checkOut > initialCheckIn
+      ? searchDates.checkOut
+      : "";
+
+  // Booking Parameters
+  const [checkIn, setCheckIn] = useState(initialCheckIn);
+  const [checkOut, setCheckOut] = useState(initialCheckOut);
+  const [guests, setGuests] = useState(searchDates.guests || 2);
+  const [error, setError] = useState("");
+  const [lostNotice, setLostNotice] = useState("");
+
+  // Calendar UI state: the first day of the month on display. Opens on the
+  // chosen check-in's month, otherwise this month at the villa.
+  const [calendarMonth, setCalendarMonth] = useState(() => firstOfMonth(initialCheckIn || todayInVillaTz()));
+  const { year: currentYear, month: currentMonthNumber } = monthParts(calendarMonth);
+
+  // What the server said: { villaId, key, nights, rules, error }. `nights`
+  // gathers every range loaded for this villa; `key` names the last range
+  // asked for that has answered.
+  const [calendar, setCalendar] = useState({ villaId: null, key: "", nights: {}, rules: null, error: "" });
+  const [reloads, setReloads] = useState(0);
+  const sameVilla = calendar.villaId === selectedVillaId;
+  const nights = sameVilla ? calendar.nights : {};
+  const rules = sameVilla ? calendar.rules : null;
+
+  const days = monthGrid(calendarMonth);
+  const { from, to } = calendarFetchRange({
+    gridFirst: days[0].date,
+    gridLast: days[days.length - 1].date,
+    checkIn,
+    checkOut,
+    minNights: rules?.minNights ?? 1,
+  });
+  const rangeKey = `${selectedVillaId}|${from}|${to}|${reloads}`;
+  const loading = !(sameVilla && calendar.key === rangeKey);
+
+  useEffect(() => {
+    if (!selectedVillaId) return undefined;
+    let stale = false;
+    (async () => {
+      const result = await fetchVillaCalendar(selectedVillaId, from, to);
+      if (stale) return;
+      setCalendar((prev) => {
+        const keep = prev.villaId === selectedVillaId;
+        if (!result.ok) {
+          return { ...(keep ? prev : { nights: {}, rules: null }), villaId: selectedVillaId, key: rangeKey, error: result.error };
+        }
+        return {
+          villaId: selectedVillaId,
+          key: rangeKey,
+          nights: { ...(keep ? prev.nights : {}), ...result.nights },
+          rules: result.rules,
+          error: "",
+        };
+      });
+    })();
+    return () => {
+      stale = true;
+    };
+  }, [selectedVillaId, from, to, rangeKey, fetchVillaCalendar]);
+
+  // Dates picked earlier (here, on the home search, or before a refused
+  // booking) that the calendar now says cannot be booked are let go for good,
+  // with the reason. This adjusts state while rendering (React re-renders at
+  // once); the condition is false as soon as the dates are cleared.
+  const lostProblem = selectionProblem({ nights, rules, checkIn, checkOut });
+  if (lostProblem) {
+    setCheckIn("");
+    setCheckOut("");
+    setError("");
+    setLostNotice(
+      lostProblem === NIGHTS_NOT_AVAILABLE
+        ? "Some of the nights you picked are no longer available. The calendar is up to date; please choose other dates."
+        : `${lostProblem}. Please choose other dates.`,
+    );
+  }
+  const activeCheckIn = lostProblem ? "" : checkIn;
+  const activeCheckOut = lostProblem ? "" : checkOut;
+  const maxGuests = rules?.maxGuests ?? null;
+  const activeGuests = maxGuests ? Math.min(guests, maxGuests) : guests;
+
+  // Keep the shared search in step with the selected dates
+  useEffect(() => {
+    setSearchDates({ checkIn: activeCheckIn, checkOut: activeCheckOut, guests: activeGuests });
+  }, [activeCheckIn, activeCheckOut, activeGuests, setSearchDates]);
+
+  // The stay's price is the server's quote (POST /api/quotes, PLAN P2-1): the
+  // function that prices the booking, so the total shown is the total charged
+  // (CLAUDE.md invariant 4). Asked once the calendar's rules are in, so the
+  // guest count has been fitted to the villa. `key` names the stay answered;
+  // a retry after a failed quote asks again (quoteRetries).
+  const [quoteState, setQuoteState] = useState({ key: "", quote: null, error: "" });
+  const [quoteRetries, setQuoteRetries] = useState(0);
+  const quoteKey =
+    rules && activeCheckIn && activeCheckOut
+      ? `${selectedVillaId}|${activeCheckIn}|${activeCheckOut}|${activeGuests}|${quoteRetries}`
+      : "";
+  useEffect(() => {
+    if (!quoteKey) return undefined;
+    let stale = false;
+    fetchStayQuote({ villaId: selectedVillaId, checkIn: activeCheckIn, checkOut: activeCheckOut, guests: activeGuests }).then(
+      (result) => {
+        if (!stale) setQuoteState({ key: quoteKey, quote: result.quote ?? null, error: result.error ?? "" });
+      },
+    );
+    return () => {
+      stale = true;
+    };
+  }, [quoteKey, selectedVillaId, activeCheckIn, activeCheckOut, activeGuests, fetchStayQuote]);
+  const quoteAnswered = Boolean(quoteKey) && quoteState.key === quoteKey;
+  const quote = quoteAnswered ? quoteState.quote : null;
+  const quoteError = quoteAnswered ? quoteState.error : "";
+
   if (!config) {
     return (
       <div className="container" style={{ padding: "80px 0", textAlign: "center" }}>
@@ -34,237 +184,55 @@ export default function BookingEngine({ onOpenAuth }) {
     );
   }
   const villaName = config.name;
-  const basePrice = config.price;
-
-  const initialCheckIn = searchDates.checkIn || "";
-  const initialCheckOut = searchDates.checkOut || "";
-  const initialGuests = searchDates.guests || 2;
-  const initialInDate = initialCheckIn ? (() => { const d = new Date(initialCheckIn); d.setHours(0, 0, 0, 0); return d; })() : null;
-  const initialOutDate = initialCheckOut ? (() => { const d = new Date(initialCheckOut); d.setHours(0, 0, 0, 0); return d; })() : null;
-  const initialCalendarDate = initialInDate
-    ? new Date(initialInDate.getFullYear(), initialInDate.getMonth(), 1)
-    : new Date(2026, 6, 1);
-
-  // Booking Parameters
-  const [checkIn, setCheckIn] = useState(initialCheckIn);
-  const [checkOut, setCheckOut] = useState(initialCheckOut);
-  const [guests, setGuests] = useState(initialGuests);
-  const [error, setError] = useState("");
-
-  // Calendar UI states
-  const [currentDate, setCurrentDate] = useState(initialCalendarDate);
-  const currentMonth = currentDate.getMonth();
-  const currentYear = currentDate.getFullYear();
-
-  // Selected Date Objects
-  const [selectedInDate, setSelectedInDate] = useState(initialInDate);
-  const [selectedOutDate, setSelectedOutDate] = useState(initialOutDate);
-
-  // Month names
-  const monthNames = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-  ];
-
-  // Re-sync inputs when selected dates change
-  useEffect(() => {
-    if (selectedInDate) {
-      setCheckIn(selectedInDate.toISOString().split("T")[0]);
-    } else {
-      setCheckIn("");
-    }
-
-    if (selectedOutDate) {
-      setCheckOut(selectedOutDate.toISOString().split("T")[0]);
-    } else {
-      setCheckOut("");
-    }
-
-    setSearchDates({
-      checkIn: selectedInDate ? selectedInDate.toISOString().split("T")[0] : "",
-      checkOut: selectedOutDate ? selectedOutDate.toISOString().split("T")[0] : "",
-      guests,
-    });
-  }, [selectedInDate, selectedOutDate, guests, setSearchDates]);
-
-  useEffect(() => {
-    void fetchDatePricing(selectedVillaId);
-  }, [selectedVillaId, fetchDatePricing]);
-
-  // Price calculations
-  const calculateNights = () => {
-    if (!selectedInDate || !selectedOutDate) return 0;
-    const timeDiff = selectedOutDate.getTime() - selectedInDate.getTime();
-    return Math.ceil(timeDiff / (1000 * 3600 * 24));
-  };
-
-  const villaPricing = datePricing[selectedVillaId] || [];
-  const getNightlyRate = (date) => {
-    const dateStr = date.toISOString().split("T")[0];
-    const rule = villaPricing.find(
-      (p) => dateStr >= p.start_date && dateStr <= p.end_date,
-    );
-    return rule ? Number(rule.price_per_night) : basePrice;
-  };
-
-  const nights = calculateNights();
-  const accommodationTotal = (() => {
-    if (!selectedInDate || nights <= 0) return 0;
-    let total = 0;
-    for (let i = 0; i < nights; i++) {
-      const day = new Date(selectedInDate);
-      day.setDate(selectedInDate.getDate() + i);
-      total += getNightlyRate(day);
-    }
-    return total;
-  })();
-  const cleaningFee = nights > 0 ? 50 : 0;
-  const serviceTax = Math.round(accommodationTotal * 0.12);
-  const grandTotal = accommodationTotal + cleaningFee + serviceTax;
-  const usesSpecialPricing = nights > 0 && villaPricing.some(
-    (p) => checkIn <= p.end_date && checkOut >= p.start_date,
-  );
+  // Nights at different rates (a seasonal price on some of them) are shown as
+  // one stay total.
+  const nightlyPrices = quote ? [...new Set(quote.nightly.map((night) => night.price))] : [];
+  const onePrice = nightlyPrices.length === 1 ? nightlyPrices[0] : null;
 
   // Navigation Months
   const handlePrevMonth = () => {
-    const today = new Date();
-    // Don't go to past months relative to today (we are simulating June/July 2026)
-    setCurrentDate(new Date(currentYear, currentMonth - 1, 1));
+    setCalendarMonth(firstOfMonth(calendarMonth, -1));
   };
 
   const handleNextMonth = () => {
-    setCurrentDate(new Date(currentYear, currentMonth + 1, 1));
+    setCalendarMonth(firstOfMonth(calendarMonth, 1));
   };
 
-  // Helper: Get array of dates in current calendar display
-  const getDaysInMonth = () => {
-    const firstDayIndex = new Date(currentYear, currentMonth, 1).getDay();
-    const totalDays = new Date(currentYear, currentMonth + 1, 0).getDate();
+  const pickingCheckOut = Boolean(activeCheckIn) && !activeCheckOut;
+  const isCheckOutChoice = (date) =>
+    pickingCheckOut && date > activeCheckIn && canCheckOut({ nights, rules, checkIn: activeCheckIn, checkOut: date });
+  const isCheckInChoice = (date) => canCheckIn({ nights, rules, checkIn: date });
+  // A check-out day may be a night someone else holds: only [check-in,
+  // check-out) has to be free (CLAUDE.md invariant 2).
+  const isSelectable = (date) => isCheckOutChoice(date) || isCheckInChoice(date);
 
-    const days = [];
-
-    // Pad previous month days
-    const prevMonthTotalDays = new Date(currentYear, currentMonth, 0).getDate();
-    for (let i = firstDayIndex - 1; i >= 0; i--) {
-      days.push({
-        date: new Date(currentYear, currentMonth - 1, prevMonthTotalDays - i),
-        isCurrentMonth: false,
-      });
-    }
-
-    // Current month days
-    for (let i = 1; i <= totalDays; i++) {
-      days.push({
-        date: new Date(currentYear, currentMonth, i),
-        isCurrentMonth: true,
-      });
-    }
-
-    // Pad next month days to make complete weeks (rows of 7)
-    const remainingDays = 42 - days.length;
-    for (let i = 1; i <= remainingDays; i++) {
-      days.push({
-        date: new Date(currentYear, currentMonth + 1, i),
-        isCurrentMonth: false,
-      });
-    }
-
-    return days;
-  };
-
-  // Helper: Check if date is booked or manually blocked
-  const isDateBlocked = (date) => {
-    const dateString = date.toISOString().split("T")[0];
-
-    // Check manual host blocks
-    const villaBlocks = blockedDates[selectedVillaId] || [];
-    if (villaBlocks.includes(dateString)) return true;
-
-    // Check active bookings
-    const activeBookings = bookings.filter(
-      (b) => b.villaId === selectedVillaId && b.status === "Confirmed",
-    );
-    for (const booking of activeBookings) {
-      const start = new Date(booking.checkIn);
-      const end = new Date(booking.checkOut);
-      // Confirmed bookings cover start to end (excluding end date, as check-out day is free for next check-in)
-      if (date >= start && date < end) {
-        return true;
-      }
-    }
-
-    // Prevent past dates
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    if (date < today) return true;
-
-    return false;
-  };
-
-  const handleDateClick = (day) => {
-    const clickedDate = new Date(day.date);
-    clickedDate.setHours(0, 0, 0, 0);
-
-    // If date is blocked, do nothing
-    if (isDateBlocked(clickedDate)) return;
-
-    if (!selectedInDate || (selectedInDate && selectedOutDate)) {
-      // Step 1: Set check-in date
-      setSelectedInDate(clickedDate);
-      setSelectedOutDate(null);
+  const handleDateClick = (date) => {
+    setLostNotice("");
+    if (isCheckOutChoice(date)) {
+      setCheckIn(activeCheckIn);
+      setCheckOut(date);
       setError("");
-    } else {
-      // Step 2: Set check-out date
-      if (clickedDate <= selectedInDate) {
-        // If clicked date is before or same as check-in, reset check-in to this date
-        setSelectedInDate(clickedDate);
-      } else {
-        // Validate if there are any blocked dates in between
-        const isRangeAvail = isDateRangeAvailable(
-          selectedVillaId,
-          selectedInDate.toISOString().split("T")[0],
-          clickedDate.toISOString().split("T")[0],
-        );
-
-        if (isRangeAvail) {
-          setSelectedOutDate(clickedDate);
-          setError("");
-        } else {
-          setError("Selected range contains dates that are blocked or booked.");
-          setSelectedInDate(clickedDate);
-        }
-      }
+      return;
     }
+    if (!isCheckInChoice(date)) return;
+    // A later date that cannot end this stay starts a new one; say why.
+    setError(
+      pickingCheckOut && date > activeCheckIn
+        ? `${checkOutProblem({ nights, rules, checkIn: activeCheckIn, checkOut: date })}. Check-in moved to ${date}.`
+        : "",
+    );
+    setCheckIn(date);
+    setCheckOut("");
   };
 
   // Helpers for calendar styling
-  const isDateSelectedIn = (date) => {
-    if (!selectedInDate) return false;
-    return date.getTime() === selectedInDate.getTime();
-  };
-
-  const isDateSelectedOut = (date) => {
-    if (!selectedOutDate) return false;
-    return date.getTime() === selectedOutDate.getTime();
-  };
-
-  const isDateInRange = (date) => {
-    if (!selectedInDate || !selectedOutDate) return false;
-    return date > selectedInDate && date < selectedOutDate;
-  };
+  const isDateSelectedIn = (date) => date === activeCheckIn;
+  const isDateSelectedOut = (date) => date === activeCheckOut;
+  const isDateInRange = (date) =>
+    Boolean(activeCheckIn && activeCheckOut) && date > activeCheckIn && date < activeCheckOut;
 
   const handleProceedToPayment = () => {
-    if (!checkIn || !checkOut) {
+    if (!activeCheckIn || !activeCheckOut) {
       setError("Please select check-in and check-out dates on the calendar.");
       return;
     }
@@ -275,18 +243,32 @@ export default function BookingEngine({ onOpenAuth }) {
       return;
     }
 
-    // Save reservation summary in context
+    if (!quote) {
+      if (quoteError) {
+        // Ask again (the summary says it is calculating): the failure may
+        // have been the connection.
+        setQuoteRetries((count) => count + 1);
+        setError("");
+      } else {
+        setError("The price of your stay is still loading. Please try again in a moment.");
+      }
+      return;
+    }
+
+    // The quote shown here, until checkout holds the dates and the server
+    // prices the booking again (with the same function).
     const reservation = {
       villaId: selectedVillaId,
       villaName,
-      checkIn,
-      checkOut,
-      guests,
-      nights,
-      accommodationTotal,
-      cleaningFee,
-      serviceTax,
-      grandTotal,
+      checkIn: activeCheckIn,
+      checkOut: activeCheckOut,
+      guests: activeGuests,
+      nights: quote.nights,
+      accommodationTotal: quote.nightlyTotal,
+      cleaningFee: quote.cleaningFee,
+      taxRate: quote.taxRate,
+      serviceTax: quote.serviceTax,
+      grandTotal: quote.totalAmount,
       userEmail: currentUser.email,
     };
 
@@ -294,7 +276,7 @@ export default function BookingEngine({ onOpenAuth }) {
     setCurrentView(`checkout-${selectedVillaId}`);
   };
 
-  const days = getDaysInMonth();
+  const notice = lostNotice || error;
   const weekdays = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
 
   return (
@@ -332,7 +314,7 @@ export default function BookingEngine({ onOpenAuth }) {
         secure your luxurious Bali escape.
       </p>
 
-      {error && (
+      {notice && (
         <div
           style={{
             backgroundColor: "rgba(231, 111, 81, 0.1)",
@@ -348,7 +330,7 @@ export default function BookingEngine({ onOpenAuth }) {
             fontWeight: "600",
           }}
         >
-          <Info size={18} /> {error}
+          <Info size={18} /> {notice}
         </div>
       )}
 
@@ -395,7 +377,7 @@ export default function BookingEngine({ onOpenAuth }) {
                     fontSize: "16px",
                   }}
                 >
-                  {monthNames[currentMonth]} {currentYear}
+                  {MONTH_NAMES[currentMonthNumber - 1]} {currentYear}
                 </strong>
                 <button
                   onClick={handleNextMonth}
@@ -434,9 +416,8 @@ export default function BookingEngine({ onOpenAuth }) {
                 textAlign: "center",
               }}
             >
-              {days.map((day, idx) => {
-                const dateKey = day.date.getTime();
-                const isBlocked = isDateBlocked(day.date);
+              {days.map((day) => {
+                const isBlocked = !isSelectable(day.date);
                 const isSelectedIn = isDateSelectedIn(day.date);
                 const isSelectedOut = isDateSelectedOut(day.date);
                 const isInRange = isDateInRange(day.date);
@@ -475,9 +456,9 @@ export default function BookingEngine({ onOpenAuth }) {
 
                 return (
                   <button
-                    key={idx}
+                    key={day.date}
                     disabled={isBlocked && !isSelectedIn && !isSelectedOut}
-                    onClick={() => handleDateClick(day)}
+                    onClick={() => handleDateClick(day.date)}
                     style={{
                       height: "48px",
                       display: "flex",
@@ -497,10 +478,31 @@ export default function BookingEngine({ onOpenAuth }) {
                     }}
                     className={`calendar-day-btn ${isBlocked ? "" : "avail"}`}
                   >
-                    {day.date.getDate()}
+                    {dayOfMonth(day.date)}
                   </button>
                 );
               })}
+            </div>
+
+            <div
+              style={{ marginTop: "16px", fontSize: "13px", color: "var(--gray-500)", textAlign: "center", minHeight: "20px" }}
+              aria-live="polite"
+            >
+              {sameVilla && calendar.error && calendar.key === rangeKey ? (
+                <span style={{ color: "var(--accent)" }}>
+                  {calendar.error}{" "}
+                  <button
+                    onClick={() => setReloads((n) => n + 1)}
+                    style={{ color: "var(--primary)", fontWeight: "700", textDecoration: "underline" }}
+                  >
+                    Try again
+                  </button>
+                </span>
+              ) : loading ? (
+                "Checking availability..."
+              ) : rules && rules.minNights > 1 ? (
+                `Minimum stay: ${rules.minNights} nights`
+              ) : null}
             </div>
 
             {/* Calendar Legend */}
@@ -575,13 +577,18 @@ export default function BookingEngine({ onOpenAuth }) {
                   Guests
                 </strong>
                 <span style={{ fontSize: "12.5px", color: "var(--gray-500)" }}>
-                  Maximum 4 guests capacity for twin villas.
+                  {!maxGuests
+                    ? "Loading the villa's guest limit..."
+                    : guests > maxGuests
+                      ? `This villa sleeps up to ${maxGuests}, so your stay is set to ${maxGuests} ${maxGuests === 1 ? "guest" : "guests"} instead of ${guests}.`
+                      : `This villa sleeps up to ${maxGuests} ${maxGuests === 1 ? "guest" : "guests"}.`}
                 </span>
               </div>
 
               <div className="flex align-center gap-2">
                 <button
-                  onClick={() => setGuests(Math.max(1, guests - 1))}
+                  onClick={() => setGuests(Math.max(1, activeGuests - 1))}
+                  disabled={activeGuests <= 1}
                   className="btn btn-secondary"
                   style={{
                     width: "38px",
@@ -600,10 +607,11 @@ export default function BookingEngine({ onOpenAuth }) {
                     textAlign: "center",
                   }}
                 >
-                  {guests}
+                  {activeGuests}
                 </strong>
                 <button
-                  onClick={() => setGuests(Math.min(4, guests + 1))}
+                  onClick={() => setGuests(Math.min(maxGuests ?? activeGuests, activeGuests + 1))}
+                  disabled={!maxGuests || activeGuests >= maxGuests}
                   className="btn btn-secondary"
                   style={{
                     width: "38px",
@@ -650,25 +658,35 @@ export default function BookingEngine({ onOpenAuth }) {
             <div className="flex justify-between">
               <span>Check-In</span>
               <strong style={{ color: "var(--primary)" }}>
-                {checkIn || "--"}
+                {activeCheckIn || "--"}
               </strong>
             </div>
 
             <div className="flex justify-between">
               <span>Check-Out</span>
               <strong style={{ color: "var(--primary)" }}>
-                {checkOut || "--"}
+                {activeCheckOut || "--"}
               </strong>
             </div>
 
             <div className="flex justify-between">
               <span>Guests</span>
               <strong style={{ color: "var(--primary)" }}>
-                {guests} Guests
+                {activeGuests} {activeGuests === 1 ? "Guest" : "Guests"}
               </strong>
             </div>
 
-            {nights > 0 && (
+            {quoteKey && !quoteAnswered && (
+              <div style={{ fontSize: "13px", color: "var(--gray-500)" }}>Calculating your price…</div>
+            )}
+
+            {quoteError && (
+              <div style={{ fontSize: "13px", color: "#b91c1c" }} role="alert">
+                {quoteError}
+              </div>
+            )}
+
+            {quote && (
               <>
                 <div
                   style={{
@@ -679,14 +697,14 @@ export default function BookingEngine({ onOpenAuth }) {
 
                 <div className="flex justify-between">
                   <span>
-                    {usesSpecialPricing
-                      ? "Stay total (seasonal rates)"
-                      : `$${basePrice} x ${nights} nights`}
+                    {onePrice !== null
+                      ? `${formatUsd(onePrice)} x ${quote.nights} ${quote.nights === 1 ? "night" : "nights"}`
+                      : `Stay total (${quote.nights} nights, seasonal rates)`}
                   </span>
-                  <span>${accommodationTotal}</span>
+                  <span>{formatUsd(quote.nightlyTotal)}</span>
                 </div>
 
-                {usesSpecialPricing && (
+                {onePrice === null && (
                   <div
                     style={{
                       fontSize: "12px",
@@ -701,12 +719,12 @@ export default function BookingEngine({ onOpenAuth }) {
 
                 <div className="flex justify-between">
                   <span>Cleaning fee</span>
-                  <span>${cleaningFee}</span>
+                  <span>{formatUsd(quote.cleaningFee)}</span>
                 </div>
 
                 <div className="flex justify-between">
-                  <span>Taxes & service fee (12%)</span>
-                  <span>${serviceTax}</span>
+                  <span>Taxes & service fee ({taxPercent(quote.taxRate)}%)</span>
+                  <span>{formatUsd(quote.serviceTax)}</span>
                 </div>
 
                 <div
@@ -725,7 +743,7 @@ export default function BookingEngine({ onOpenAuth }) {
                   }}
                 >
                   <span>Total (USD)</span>
-                  <span>${grandTotal}</span>
+                  <span>{formatUsd(quote.totalAmount)}</span>
                 </div>
               </>
             )}
