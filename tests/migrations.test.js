@@ -786,7 +786,7 @@ test("009: villas keep every price and get no weekend price and no discounts; im
                       VALUES ('kept', 'Kept', 180, 4, 42.5, 0.105), ('old', 'Old', -1, 0, 50, 0.12)`);
     const before = (await pool.query("SELECT * FROM properties ORDER BY villa_id")).rows;
 
-    assert.deepEqual((await runMigrations(pool, quiet)).applied, ["009_weekend_and_long_stay.sql"]);
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("009"), ...quiet })).applied, ["009_weekend_and_long_stay.sql"]);
 
     const after = (await pool.query("SELECT * FROM properties ORDER BY villa_id")).rows;
     assert.deepEqual(sameColumnsAs(after, before), before, "no existing value changed");
@@ -805,6 +805,34 @@ test("009: villas keep every price and get no weekend price and no discounts; im
   });
 });
 
+// ── 010_discount_cap (PLAN P2-3, D12) ──
+
+test("010: discounts are capped at 20%; a villa already above stops it, naming the villa, and nothing changes", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("009"), ...quiet });
+    await pool.query(`INSERT INTO properties (villa_id, title, price_per_night, capacity, weekly_discount, monthly_discount)
+                      VALUES ('fine', 'Fine', 180, 4, 0.1, 0.2), ('steep', 'Steep', 180, 4, 0.1, 0.35)`);
+
+    await assert.rejects(runMigrations(pool, quiet), /discount above 20%, lower it in the pricing form first: steep \(weekly 0\.1000, monthly 0\.3500\)/);
+    assert.deepEqual(
+      (await pool.query("SELECT villa_id, weekly_discount, monthly_discount FROM properties ORDER BY villa_id")).rows,
+      [
+        { villa_id: "fine", weekly_discount: "0.1000", monthly_discount: "0.2000" },
+        { villa_id: "steep", weekly_discount: "0.1000", monthly_discount: "0.3500" },
+      ],
+      "nothing changed",
+    );
+
+    await pool.query("UPDATE properties SET monthly_discount = 0.2 WHERE villa_id = 'steep'");
+    assert.deepEqual((await runMigrations(pool, quiet)).applied, ["010_discount_cap.sql"]);
+    for (const change of ["weekly_discount = 0.2001", "monthly_discount = 0.25"]) {
+      await assert.rejects(pool.query(`UPDATE properties SET ${change} WHERE villa_id = 'fine'`), (error) => error.code === "23514", change);
+    }
+    await pool.query("UPDATE properties SET weekly_discount = 0.2, monthly_discount = 0 WHERE villa_id = 'fine'");
+    await pool.query("INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('copied', 'Copied', 100, 2)");
+  });
+});
+
 // Checksums of migrations that may already be applied somewhere. Editing one of
 // these files (even a comment) makes the production server refuse to boot, so it
 // must fail here, before deploying. Add each new file; change an existing value
@@ -819,6 +847,7 @@ const PINNED_CHECKSUMS = {
   "007_hold_abuse.sql": "72a7eb0e148cb156882ec406b88a7e6c0a5fe0e191549ecdd90cf75314257500",
   "008_property_pricing.sql": "54bf4cef8e532a4cfd301f8590f4ca28781ae53fddf16f0b0d4dd2b03f5f2404",
   "009_weekend_and_long_stay.sql": "c14e2e8e8704760ed5f8df11ad15b984ef906713dd66104bb01b98817491ebc2",
+  "010_discount_cap.sql": "3af0d8039d75e425aae51249cfa05e1443f75fc2cf070e7c081dadc2703eae82",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {

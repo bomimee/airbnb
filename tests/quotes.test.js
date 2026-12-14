@@ -221,30 +221,30 @@ test("the host's weekend price and long-stay discounts price quotes, the calenda
 
   // Clearing the weekend price and changing the discounts change new quotes
   // only: the booking keeps its amount (invariant 5).
-  assert.equal((await setPricing(villaId, { weekendPrice: null, weeklyDiscount: 0.3 })).status, 200);
+  assert.equal((await setPricing(villaId, { weekendPrice: null, weeklyDiscount: 0.15 })).status, 200);
   assert.equal((await propertyOf(villaId)).weekend_price, null);
   assert.deepEqual((await quote(weekend)).json.quote.nightly.map((night) => night.price), [100, 300]);
   const stored = await env.api(`/api/bookings/${booked.json.booking.id}`, { token: guest.token });
   assert.equal(Number(stored.json.booking.total_amount), q.totalAmount);
 });
 
-test("a discount that leaves less than 1 USD of nights is not sold", async () => {
-  const villaId = await env.seedVilla({ price: 1 });
-  assert.equal((await setPricing(villaId, { cleaningFee: 0, taxRate: 0, weeklyDiscount: 0.9999 })).status, 200);
-  const week = { villaId, checkInDate: daysFromNow(90), checkOutDate: daysFromNow(97), guests: 2 };
-  assert.equal((await quote(week)).status, 409);
+test("a stay whose nights come to less than 1 USD is not sold", async () => {
+  // Date rules may still price a night below 1 USD (#44, P2-2).
+  const villaId = await env.seedVilla({ price: 100 });
+  assert.equal((await setPricing(villaId, { cleaningFee: 0, taxRate: 0, weeklyDiscount: 0.2 })).status, 200);
+  const rule = await env.api(`/api/properties/${villaId}/pricing`, {
+    token: host.token,
+    body: { startDate: daysFromNow(90), endDate: daysFromNow(99), pricePerNight: 0.1, label: "Test" },
+  });
+  assert.equal(rule.status, 201);
+  const six = { villaId, checkInDate: daysFromNow(90), checkOutDate: daysFromNow(96), guests: 2 };
+  assert.equal((await quote(six)).status, 409);
   const guest = await env.createUser();
-  assert.equal((await book(guest, week)).status, 409);
-  const short = (await quote({ ...week, checkOutDate: daysFromNow(96) })).json.quote;
-  assert.deepEqual([short.discount, short.totalAmount], [null, 6], "six nights get no discount and are sold");
-
-  // Exactly 1 USD left is sold: 7 × 1.17 = 8.19, less 87.73% (7.19), which
-  // floating point subtracts to 0.9999999999999991.
-  const exact = await env.seedVilla({ price: 1.17 });
-  assert.equal((await setPricing(exact, { cleaningFee: 0, taxRate: 0, weeklyDiscount: 0.8773 })).status, 200);
-  const one = await quote({ ...week, villaId: exact });
-  assert.equal(one.status, 200, JSON.stringify(one.json));
-  assert.deepEqual([one.json.quote.discount.amount, one.json.quote.totalAmount], [7.19, 1]);
+  assert.equal((await book(guest, six)).status, 409);
+  // 7 nights: 0.70, less 20% = 0.56. Still under 1 USD.
+  assert.equal((await quote({ ...six, checkOutDate: daysFromNow(97) })).status, 409);
+  // 5 nights at 100 and 6 at 0.10 are 500.60, less 20% (100.12): sold.
+  assert.equal((await quote({ ...six, checkInDate: daysFromNow(85) })).json.quote.totalAmount, 400.48);
 });
 
 test("only the host edits prices, with valid values, for a villa that exists", async () => {
@@ -267,7 +267,9 @@ test("only the host edits prices, with valid values, for a villa that exists", a
     { weekendPrice: 0 },
     { weekendPrice: 99.999 },
     { weeklyDiscount: 1 },
+    { weeklyDiscount: 0.21 },
     { weeklyDiscount: -0.1 },
+    { monthlyDiscount: 0.25 },
     { monthlyDiscount: 20 },
     { weeklyDiscount: "0.1" },
   ]) {

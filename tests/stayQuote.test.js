@@ -159,7 +159,7 @@ test("a long stay gets the larger discount it qualifies for, never both", () => 
   const weeklyBetter = stayOf(28, 100, { ...fees, weeklyDiscount: 0.15, monthlyDiscount: 0.1 });
   assert.deepEqual(weeklyBetter.discount, { minNights: 7, rate: 0.15, amount: 420 });
   assert.equal(weeklyBetter.totalAmount, 2800 - 420 + 50 + 286);
-  const monthlyOnly = stayOf(10, 100, { ...fees, weeklyDiscount: 0, monthlyDiscount: 0.3 });
+  const monthlyOnly = stayOf(10, 100, { ...fees, weeklyDiscount: 0, monthlyDiscount: 0.2 });
   assert.equal(monthlyOnly.discount, null, "10 nights do not reach the monthly discount");
   assert.equal(stayOf(30, 100, fees).discount, null, "a villa without discounts");
 });
@@ -199,10 +199,11 @@ test("the pricing form's weekend price and discounts", () => {
   });
   assert.deepEqual(ok({ weekendPrice: null }).data, { weekendPrice: null }, "null: weekends at the base price");
   assert.deepEqual(ok({ weeklyDiscount: 0 }).data, { weeklyDiscount: 0 });
+  assert.deepEqual(ok({ weeklyDiscount: 0.2, monthlyDiscount: 0.2 }).data, { weeklyDiscount: 0.2, monthlyDiscount: 0.2 }, "at most 20% (D12)");
   const refused = {
     weekendPrice: [0, -5, 100.001, 100001, "150"],
-    weeklyDiscount: [-0.01, 1, 10, 0.12345, "0.1", null],
-    monthlyDiscount: [-0.01, 1, 20, null],
+    weeklyDiscount: [-0.01, 0.2001, 0.21, 0.5, 1, 10, 0.12345, "0.1", null],
+    monthlyDiscount: [-0.01, 0.25, 1, 20, null],
   };
   for (const [field, values] of Object.entries(refused)) {
     for (const value of values) {

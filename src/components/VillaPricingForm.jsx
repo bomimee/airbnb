@@ -24,10 +24,10 @@ const SECTIONS = [
     ],
   },
   {
-    title: "장기 숙박 할인 (%)",
+    title: "장기 숙박 할인 (%, 최대 20)",
     fields: [
-      { key: "weeklyPercent", label: "7박 이상", step: "0.01", min: "0", max: "99.99" },
-      { key: "monthlyPercent", label: "28박 이상", step: "0.01", min: "0", max: "99.99" },
+      { key: "weeklyPercent", label: "주간 할인 (7박 이상)", step: "0.01", min: "0", max: "20" },
+      { key: "monthlyPercent", label: "월간 할인 (28박 이상)", step: "0.01", min: "0", max: "20" },
     ],
   },
   {
@@ -75,8 +75,10 @@ const changedFields = (draft, saved) => {
   return changes;
 };
 
-// What the host should know about the discounts typed: ones no stay can get,
-// and unusually large ones (a typo would be sold at once).
+// The largest discount, in percent (D12; the server checks it too).
+const MAX_DISCOUNT_PERCENT = 20;
+
+// What the host should know about the discounts typed: ones no stay can get.
 const discountWarningsOf = (draft) => {
   const weekly = Number(draft.weeklyPercent) || 0;
   const monthly = Number(draft.monthlyPercent) || 0;
@@ -85,13 +87,10 @@ const discountWarningsOf = (draft) => {
   if (Number.isInteger(maxNights) && maxNights < 7 && (weekly > 0 || monthly > 0)) {
     warnings.push(`최대 숙박일이 ${maxNights}박이라 할인이 적용될 숙박이 없습니다.`);
   } else if (Number.isInteger(maxNights) && maxNights < 28 && monthly > 0) {
-    warnings.push(`최대 숙박일이 ${maxNights}박이라 28박 이상 할인이 적용될 숙박이 없습니다.`);
+    warnings.push(`최대 숙박일이 ${maxNights}박이라 월간 할인이 적용될 숙박이 없습니다.`);
   }
   if (monthly > 0 && monthly <= weekly) {
-    warnings.push("28박 이상 할인이 7박 이상 할인보다 크지 않아, 28박 이상 숙박에도 7박 이상 할인이 적용됩니다.");
-  }
-  if (weekly >= 50 || monthly >= 50) {
-    warnings.push("할인율이 50% 이상입니다. 저장하면 바로 새 견적에 적용되니 맞는지 확인하세요.");
+    warnings.push("월간 할인이 주간 할인보다 크지 않아, 28박 이상 숙박에도 주간 할인이 적용됩니다.");
   }
   return warnings;
 };
@@ -125,6 +124,10 @@ export default function VillaPricingForm({ villaId }) {
     });
     if (missing) {
       setMessage({ text: "주말 요금 외의 모든 칸에 숫자를 입력하세요.", error: true });
+      return;
+    }
+    if (["weeklyPercent", "monthlyPercent"].some((key) => Number(draft[key]) > MAX_DISCOUNT_PERCENT)) {
+      setMessage({ text: `할인은 ${MAX_DISCOUNT_PERCENT}%까지 정할 수 있습니다.`, error: true });
       return;
     }
     const changes = changedFields(draft, saved);

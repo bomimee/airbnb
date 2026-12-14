@@ -110,8 +110,10 @@ export const rateGroupsOf = (nightly) => {
   return groups;
 };
 
-// "7+ night stay discount (10%)" for a quote's discount.
-export const discountLabel = (discount) => `${discount.minNights}+ night stay discount (${taxPercent(discount.rate)}%)`;
+// "Weekly discount (10%)" (7+ nights) or "Monthly discount (20%)" (28+ nights)
+// for a quote's discount (D12).
+export const discountLabel = (discount) =>
+  `${discount.minNights >= 28 ? "Monthly" : "Weekly"} discount (${taxPercent(discount.rate)}%)`;
 
 // "$1,250" or "$99.90": cents only when there are some.
 export const formatUsd = (amount) => {

@@ -304,8 +304,8 @@ const quoteStay = async ({ villaId, checkInDate, checkOutDate, guests }) => {
   const ruleError = stayRuleError({ checkIn: checkInDate, checkOut: checkOutDate, guests, today: todayInVillaTz(), rules: stayRules });
   if (ruleError) throw Object.assign(new Error(ruleError), { status: 400 });
   const quote = stayQuote(rateFor, checkInDate, checkOutDate, fees);
-  // Nor for less than 1 USD of nights after a long-stay discount (a discount
-  // of 99.99% is valid input, P2-3 review): such a hold could not be paid.
+  // Nor for less than 1 USD of nights after any long-stay discount (P2-3
+  // review): date rules may still price a night below 1 USD (#44, P2-2).
   // In cents: 1.13 − 0.13 is 0.9999999999999999 in floating point.
   if (!(Math.round(quote.nightlyTotal * 100) - Math.round((quote.discount?.amount ?? 0) * 100) >= 100)) {
     throw Object.assign(new Error("This villa is not open for booking yet"), { status: 409 });

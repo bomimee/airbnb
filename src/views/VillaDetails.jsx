@@ -310,8 +310,10 @@ export default function VillaDetails({ onOpenAuth }) {
                   separately)
                 </li>
               )}
-              {showWeekly && <li>Stays of 7+ nights: {taxPercent(pricing.weeklyDiscount)}% off the nightly rate</li>}
-              {showMonthly && <li>Stays of 28+ nights: {taxPercent(pricing.monthlyDiscount)}% off the nightly rate</li>}
+              {showWeekly && <li>Weekly discount (7+ nights): {taxPercent(pricing.weeklyDiscount)}% off the nightly rate</li>}
+              {showMonthly && (
+                <li>Monthly discount (28+ nights): {taxPercent(pricing.monthlyDiscount)}% off the nightly rate</li>
+              )}
             </ul>
           )}
 
