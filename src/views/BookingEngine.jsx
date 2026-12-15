@@ -20,6 +20,7 @@ import {
   canCheckIn,
   canCheckOut,
   checkOutProblem,
+  minNightsFor,
   NIGHTS_NOT_AVAILABLE,
   selectionProblem,
 } from "../../lib/stayPicker.js";
@@ -79,14 +80,15 @@ export default function BookingEngine({ onOpenAuth }) {
   const [calendarMonth, setCalendarMonth] = useState(() => firstOfMonth(initialCheckIn || todayInVillaTz()));
   const { year: currentYear, month: currentMonthNumber } = monthParts(calendarMonth);
 
-  // What the server said: { villaId, key, nights, rules, error }. `nights`
-  // gathers every range loaded for this villa; `key` names the last range
-  // asked for that has answered.
-  const [calendar, setCalendar] = useState({ villaId: null, key: "", nights: {}, rules: null, error: "" });
+  // What the server said: { villaId, key, nights, minNightsOn, rules, error }.
+  // `nights` and `minNightsOn` (each night's minimum stay, P2-5) gather every
+  // range loaded for this villa; `key` names the last range asked for that
+  // has answered.
+  const [calendar, setCalendar] = useState({ villaId: null, key: "", nights: {}, minNightsOn: {}, rules: null, error: "" });
   const [reloads, setReloads] = useState(0);
   const sameVilla = calendar.villaId === selectedVillaId;
   const nights = sameVilla ? calendar.nights : {};
-  const rules = sameVilla ? calendar.rules : null;
+  const rules = sameVilla && calendar.rules ? { ...calendar.rules, minNightsOn: calendar.minNightsOn } : null;
 
   const days = monthGrid(calendarMonth);
   const { from, to } = calendarFetchRange({
@@ -94,7 +96,8 @@ export default function BookingEngine({ onOpenAuth }) {
     gridLast: days[days.length - 1].date,
     checkIn,
     checkOut,
-    minNights: rules?.minNights ?? 1,
+    // Enough look-ahead for the longest minimum stay of a day on screen.
+    minNights: rules ? Math.max(...days.map((day) => minNightsFor(rules, day.date))) : 1,
   });
   const rangeKey = `${selectedVillaId}|${from}|${to}|${reloads}`;
   const loading = !(sameVilla && calendar.key === rangeKey);
@@ -108,12 +111,13 @@ export default function BookingEngine({ onOpenAuth }) {
       setCalendar((prev) => {
         const keep = prev.villaId === selectedVillaId;
         if (!result.ok) {
-          return { ...(keep ? prev : { nights: {}, rules: null }), villaId: selectedVillaId, key: rangeKey, error: result.error };
+          return { ...(keep ? prev : { nights: {}, minNightsOn: {}, rules: null }), villaId: selectedVillaId, key: rangeKey, error: result.error };
         }
         return {
           villaId: selectedVillaId,
           key: rangeKey,
           nights: { ...(keep ? prev.nights : {}), ...result.nights },
+          minNightsOn: { ...(keep ? prev.minNightsOn : {}), ...result.minNightsOn },
           rules: result.rules,
           error: "",
         };
@@ -140,6 +144,9 @@ export default function BookingEngine({ onOpenAuth }) {
     );
   }
   const activeCheckIn = lostProblem ? "" : checkIn;
+  // The minimum stay shown under the calendar: the picked check-in day's (a
+  // season may change it, P2-5), else the villa's.
+  const shownMinNights = rules ? (activeCheckIn ? minNightsFor(rules, activeCheckIn) : rules.minNights) : 1;
   const activeCheckOut = lostProblem ? "" : checkOut;
   const maxGuests = rules?.maxGuests ?? null;
   const activeGuests = maxGuests ? Math.min(guests, maxGuests) : guests;
@@ -502,8 +509,8 @@ export default function BookingEngine({ onOpenAuth }) {
                 </span>
               ) : loading ? (
                 "Checking availability..."
-              ) : rules && rules.minNights > 1 ? (
-                `Minimum stay: ${rules.minNights} nights`
+              ) : shownMinNights > 1 ? (
+                `Minimum stay: ${shownMinNights} nights`
               ) : null}
             </div>
 

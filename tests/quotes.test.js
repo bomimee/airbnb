@@ -230,9 +230,9 @@ test("the host's weekend price and long-stay discounts price quotes, the calenda
 
 test("no night costs under 1 USD, so the cheapest stay is 1 USD", async () => {
   // Rules saved before P2-2 could price a night at 0.10 (#44). Since 012 the
-  // database refuses them as the API does (P2-8). quoteStay's check that a
-  // stay's nights come to at least 1 USD is now a last guard that no valid
-  // data reaches, so no test runs it.
+  // database refuses them as the API does (P2-8). quoteStay still checks that
+  // a stay's nights come to at least 1 USD: a season's percentage can take a
+  // night below it (tests/seasonsApi.test.js).
   const villaId = await env.seedVilla({ price: 1 });
   assert.equal((await setPricing(villaId, { cleaningFee: 0, taxRate: 0, weeklyDiscount: 0.2 })).status, 200);
   await assert.rejects(

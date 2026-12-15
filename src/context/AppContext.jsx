@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import { AppContext } from "./AppContextStore";
 import { mergeVillaConfigs, villaPricingOf } from "../utils/villaHelpers";
 import { addDays } from "../../lib/dates.js";
-import { nightsFromCalendarDays } from "../../lib/stayPicker.js";
+import { minNightsFromCalendarDays, nightsFromCalendarDays } from "../../lib/stayPicker.js";
 
 const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL || "http://localhost:4000";
@@ -776,7 +776,7 @@ export const AppProvider = ({ children }) => {
   // from the public calendar (PLAN P1-3/P1-6). Other guests' bookings and
   // holds count, with nothing about who made them. Signed in, the guest's own
   // holds count as open (a new request of theirs replaces them).
-  // Never throws: { ok: true, nights, rules } or { ok: false, error }.
+  // Never throws: { ok: true, nights, minNightsOn, rules } or { ok: false, error }.
   const fetchVillaCalendar = useCallback(async (villaId, from, to) => {
     try {
       const response = await fetch(
@@ -787,7 +787,12 @@ export const AppProvider = ({ children }) => {
       if (!response.ok) {
         return { ok: false, error: payload.error || "Could not load availability." };
       }
-      return { ok: true, nights: nightsFromCalendarDays(payload.days), rules: payload.stayRules || null };
+      return {
+        ok: true,
+        nights: nightsFromCalendarDays(payload.days),
+        minNightsOn: minNightsFromCalendarDays(payload.days),
+        rules: payload.stayRules || null,
+      };
     } catch {
       return { ok: false, error: "Could not reach the server. Please check your connection." };
     }

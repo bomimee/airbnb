@@ -115,6 +115,7 @@ const APP_TABLES = [
   "external_calendars",
   "ical_exports",
   "payments",
+  "price_seasons",
   "properties",
   "property_photos",
   "property_sections",
@@ -1016,6 +1017,65 @@ test("012: two writes that skip the lock cannot both give a villa's day a price"
   });
 });
 
+// ── 013_price_seasons (PLAN P2-5) ──
+
+test("013: a new table of seasons; nothing else changes, impossible seasons are refused", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("012"), ...quiet });
+    await pool.query("INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('kept', 'Kept', 180, 4)");
+    await pool.query("INSERT INTO date_pricing (villa_id, start_date, end_date, price_per_night) VALUES ('kept', '2027-01-01', '2027-01-05', 300)");
+    const before = {
+      properties: (await pool.query("SELECT * FROM properties")).rows,
+      rules: (await pool.query("SELECT * FROM date_pricing")).rows,
+    };
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("013"), ...quiet })).applied, ["013_price_seasons.sql"]);
+    assert.deepEqual(
+      { properties: (await pool.query("SELECT * FROM properties")).rows, rules: (await pool.query("SELECT * FROM date_pricing")).rows },
+      before,
+      "properties and date rules unchanged",
+    );
+
+    const season = (fields) => {
+      const row = { villa_id: "kept", name: "High", start_date: "2027-07-01", end_date: "2027-07-31", yearly: false, price_per_night: 250, adjust_rate: null, min_nights: null, ...fields };
+      const columns = Object.keys(row);
+      return pool.query(
+        `INSERT INTO price_seasons (${columns.join(", ")}) VALUES (${columns.map((_, i) => `$${i + 1}`).join(", ")}) RETURNING *`,
+        Object.values(row),
+      );
+    };
+    const saved = (await season({})).rows[0];
+    assert.deepEqual(
+      [saved.yearly, saved.price_per_night, saved.adjust_rate, saved.min_nights],
+      [false, "250.00", null, null],
+    );
+    for (const [what, fields] of [
+      ["no price and no rate", { price_per_night: null }],
+      ["both a price and a rate", { adjust_rate: 0.1 }],
+      ["a price under 1 USD", { price_per_night: 0.99 }],
+      ["a rate under -50%", { price_per_night: null, adjust_rate: -0.5001 }],
+      ["a rate over +300%", { price_per_night: null, adjust_rate: 3.0001 }],
+      ["no minimum stay of 0", { min_nights: 0 }],
+      ["no minimum stay over 365", { min_nights: 366 }],
+      ["a blank name", { name: "  " }],
+      ["an end before the start", { start_date: "2027-08-02", end_date: "2027-08-01" }],
+      ["a date before year 1", { start_date: "0001-12-31 BC", end_date: "2027-08-01" }],
+      ["a one-year season over 731 days", { start_date: "2028-01-01", end_date: "2030-01-01" }],
+      ["a yearly season over 365 days", { yearly: true, start_date: "2026-03-01", end_date: "2027-03-01" }],
+      ["a yearly season starting on February 29", { yearly: true, start_date: "2028-02-29", end_date: "2028-03-10" }],
+      ["a yearly season ending on February 29", { yearly: true, start_date: "2028-02-10", end_date: "2028-02-29" }],
+    ]) {
+      await assert.rejects(season(fields), (error) => error.code === "23514", what);
+    }
+    // One-year seasons of a villa never share a night (yearly ones are checked by the server).
+    await assert.rejects(season({ start_date: "2027-07-31", end_date: "2027-08-05" }), (error) => error.code === "23P01");
+    await season({ start_date: "2027-08-01", end_date: "2027-08-05" });
+    await season({ villa_id: "other", start_date: "2027-07-15", end_date: "2027-07-20" });
+    await season({ yearly: true, start_date: "2026-06-01", end_date: "2026-08-31", price_per_night: null, adjust_rate: 0.2, min_nights: 3 });
+    await season({ yearly: true, start_date: "2026-12-20", end_date: "2027-01-05", price_per_night: null, adjust_rate: -0.5 });
+    await season({ start_date: "2028-02-20", end_date: "2028-02-29", price_per_night: 1, min_nights: 365 });
+  });
+});
+
 // Checksums of migrations that may already be applied somewhere. Editing one of
 // these files (even a comment) makes the production server refuse to boot, so it
 // must fail here, before deploying. Add each new file; change an existing value
@@ -1033,6 +1093,7 @@ const PINNED_CHECKSUMS = {
   "010_discount_cap.sql": "3af0d8039d75e425aae51249cfa05e1443f75fc2cf070e7c081dadc2703eae82",
   "011_competitor_listings.sql": "bf1bf34d4ed2b5308caa348d97a3f6fa4701c886a133b5aafe52dee80a66a146",
   "012_price_rule_constraints.sql": "55efbd46ac7000f269d0e768e217c10cf5188831aca8d8c4cee8fbd0ad28a188",
+  "013_price_seasons.sql": "38bc13d15181747b94e22e635995688ab33e5a5ae56bbbf263448d8cfd8ee000",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {

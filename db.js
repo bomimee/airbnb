@@ -3,6 +3,7 @@ import dotenv from "dotenv";
 import { parseBigintAsNumber, parseDateAsString } from "./lib/pgTypes.js";
 import { getMigrationStatus, runMigrations } from "./lib/migrations.js";
 import { eachNight } from "./lib/dates.js";
+import { seasonsShareANight } from "./lib/seasons.js";
 import {
   MAX_HOLDS_PER_GUEST,
   MAX_HOLDS_PER_HOUR,
@@ -1644,6 +1645,91 @@ export const deletePriceRule = (villaId, ruleId) =>
   withLocks([priceRuleLock(villaId)], async (client) => {
     const result = await client.query("DELETE FROM date_pricing WHERE id = $1 AND villa_id = $2 RETURNING id", [
       ruleId,
+      villaId,
+    ]);
+    return result.rows.length > 0;
+  });
+
+// ── Seasons (PLAN P2-5) ──
+
+// A villa's seasons change under one lock: the database keeps one-year seasons
+// from sharing a night (013), but yearly ones only this check does.
+const seasonLock = (villaId) => `price-seasons:${villaId}`;
+const SEASON_COLUMNS =
+  "id, villa_id, name, start_date::text, end_date::text, yearly, price_per_night, adjust_rate, min_nights, created_at";
+
+const seasonsOf = async (db, villaId) =>
+  (await db.query(`SELECT ${SEASON_COLUMNS} FROM price_seasons WHERE villa_id = $1 ORDER BY start_date, id`, [villaId]))
+    .rows;
+
+export const getSeasonsByVillaId = (villaId) => seasonsOf(pool, villaId);
+
+// The villa's seasons of the same kind as `wanted` that share a night with it,
+// other than `exceptId`. A one-year season may sit inside a yearly one.
+const seasonConflicts = (seasons, wanted, exceptId) =>
+  seasons.filter(
+    (season) => String(season.id) !== String(exceptId) && season.yearly === wanted.yearly && seasonsShareANight(season, wanted),
+  );
+
+const asSeasonRow = ({ startDate, endDate, yearly }) => ({ start_date: startDate, end_date: endDate, yearly });
+const seasonValues = (fields) => [
+  fields.name,
+  fields.startDate,
+  fields.endDate,
+  fields.yearly,
+  fields.pricePerNight,
+  fields.adjustRate,
+  fields.minNights,
+];
+
+// The database refused a one-year season for sharing a night with another (a
+// write that skipped the lock got there first; 23P01): answer as the check
+// does, with the seasons it meets now, else a plain 409.
+const refusedSeasonOverlap = (villaId, fields, exceptId = null) => async (error) => {
+  if (error.code !== "23P01") throw error;
+  const conflicts = seasonConflicts(await seasonsOf(pool, villaId), asSeasonRow(fields), exceptId);
+  if (conflicts.length > 0) return { conflicts };
+  throw conflict("These dates were given a season at the same time. Reload and try again.");
+};
+
+// A new season of the villa: { season }, or { conflicts } when a season of the
+// same kind already shares a night with it.
+export const createSeason = (villaId, fields) =>
+  withLocks([seasonLock(villaId)], async (client) => {
+    const conflicts = seasonConflicts(await seasonsOf(client, villaId), asSeasonRow(fields));
+    if (conflicts.length > 0) return { conflicts };
+    const result = await client.query(
+      `INSERT INTO price_seasons (villa_id, name, start_date, end_date, yearly, price_per_night, adjust_rate, min_nights)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       RETURNING ${SEASON_COLUMNS}`,
+      [villaId, ...seasonValues(fields)],
+    );
+    return { season: result.rows[0] };
+  }).catch(refusedSeasonOverlap(villaId, fields));
+
+// The villa's season `seasonId` with every field replaced: { season },
+// { notFound }, or { conflicts } as for a new one (its own old dates aside).
+export const updateSeason = (villaId, seasonId, fields) =>
+  withLocks([seasonLock(villaId)], async (client) => {
+    const seasons = await seasonsOf(client, villaId);
+    if (!seasons.some((season) => String(season.id) === String(seasonId))) return { notFound: true };
+    const conflicts = seasonConflicts(seasons, asSeasonRow(fields), seasonId);
+    if (conflicts.length > 0) return { conflicts };
+    const result = await client.query(
+      `UPDATE price_seasons
+       SET name = $3, start_date = $4, end_date = $5, yearly = $6, price_per_night = $7, adjust_rate = $8, min_nights = $9
+       WHERE id = $1 AND villa_id = $2
+       RETURNING ${SEASON_COLUMNS}`,
+      [seasonId, villaId, ...seasonValues(fields)],
+    );
+    return { season: result.rows[0] };
+  }).catch(refusedSeasonOverlap(villaId, fields, seasonId));
+
+// Whether the villa had the season `seasonId` (now removed).
+export const deleteSeason = (villaId, seasonId) =>
+  withLocks([seasonLock(villaId)], async (client) => {
+    const result = await client.query("DELETE FROM price_seasons WHERE id = $1 AND villa_id = $2 RETURNING id", [
+      seasonId,
       villaId,
     ]);
     return result.rows.length > 0;

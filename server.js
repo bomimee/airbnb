@@ -42,6 +42,10 @@ import {
   createPriceRules,
   updatePriceRule,
   deletePriceRule,
+  getSeasonsByVillaId,
+  createSeason,
+  updateSeason,
+  deleteSeason,
   getVillaReviews,
   hasCompletedBooking,
   createVillaReview,
@@ -85,7 +89,8 @@ import { consecutiveRuns, eachNight, nightsBetween, todayInVillaTz } from "./lib
 import { calendarDays } from "./lib/availability.js";
 import { nightlyRate, stayQuote, villaFees, weekendPriceOf } from "./lib/pricing.js";
 import { cancellationPolicyFor, refundRateFor } from "./lib/cancellation.js";
-import { bookingWindowEnd, stayRuleError, stayRulesOf } from "./lib/stayRules.js";
+import { bookingWindowEnd, stayRuleError, stayRulesOf, stayRulesOn } from "./lib/stayRules.js";
+import { minNightsOn } from "./lib/seasons.js";
 import { paypalAdapterFromEnv, PaymentProviderError } from "./lib/payments/paypal.js";
 import { captureOrderForBooking, createOrderForBooking, handleWebhookEvent, retryUnsentRefunds } from "./lib/payments/checkout.js";
 import { buildCalendar, exportUid, icalTimestamp } from "./lib/ical.js";
@@ -107,6 +112,9 @@ import {
   priceDatesSchema,
   priceRuleEditSchema,
   priceRuleParamSchema,
+  seasonSchema,
+  seasonEditSchema,
+  seasonParamSchema,
   priceRuleSchema,
   propertyPricingSchema,
   unblockQuerySchema,
@@ -297,11 +305,13 @@ app.param("villaId", (req, res, next, villaId) => {
   if (validInput(res, villaParamSchema, { villaId })) next();
 });
 
-// A villa's stay rules, the price of each of its nights (date rules, weekend
-// price, base price) and its fees and long-stay discounts, all from its
-// properties row (PLAN P2-1, P2-3). Quotes, booking totals, the availability
-// endpoint and the public calendar all use it, so the calendar and the quote
-// show what a booking accepts and is charged (invariant 4).
+// A villa's stay rules, the price of each of its nights (date rules, seasons,
+// weekend price, base price) and its fees and long-stay discounts, from its
+// properties row, date rules and seasons (PLAN P2-1, P2-3, P2-5). Quotes,
+// booking totals, the availability endpoint and the public calendar all use
+// it, so the calendar and the quote show what a booking accepts and is
+// charged (invariant 4). A season may set the minimum stay for stays checking
+// in during it: stayRulesFor(checkIn).
 const loadVilla = async (villaId) => {
   const property = await getPropertyByVillaId(villaId);
   if (!property) {
@@ -309,11 +319,14 @@ const loadVilla = async (villaId) => {
   }
   const basePrice = Number(property.price_per_night) || 0;
   const weekendPrice = weekendPriceOf(property);
-  const pricingRules = await getDatePricingByVillaId(villaId);
+  const [pricingRules, seasons] = await Promise.all([getDatePricingByVillaId(villaId), getSeasonsByVillaId(villaId)]);
+  const stayRules = stayRulesOf(property);
   return {
-    stayRules: stayRulesOf(property),
+    stayRules,
+    stayRulesFor: (checkIn) => stayRulesOn(stayRules, seasons, checkIn),
+    minNightsOn: (checkIn) => minNightsOn(seasons, checkIn, stayRules.minNights),
     basePrice,
-    rateFor: (night) => nightlyRate(night, basePrice, pricingRules, weekendPrice),
+    rateFor: (night) => nightlyRate(night, basePrice, pricingRules, weekendPrice, seasons),
     fees: villaFees(property),
   };
 };
@@ -326,16 +339,23 @@ const loadVilla = async (villaId) => {
 // (a villa copied from a config that had none, or an impossible one, P2-1
 // review), so it is never sold for its fees alone.
 const quoteStay = async ({ villaId, checkInDate, checkOutDate, guests }) => {
-  const { stayRules, rateFor, fees, basePrice } = await loadVilla(villaId);
+  const { stayRulesFor, rateFor, fees, basePrice } = await loadVilla(villaId);
   if (!(basePrice >= 1)) {
     throw Object.assign(new Error("This villa is not open for booking yet"), { status: 409 });
   }
-  const ruleError = stayRuleError({ checkIn: checkInDate, checkOut: checkOutDate, guests, today: todayInVillaTz(), rules: stayRules });
+  const ruleError = stayRuleError({
+    checkIn: checkInDate,
+    checkOut: checkOutDate,
+    guests,
+    today: todayInVillaTz(),
+    rules: stayRulesFor(checkInDate),
+  });
   if (ruleError) throw Object.assign(new Error(ruleError), { status: 400 });
   const quote = stayQuote(rateFor, checkInDate, checkOutDate, fees);
   // Nor for less than 1 USD of nights after any long-stay discount (P2-3
-  // review). Since 012 no night costs under 1 USD (P2-8, #44), so this is the
-  // last guard. In cents: 1.13 − 0.13 is 0.9999999999999999 in floating point.
+  // review). Date rules cost at least 1 USD (012, P2-8), but a season's
+  // percentage may take a cheap villa's night below it (P2-5).
+  // In cents: 1.13 − 0.13 is 0.9999999999999999 in floating point.
   if (!(Math.round(quote.nightlyTotal * 100) - Math.round((quote.discount?.amount ?? 0) * 100) >= 100)) {
     throw Object.assign(new Error("This villa is not open for booking yet"), { status: 409 });
   }
@@ -1214,7 +1234,7 @@ app.get("/api/properties/:villaId/calendar", async (req, res) => {
   res.vary("Authorization");
 
   try {
-    const { stayRules, rateFor } = await loadVilla(villaId);
+    const { stayRules, rateFor, minNightsOn: minNightsFrom } = await loadVilla(villaId);
     const takenRanges = await getTakenRanges(villaId, from, to, undefined, {
       openHoldsOf: await optionalViewerId(req),
     });
@@ -1230,7 +1250,12 @@ app.get("/api/properties/:villaId/calendar", async (req, res) => {
         maxGuests: stayRules.maxGuests,
         lastCheckOut: windowEnd,
       },
-      days: calendarDays({ from, to, today, windowEnd, takenRanges, rateFor }),
+      // Each day's minNights: the fewest nights of a stay checking in that
+      // day (a season's, else stayRules.minNights; P2-5).
+      days: calendarDays({ from, to, today, windowEnd, takenRanges, rateFor }).map((day) => ({
+        ...day,
+        minNights: minNightsFrom(day.date),
+      })),
     });
   } catch (error) {
     if (error.status) {
@@ -1332,6 +1357,91 @@ app.delete("/api/properties/:villaId/pricing/:pricingId", authenticate, requireR
     if (error.status) return res.status(error.status).json({ error: error.message });
     console.error("Failed to remove a price rule:", error.message);
     res.status(500).json({ error: "Failed to remove the price" });
+  }
+});
+
+// Seasons (PLAN P2-5, lib/seasons.js). Prices are public, as quotes are, so
+// anyone may read a villa's seasons; hosts and admins change them. Two seasons
+// of one kind never share a night: saving over one is a 409 naming it.
+const SEASON_NOT_FOUND = { error: "Season not found" };
+const seasonDates = (season) =>
+  season.yearly
+    ? `every year ${season.start_date.slice(5)} ~ ${season.end_date.slice(5)}`
+    : `${season.start_date} ~ ${season.end_date}`;
+// A season's minimum stay must fit the villa's longest stay, or no stay could
+// check in during it.
+const seasonStayError = (property, fields) =>
+  fields.minNights !== null && fields.minNights > Number(property.max_nights)
+    ? `minNights: must not be more than the villa's longest stay (${Number(property.max_nights)} nights)`
+    : null;
+const seasonConflict = (res, conflicts) =>
+  res.status(409).json({
+    error: `These dates already have a season: ${conflicts
+      .map((season) => `${season.name} (${seasonDates(season)})`)
+      .join("; ")}. Edit or remove that season first.`,
+    conflicts,
+  });
+
+app.get("/api/properties/:villaId/seasons", async (req, res) => {
+  try {
+    if (!(await getPropertyByVillaId(req.params.villaId))) return res.status(404).json(PROPERTY_NOT_FOUND);
+    res.json(await getSeasonsByVillaId(req.params.villaId));
+  } catch (error) {
+    console.error("Failed to fetch seasons:", error.message);
+    res.status(500).json({ error: "Failed to fetch seasons" });
+  }
+});
+
+app.post("/api/properties/:villaId/seasons", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const { villaId } = req.params;
+  const fields = validInput(res, seasonSchema, req.body);
+  if (!fields) return;
+  try {
+    const property = await getPropertyByVillaId(villaId);
+    if (!property) return res.status(404).json(PROPERTY_NOT_FOUND);
+    const stayError = seasonStayError(property, fields);
+    if (stayError) return res.status(400).json({ error: stayError });
+    const saved = await createSeason(villaId, fields);
+    if (saved.conflicts) return seasonConflict(res, saved.conflicts);
+    res.status(201).json(saved.season);
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error("Failed to save a season:", error.message);
+    res.status(500).json({ error: "Failed to save the season" });
+  }
+});
+
+app.put("/api/properties/:villaId/seasons/:seasonId", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const param = validInput(res, seasonParamSchema, { seasonId: req.params.seasonId });
+  if (!param) return;
+  const fields = validInput(res, seasonEditSchema, req.body);
+  if (!fields) return;
+  try {
+    const property = await getPropertyByVillaId(req.params.villaId);
+    if (!property) return res.status(404).json(PROPERTY_NOT_FOUND);
+    const stayError = seasonStayError(property, fields);
+    if (stayError) return res.status(400).json({ error: stayError });
+    const saved = await updateSeason(req.params.villaId, param.seasonId, fields);
+    if (saved.notFound) return res.status(404).json(SEASON_NOT_FOUND);
+    if (saved.conflicts) return seasonConflict(res, saved.conflicts);
+    res.json(saved.season);
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error("Failed to edit a season:", error.message);
+    res.status(500).json({ error: "Failed to save the season" });
+  }
+});
+
+app.delete("/api/properties/:villaId/seasons/:seasonId", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const param = validInput(res, seasonParamSchema, { seasonId: req.params.seasonId });
+  if (!param) return;
+  try {
+    if (!(await deleteSeason(req.params.villaId, param.seasonId))) return res.status(404).json(SEASON_NOT_FOUND);
+    res.json({ success: true });
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error("Failed to remove a season:", error.message);
+    res.status(500).json({ error: "Failed to remove the season" });
   }
 });
 
@@ -1626,7 +1736,7 @@ app.get("/api/properties/:villaId/availability", async (req, res) => {
       checkIn: checkInDate,
       checkOut: checkOutDate,
       today: todayInVillaTz(),
-      rules: stayRulesOf(property),
+      rules: stayRulesOn(stayRulesOf(property), await getSeasonsByVillaId(villaId), checkInDate),
     });
     if (reason) {
       return res.json({ available: false, reason });
