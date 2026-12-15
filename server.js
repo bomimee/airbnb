@@ -62,14 +62,26 @@ import {
   getImportConflicts,
   takeRateLimitSlot,
   updatePropertyPricing,
+  getVillaConfig,
+  listCompetitorListings,
+  createCompetitorListing,
+  updateCompetitorListing,
+  deleteCompetitorListing,
 } from "./db.js";
+import {
+  listingFromRow,
+  marketReport,
+  MAX_COMPETITORS_PER_VILLA,
+  ourMarketValues,
+  STALE_AFTER_DAYS,
+} from "./lib/marketComparison.js";
 import { requireJwtSecret } from "./lib/secrets.js";
 import { limitSubjectOf, trustProxySetting } from "./lib/clientAddress.js";
 import { MAX_SIGNUPS_PER_IP_PER_HOUR } from "./lib/holds.js";
 import { describeSchemaProblems } from "./lib/migrations.js";
 import { nightsBetween, todayInVillaTz } from "./lib/dates.js";
 import { calendarDays } from "./lib/availability.js";
-import { nightlyRate, stayQuote, villaFees } from "./lib/pricing.js";
+import { nightlyRate, stayQuote, villaFees, weekendPriceOf } from "./lib/pricing.js";
 import { cancellationPolicyFor, refundRateFor } from "./lib/cancellation.js";
 import { bookingWindowEnd, stayRuleError, stayRulesOf } from "./lib/stayRules.js";
 import { paypalAdapterFromEnv, PaymentProviderError } from "./lib/payments/paypal.js";
@@ -86,6 +98,8 @@ import {
   calendarQuerySchema,
   calendarSyncSchema,
   checkInput,
+  competitorListingSchema,
+  competitorParamSchema,
   externalCalendarSchema,
   paypalCaptureSchema,
   propertyPricingSchema,
@@ -268,8 +282,9 @@ app.param("villaId", (req, res, next, villaId) => {
   if (validInput(res, villaParamSchema, { villaId })) next();
 });
 
-// A villa's stay rules, the price of each of its nights and its fees, all from
-// its properties row (PLAN P2-1). Quotes, booking totals, the availability
+// A villa's stay rules, the price of each of its nights (date rules, weekend
+// price, base price) and its fees and long-stay discounts, all from its
+// properties row (PLAN P2-1, P2-3). Quotes, booking totals, the availability
 // endpoint and the public calendar all use it, so the calendar and the quote
 // show what a booking accepts and is charged (invariant 4).
 const loadVilla = async (villaId) => {
@@ -278,11 +293,12 @@ const loadVilla = async (villaId) => {
     throw Object.assign(new Error("Property not found"), { status: 404 });
   }
   const basePrice = Number(property.price_per_night) || 0;
+  const weekendPrice = weekendPriceOf(property);
   const pricingRules = await getDatePricingByVillaId(villaId);
   return {
     stayRules: stayRulesOf(property),
     basePrice,
-    rateFor: (night) => nightlyRate(night, basePrice, pricingRules),
+    rateFor: (night) => nightlyRate(night, basePrice, pricingRules, weekendPrice),
     fees: villaFees(property),
   };
 };
@@ -301,7 +317,14 @@ const quoteStay = async ({ villaId, checkInDate, checkOutDate, guests }) => {
   }
   const ruleError = stayRuleError({ checkIn: checkInDate, checkOut: checkOutDate, guests, today: todayInVillaTz(), rules: stayRules });
   if (ruleError) throw Object.assign(new Error(ruleError), { status: 400 });
-  return stayQuote(rateFor, checkInDate, checkOutDate, fees);
+  const quote = stayQuote(rateFor, checkInDate, checkOutDate, fees);
+  // Nor for less than 1 USD of nights after any long-stay discount (P2-3
+  // review): date rules may still price a night below 1 USD (#44, P2-2).
+  // In cents: 1.13 − 0.13 is 0.9999999999999999 in floating point.
+  if (!(Math.round(quote.nightlyTotal * 100) - Math.round((quote.discount?.amount ?? 0) * 100) >= 100)) {
+    throw Object.assign(new Error("This villa is not open for booking yet"), { status: 409 });
+  }
+  return quote;
 };
 
 const computeRefundPolicy = (booking) => {
@@ -1011,6 +1034,83 @@ app.post("/api/properties/:villaId/ical/calendars/:calendarId/sync", authenticat
     if (error.status) return res.status(error.status).json({ error: error.message });
     console.error("Channel calendar sync failed:", error.message);
     res.status(500).json({ error: "Failed to sync the channel calendar" });
+  }
+});
+
+// Listings like the villa on other channels, with the prices the host read
+// there, against the villa's own (PLAN P2-6, D13). The host types everything;
+// the server never opens the links. Host and admin only: none of it is on a
+// public route. Every answer is the whole report, so the screen redraws from it.
+const PROPERTY_NOT_FOUND = { error: "Property not found" };
+const LISTING_NOT_FOUND = { error: "Listing not found" };
+const competitorReport = async (villaId) => {
+  const property = await getPropertyByVillaId(villaId);
+  if (!property) throw Object.assign(new Error(PROPERTY_NOT_FOUND.error), { status: 404 });
+  const report = marketReport({
+    ours: ourMarketValues(property, await getVillaConfig(villaId)),
+    listings: (await listCompetitorListings(villaId)).map(listingFromRow),
+    today: todayInVillaTz(),
+  });
+  return { ...report, maxListings: MAX_COMPETITORS_PER_VILLA, staleAfterDays: STALE_AFTER_DAYS };
+};
+const withListing = (report, listingId) => ({
+  ...report,
+  listing: report.listings.find((listing) => listing.id === listingId) ?? null,
+});
+
+app.get("/api/properties/:villaId/competitors", authenticate, requireRole("host", "admin"), async (req, res) => {
+  try {
+    res.json(await competitorReport(req.params.villaId));
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error("Failed to load comparable listings:", error.message);
+    res.status(500).json({ error: "Failed to load comparable listings" });
+  }
+});
+
+app.post("/api/properties/:villaId/competitors", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const { villaId } = req.params;
+  const fields = validInput(res, competitorListingSchema, req.body);
+  if (!fields) return;
+  try {
+    if (!(await getPropertyByVillaId(villaId))) return res.status(404).json(PROPERTY_NOT_FOUND);
+    const row = await createCompetitorListing(villaId, fields, MAX_COMPETITORS_PER_VILLA);
+    res.status(201).json(withListing(await competitorReport(villaId), row.id));
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error("Failed to add a comparable listing:", error.message);
+    res.status(500).json({ error: "Failed to add the listing" });
+  }
+});
+
+app.put("/api/properties/:villaId/competitors/:listingId", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const { villaId } = req.params;
+  const param = validInput(res, competitorParamSchema, { listingId: req.params.listingId });
+  if (!param) return;
+  const fields = validInput(res, competitorListingSchema, req.body);
+  if (!fields) return;
+  try {
+    const row = await updateCompetitorListing(villaId, param.listingId, fields);
+    if (!row) return res.status(404).json(LISTING_NOT_FOUND);
+    res.json(withListing(await competitorReport(villaId), row.id));
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error("Failed to save a comparable listing:", error.message);
+    res.status(500).json({ error: "Failed to save the listing" });
+  }
+});
+
+app.delete("/api/properties/:villaId/competitors/:listingId", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const { villaId } = req.params;
+  const param = validInput(res, competitorParamSchema, { listingId: req.params.listingId });
+  if (!param) return;
+  try {
+    if (!(await deleteCompetitorListing(villaId, param.listingId))) return res.status(404).json(LISTING_NOT_FOUND);
+    res.json(await competitorReport(villaId));
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error("Failed to remove a comparable listing:", error.message);
+    res.status(500).json({ error: "Failed to remove the listing" });
   }
 });
 

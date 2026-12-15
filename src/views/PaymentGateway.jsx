@@ -1,6 +1,6 @@
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { AppContext } from "../context/AppContextStore";
-import { taxPercent } from "../utils/villaHelpers";
+import { discountLabel, taxPercent } from "../utils/villaHelpers";
 import { MIN_MINUTES_LEFT_TO_PAY } from "../../lib/holds.js";
 import { CheckCircle, ChevronLeft, Clock, CreditCard, Info } from "lucide-react";
 
@@ -384,6 +384,8 @@ export default function PaymentGateway() {
   // here: picking dates again would replace this hold, and money already taken
   // for it would then only be refunded (PLAN #50).
   const paymentUnderway = ["paying", "processing", "uncertain"].includes(phase);
+  // A long-stay discount (PLAN P2-3): the held booking's, else the quote's.
+  const discount = quote ? quote.discount : currentReservation.discount;
 
   return (
     <div className="container animate-fade-in" style={pageStyle}>
@@ -519,6 +521,12 @@ export default function PaymentGateway() {
               <span>Accommodation Rate</span>
               <span>{money(quote?.nightlyTotal ?? currentReservation.accommodationTotal)}</span>
             </div>
+            {discount && (
+              <div className="flex justify-between" style={{ color: "#22783e" }}>
+                <span>{discountLabel(discount)}</span>
+                <span>-{money(discount.amount)}</span>
+              </div>
+            )}
             <div className="flex justify-between">
               <span>Cleaning Service Fee</span>
               <span>{money(quote?.cleaningFee ?? currentReservation.cleaningFee)}</span>

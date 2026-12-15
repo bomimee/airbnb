@@ -2,6 +2,7 @@ import React, { useContext, useState, useEffect } from "react";
 import { AppContext } from "../context/AppContextStore";
 import {
   formatUsd,
+  taxPercent,
   getCoverFromPhotos,
   getGalleryFromPhotos,
   getSpaceSectionsFromPhotos,
@@ -60,6 +61,13 @@ export default function VillaDetails({ onOpenAuth }) {
   const config = villaConfigs[selectedVillaId] || villaConfigs.sunrise;
   // The price and guest limit bookings use (properties, PLAN P2-1).
   const pricing = villaProperties[selectedVillaId] || null;
+  // A discount is shown only if a stay here can get it: long enough for the
+  // villa's longest stay, and (monthly) larger than the weekly one, which
+  // stays of 28+ nights otherwise get (lib/pricing.js).
+  const showWeekly = Boolean(pricing && pricing.weeklyDiscount > 0 && pricing.maxNights >= 7);
+  const showMonthly = Boolean(
+    pricing && pricing.monthlyDiscount > pricing.weeklyDiscount && pricing.maxNights >= 28,
+  );
   if (!config) {
     return (
       <div
@@ -281,6 +289,33 @@ export default function VillaDetails({ onOpenAuth }) {
             </div>
             <div className="villa-price-badge">Instant booking</div>
           </div>
+
+          {/* Weekend price and long-stay discounts (PLAN P2-3) a stay here can get. */}
+          {pricing && (pricing.weekendPrice !== null || showWeekly || showMonthly) && (
+            <ul
+              style={{
+                listStyle: "none",
+                padding: 0,
+                margin: "0 0 16px",
+                fontSize: "13px",
+                color: "var(--gray-800)",
+                display: "flex",
+                flexDirection: "column",
+                gap: "4px",
+              }}
+            >
+              {pricing.weekendPrice !== null && (
+                <li>
+                  Friday & Saturday nights: {formatUsd(pricing.weekendPrice)} / night (special dates are priced
+                  separately)
+                </li>
+              )}
+              {showWeekly && <li>Weekly discount (7+ nights): {taxPercent(pricing.weeklyDiscount)}% off the nightly rate</li>}
+              {showMonthly && (
+                <li>Monthly discount (28+ nights): {taxPercent(pricing.monthlyDiscount)}% off the nightly rate</li>
+              )}
+            </ul>
+          )}
 
           {searchDates.checkIn && searchDates.checkOut && (
             <div
