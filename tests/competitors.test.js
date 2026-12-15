@@ -5,12 +5,16 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { startTestEnv, daysFromNow } from "./helpers/testEnv.js";
 import { MAX_COMPETITORS_PER_VILLA } from "../lib/marketComparison.js";
+import { PRICE_ADVICE_PER_HOUR } from "../lib/priceAdvice.js";
+import { createFakePriceAdvisor } from "../lib/priceAdvisor/fake.js";
 
 let env;
 let host;
 let guest;
+let setPriceAdvisor;
 before(async () => {
   env = await startTestEnv();
+  ({ setPriceAdvisor } = await import("../server.js"));
   host = await env.createUser({ role: "host" });
   guest = await env.createUser();
 });
@@ -222,4 +226,151 @@ test(`a link is listed once per villa, and a villa keeps at most ${MAX_COMPETITO
   assert.match(over.json.error, new RegExp(`at most ${MAX_COMPETITORS_PER_VILLA}`));
   // Editing one is still allowed when the list is full.
   assert.equal((await edit(villaId, second.json.listing.id, listingInput({ weekdayPrice: 175 }))).status, 200);
+});
+
+// PLAN P2-7: a summary in Korean and suggestions from Claude, on the host's
+// click. Tests use lib/priceAdvisor/fake.js; ANTHROPIC_API_KEY is blank here.
+const advise = (villaId, token = host.token) => env.api(`${pathOf(villaId)}/advice`, { method: "POST", token });
+const withAdvisor = async (advisor, fn) => {
+  setPriceAdvisor(advisor);
+  try {
+    return await fn();
+  } finally {
+    setPriceAdvisor(null);
+  }
+};
+
+test("without ANTHROPIC_API_KEY the summary is off: the report says so and asking is a 503", async () => {
+  const villaId = await pricedVilla();
+  await add(villaId, listingInput());
+  const report = await list(villaId);
+  assert.deepEqual(report.json.priceAdvice, { available: false, perHour: PRICE_ADVICE_PER_HOUR });
+  const res = await advise(villaId);
+  assert.equal(res.status, 503);
+  assert.match(res.json.error, /ANTHROPIC_API_KEY/);
+
+  const fake = createFakePriceAdvisor();
+  await withAdvisor(fake, async () => {
+    assert.deepEqual((await list(villaId)).json.priceAdvice, { available: true, perHour: PRICE_ADVICE_PER_HOUR });
+  });
+  assert.equal(fake.calls.length, 0, "showing the report never asks Claude");
+});
+
+test("the host gets a summary and checked suggestions; only the comparison is sent and no price changes", async () => {
+  const villaId = await pricedVilla();
+  // A booking with a guest on the villa: none of it may reach Claude.
+  await env.seedBooking({ villaId, guestId: guest.id, checkIn: daysFromNow(10), checkOut: daysFromNow(13) });
+  await add(villaId, listingInput({
+    url: "https://www.airbnb.com/rooms/kayu-777",
+    name: "Villa Kayu",
+    note: "host's own note",
+    weekdayPrice: 200,
+    weekendPrice: 250,
+  }));
+  await add(villaId, listingInput({ bedrooms: 5, name: "Five Bedroom Estate" }));
+  const before = (await env.pool.query("SELECT * FROM properties WHERE villa_id = $1", [villaId])).rows[0];
+
+  const fake = createFakePriceAdvisor();
+  fake.nextAnswer({
+    output: {
+      summary: "평일 요금이 비슷한 숙소보다 10% 낮습니다.",
+      suggestions: [
+        { field: "weekdayPrice", value: 195, reason: "중앙값에 가깝게" },
+        { field: "monthlyDiscountPercent", value: 30, reason: "상한을 넘는 제안" },
+      ],
+    },
+  });
+  const res = await withAdvisor(fake, () => advise(villaId));
+  assert.equal(res.status, 200);
+  assert.equal(res.json.summary, "평일 요금이 비슷한 숙소보다 10% 낮습니다.");
+  assert.deepEqual(res.json.suggestions, [{ field: "pricePerNight", current: 180, suggested: 195, reason: "중앙값에 가깝게" }]);
+  assert.equal(res.json.model, fake.model);
+  assert.deepEqual(res.json.basedOn, { similarCount: 1, staleCount: 0 });
+
+  assert.equal(fake.calls.length, 1);
+  const [request] = fake.calls;
+  const data = JSON.parse(request.prompt);
+  assert.equal(data.ourVilla.weekdayPrice, 180);
+  assert.equal(data.ourVilla.maxGuests, 4, "the villa's guest limit");
+  assert.equal(data.listings.length, 1);
+  const sent = JSON.stringify(request);
+  for (const secret of [guest.email, host.email, "Test User", "Villa Kayu", "kayu-777", "host's own note", "Five Bedroom Estate"]) {
+    assert.ok(!sent.includes(secret), secret);
+  }
+
+  const after = (await env.pool.query("SELECT * FROM properties WHERE villa_id = $1", [villaId])).rows[0];
+  assert.deepEqual(after, before, "a suggestion changes nothing");
+});
+
+test("only hosts and admins can ask for a summary", async () => {
+  const villaId = await pricedVilla();
+  await add(villaId, listingInput());
+  const admin = await env.createUser({ role: "admin" });
+  const fake = createFakePriceAdvisor();
+  await withAdvisor(fake, async () => {
+    assert.equal((await advise(villaId, null)).status, 401);
+    assert.equal((await advise(villaId, guest.token)).status, 403);
+    assert.equal(fake.calls.length, 0);
+    assert.equal((await advise(villaId, admin.token)).status, 200);
+  });
+});
+
+test("an unknown villa is a 404 and a villa without a comparable listing a 409; Claude is not asked", async () => {
+  const villaId = await pricedVilla();
+  await add(villaId, listingInput({ bedrooms: 2 }));
+  const fake = createFakePriceAdvisor();
+  await withAdvisor(fake, async () => {
+    assert.equal((await advise("no-such-villa")).status, 404);
+    const none = await advise(villaId);
+    assert.equal(none.status, 409);
+    assert.match(none.json.error, /same number of bedrooms/);
+  });
+  assert.equal(fake.calls.length, 0);
+});
+
+test("a failed, refused or unreadable answer is a 502", async () => {
+  const villaId = await pricedVilla();
+  await add(villaId, listingInput());
+  const fake = createFakePriceAdvisor();
+  fake.nextAnswer({ error: { kind: "unavailable" } });
+  fake.nextAnswer({ error: { kind: "rejected", status: 401 } });
+  fake.nextAnswer({ error: { kind: "refused" } });
+  fake.nextAnswer({ error: { kind: "incomplete" } });
+  fake.nextAnswer({ output: { summary: "", suggestions: [] } });
+  await withAdvisor(fake, async () => {
+    const messages = [];
+    for (let i = 0; i < 5; i++) {
+      const res = await advise(villaId);
+      assert.equal(res.status, 502, `answer ${i}`);
+      messages.push(res.json.error);
+    }
+    assert.match(messages[0], /could not be reached/);
+    assert.match(messages[1], /ANTHROPIC_API_KEY/);
+    assert.match(messages[2], /declined/);
+    assert.match(messages[3], /incomplete/);
+    assert.match(messages[4], /could not be read/);
+  });
+});
+
+test(`one summary at a time per villa, and at most ${PRICE_ADVICE_PER_HOUR} an hour`, async () => {
+  const villaId = await pricedVilla();
+  const otherVilla = await pricedVilla();
+  await add(villaId, listingInput());
+  await add(otherVilla, listingInput());
+  const fake = createFakePriceAdvisor();
+  fake.nextAnswer({ delayMs: 300 });
+  await withAdvisor(fake, async () => {
+    const both = await Promise.all([advise(villaId), advise(villaId)]);
+    assert.deepEqual(both.map((res) => res.status).sort(), [200, 409]);
+    assert.match(both.find((res) => res.status === 409).json.error, /already/);
+
+    for (let i = 1; i < PRICE_ADVICE_PER_HOUR; i++) {
+      assert.equal((await advise(villaId)).status, 200, `summary ${i + 1}`);
+    }
+    const over = await advise(villaId);
+    assert.equal(over.status, 429);
+    assert.ok(Number(over.headers.get("retry-after")) > 0);
+    assert.equal((await advise(otherVilla)).status, 200, "another villa has its own limit");
+  });
+  assert.equal(fake.calls.length, PRICE_ADVICE_PER_HOUR + 1);
 });

@@ -16,6 +16,7 @@ import EmbeddedPostgres from "embedded-postgres";
 import pkg from "pg";
 import { addDays, todayInVillaTz } from "../../lib/dates.js";
 import { PAYMENT_KEY_NAMES } from "../../lib/payments/config.js";
+import { PRICE_ADVISOR_KEY_NAMES } from "../../lib/priceAdvisor/claude.js";
 
 const getFreePort = () =>
   new Promise((resolve, reject) => {
@@ -61,8 +62,9 @@ export const startTestEnv = async () => {
   // own X-Forwarded-For address, so the per-address sign-up limit (P1-8)
   // applies per user, as for real guests.
   process.env.TRUST_PROXY = "loopback";
-  // Payment providers stay off: tests never call the network (fake adapters only).
-  for (const key of PAYMENT_KEY_NAMES) {
+  // Payment providers and Claude stay off: tests never call the network (fake
+  // adapters only).
+  for (const key of [...PAYMENT_KEY_NAMES, ...PRICE_ADVISOR_KEY_NAMES]) {
     process.env[key] = "";
   }
 

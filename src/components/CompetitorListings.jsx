@@ -1,5 +1,5 @@
 import { useContext, useEffect, useState } from "react";
-import { AlertTriangle, ExternalLink, Pencil, Search, Trash2 } from "lucide-react";
+import { AlertTriangle, ExternalLink, Pencil, Search, Sparkles, Trash2 } from "lucide-react";
 import { AppContext } from "../context/AppContextStore";
 import { formatUsd, taxPercent } from "../utils/villaHelpers";
 import { todayInVillaTz } from "../../lib/dates.js";
@@ -8,6 +8,8 @@ import { todayInVillaTz } from "../../lib/dates.js";
 // there, against the villa's own (PLAN P2-6, D13). The host types the link and
 // the numbers; the site never opens the links. The comparison comes from the
 // server (lib/marketComparison.js). Host only (AdminContent).
+// Below the comparison, a summary and suggestions from Claude on the host's
+// click (PLAN P2-7, lib/priceAdvice.js). They change no price.
 
 const box = { padding: "12px 14px", borderRadius: "12px", fontSize: "13px", marginBottom: "16px" };
 const warningBox = {
@@ -41,6 +43,19 @@ const formatDifference = (row) => {
   if (row.difference === 0) return "같음";
   const size = `${Math.abs(row.difference)}${row.unit === "usd" ? "%" : "%p"}`;
   return `${size} ${row.difference > 0 ? "높음" : "낮음"}`;
+};
+
+// The pricing form's fields a suggestion can be for (lib/priceAdvice.js).
+const SUGGESTION_LABELS = {
+  pricePerNight: "평일 1박 (기본가)",
+  weekendPrice: "주말 1박 (금·토 밤)",
+  weeklyDiscount: "주간 할인 (7박 이상)",
+  monthlyDiscount: "월간 할인 (28박 이상)",
+  cleaningFee: "청소비",
+};
+const formatSuggested = (field, value) => {
+  if (field === "weekendPrice" && value === null) return "평일과 같음";
+  return field.endsWith("Discount") ? `${taxPercent(value)}%` : formatUsd(value);
 };
 
 const EMPTY_FORM = {
@@ -150,6 +165,10 @@ export default function CompetitorListings({ villaId, villaName }) {
   const [busy, setBusy] = useState(null); // "save" or "remove-<id>"
   const [confirming, setConfirming] = useState(null); // listing id to remove
   const [message, setMessage] = useState(null); // { kind: "ok" | "error", text }
+  // The last summary, { villaId, data, comparisonKey } (the comparison it was
+  // written for), and the state of asking for one, per villa.
+  const [advice, setAdvice] = useState(null);
+  const [adviceState, setAdviceState] = useState({ villaId: null, busy: false, error: null });
 
   // Reload when the villa's saved prices or bedroom count change elsewhere.
   const pricingKey = JSON.stringify(villaProperties[villaId] ?? null);
@@ -218,6 +237,26 @@ export default function CompetitorListings({ villaId, villaName }) {
 
   const comparison = report?.comparison;
   const full = report && report.listings.length >= report.maxListings;
+  const comparisonKey = JSON.stringify(comparison ?? null);
+  const shownAdvice = advice?.villaId === villaId ? advice : null;
+  const asking = adviceState.villaId === villaId && adviceState.busy;
+  const adviceError = adviceState.villaId === villaId ? adviceState.error : null;
+  const adviceAvailable = report?.priceAdvice?.available === true;
+  // The site has no style for disabled buttons; this one says why it is off.
+  const adviceDisabled = !adviceAvailable || !comparison || comparison.similarCount === 0 || asking;
+
+  const askForAdvice = async () => {
+    setAdviceState({ villaId, busy: true, error: null });
+    const askedFor = comparisonKey;
+    const res = await apiRequest(`/api/properties/${encodeURIComponent(villaId)}/competitors/advice`, { method: "POST" });
+    if (!res.ok) {
+      const wait = res.status === 429 && res.data.retryAfterSeconds ? ` (${Math.ceil(res.data.retryAfterSeconds / 60)}분 뒤 다시)` : "";
+      setAdviceState({ villaId, busy: false, error: `${res.data.error || `HTTP ${res.status}`}${wait}` });
+      return;
+    }
+    setAdvice({ villaId, data: res.data, comparisonKey: askedFor });
+    setAdviceState({ villaId, busy: false, error: null });
+  };
 
   return (
     <div className="card" style={{ padding: "28px", marginBottom: "20px" }}>
@@ -299,6 +338,80 @@ export default function CompetitorListings({ villaId, villaName }) {
             <p style={{ fontSize: "12.5px", color: "var(--gray-500)", margin: "6px 0 0" }}>
               {comparison.otherCount}곳은 침실 수가 달라 비교에서 뺐습니다(목록에는 남아 있습니다).
             </p>
+          )}
+        </div>
+      )}
+
+      {report && (
+        <div style={{ marginBottom: "20px", borderTop: "1px solid var(--gray-200)", paddingTop: "16px" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px", marginBottom: "8px" }}>
+            <h4 style={{ fontSize: "15px", margin: 0, display: "flex", alignItems: "center", gap: "6px" }}>
+              <Sparkles size={16} style={{ color: "var(--secondary)" }} /> Claude 가격 요약
+            </h4>
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{ ...smallButton, flexShrink: 0, ...(adviceDisabled ? { opacity: 0.45, cursor: "not-allowed" } : {}) }}
+              onClick={askForAdvice}
+              disabled={adviceDisabled}
+            >
+              {asking ? "요약을 쓰는 중..." : shownAdvice ? "다시 요약 받기" : "요약 받기"}
+            </button>
+          </div>
+          <p style={{ fontSize: "12.5px", color: "var(--gray-500)", margin: "0 0 10px" }}>
+            {!adviceAvailable
+              ? "서버에 ANTHROPIC_API_KEY가 없어 꺼져 있습니다. 키를 넣고 서버를 다시 시작하면 켜집니다."
+              : comparison.similarCount === 0
+                ? "침실 수가 같은 숙소를 한 곳 이상 넣으면 쓸 수 있습니다."
+                : `위 비교표와 비교 숙소의 스펙·가격만 Claude에 보내 요약과 제안을 받습니다(링크·이름·메모·게스트 정보는 보내지 않음). 누를 때마다 유료 호출 한 번이고, 빌라마다 한 시간에 ${report.priceAdvice.perHour}번까지입니다.`}
+          </p>
+          {asking && <p style={{ fontSize: "12.5px", color: "var(--gray-500)" }}>보통 수십 초 걸립니다.</p>}
+          {adviceError && (
+            <div style={warningBox} role="alert">
+              요약을 받지 못했습니다: {adviceError}
+            </div>
+          )}
+          {shownAdvice && (
+            <div>
+              {shownAdvice.comparisonKey !== comparisonKey && (
+                <p style={{ fontSize: "12.5px", color: "var(--accent)", margin: "0 0 8px", display: "flex", gap: "6px", alignItems: "center" }}>
+                  <AlertTriangle size={14} /> 요약을 받은 뒤 비교가 바뀌었습니다. 다시 받으면 반영됩니다.
+                </p>
+              )}
+              <div style={{ ...infoBox, whiteSpace: "pre-wrap", lineHeight: 1.6 }}>{shownAdvice.data.summary}</div>
+              {shownAdvice.data.suggestions.length === 0 ? (
+                <p style={{ fontSize: "13px", color: "var(--gray-700)" }}>조정 제안은 없습니다.</p>
+              ) : (
+                <div style={{ overflowX: "auto" }}>
+                  <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "13px" }}>
+                    <thead>
+                      <tr style={{ color: "var(--gray-500)" }}>
+                        <th style={{ ...cell, textAlign: "left" }}>제안</th>
+                        <th style={cell}>지금</th>
+                        <th style={cell}>제안 값</th>
+                        <th style={{ ...cell, textAlign: "left", whiteSpace: "normal" }}>이유</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {shownAdvice.data.suggestions.map((suggestion) => (
+                        <tr key={suggestion.field}>
+                          <td style={{ ...cell, textAlign: "left" }}>{SUGGESTION_LABELS[suggestion.field] ?? suggestion.field}</td>
+                          <td style={cell}>{formatSuggested(suggestion.field, suggestion.current)}</td>
+                          <td style={{ ...cell, fontWeight: 700 }}>{formatSuggested(suggestion.field, suggestion.suggested)}</td>
+                          <td style={{ ...cell, textAlign: "left", whiteSpace: "normal" }}>{suggestion.reason}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+              <p style={{ fontSize: "12px", color: "var(--gray-500)", margin: "8px 0 0" }}>
+                제안일 뿐 요금은 바뀌지 않았습니다. 바꾸려면 아래 요금 폼에서 저장하세요. · 비교 숙소{" "}
+                {shownAdvice.data.basedOn.similarCount}곳
+                {shownAdvice.data.basedOn.staleCount > 0 && ` (오래된 확인 ${shownAdvice.data.basedOn.staleCount}곳 포함)`} ·{" "}
+                {shownAdvice.data.model}
+              </p>
+            </div>
           )}
         </div>
       )}
