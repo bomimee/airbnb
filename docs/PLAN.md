@@ -97,6 +97,8 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
 
 36. (C) `bookings.guest_id`와 `payments.booking_id`가 `ON DELETE CASCADE`다(HEAD 스키마를 기준선에 그대로 옮김). 지금은 사용자·예약을 지우는 코드가 없지만, 계정 삭제가 생기면 그 사용자의 예약과 결제 기록이 함께 사라진다. 계정 삭제·익명화를 만들기 전에 새 마이그레이션으로 `RESTRICT`로 바꾼다 → P5-3
 37. (C) `.env`의 Neon DB가 어떤 코드로 만들어졌는지 모른다. git 기록상 7월 초에는 옛 스키마 파일(villa_id 없는 bookings)로 만든 DB를 썼을 가능성이 있고, `test` 브랜치 러너가 `schema_migrations(version, applied_at)`와 다른 스키마 변경을 남겼을 수도 있다. 001은 이런 형태를 만나면 아무것도 바꾸지 않고 멈추도록 했다. 실제 형태는 소유자가 `npm run migrate`를 실행할 때 드러난다 → P1-2 소유자 할 일
+    - 2026-12-15 확인: production에서 딴 `dev` 브랜치에 `test` 브랜치 러너의 `schema_migrations(version, applied_at)`가 있었고 `001_core_stability`만 기록돼 있었다. 그래서 P1-2 이후 코드는 이 DB로 부팅할 수 없었다. 그 러너(`test` 브랜치 `sql/migrations/001_core_stability.sql`)는 bookings에 `villa_id`·`property_id`·`host_id`를, users에 `email_verified`·`token_version`을 더하고 `payments`·`auth_challenges`를 만들었다. 지운 데이터는 없다. 소유자가 dev 브랜치에서 옛 표의 이름만 `schema_migrations_test_branch`로 바꾸고 `npm run migrate`로 001~011을 적용했다. 그 브랜치로 띄운 서버에서 사진과 대표 사진이 정상으로 보였다.
+    - production에는 아직 하지 않았다(소유자 결정). 순서: Neon에서 production 백업 브랜치를 만든다 → production에서 같은 이름 변경을 한다 → `.env`(production)로 `npm run migrate`를 실행한다. 그 전까지 지금 코드로는 production에 서버를 띄울 수 없다.
 
 **P1-3 리뷰에서 추가로 확인 (2026-12-11)**
 
