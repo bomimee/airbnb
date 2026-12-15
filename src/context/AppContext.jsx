@@ -412,42 +412,47 @@ export const AppProvider = ({ children }) => {
     }
   }, []);
 
-  const addDatePricing = useCallback(async (villaId, startDate, endDate, pricePerNight, label) => {
+  // Price rule changes (PLAN P2-2): { ok } after reloading the villa's rules,
+  // or { ok: false, message } with the server's reason (a 409 names the dates
+  // that already have a price).
+  const changeDatePricing = useCallback(async (villaId, path, method, body, failure) => {
     try {
-      const response = await fetch(`${API_BASE_URL}/api/properties/${villaId}/pricing`, {
-        method: "POST",
+      const response = await fetch(`${API_BASE_URL}/api/properties/${villaId}/pricing${path}`, {
+        method,
         headers: {
-          "Content-Type": "application/json",
+          ...(body ? { "Content-Type": "application/json" } : {}),
           ...(authTokenRef.current ? { Authorization: `Bearer ${authTokenRef.current}` } : {}),
         },
-        body: JSON.stringify({ startDate, endDate, pricePerNight, label }),
+        body: body ? JSON.stringify(body) : undefined,
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        return { ok: false, message: payload.error || "Failed to add pricing" };
-      }
+      if (!response.ok) return { ok: false, message: payload.error || failure };
       await fetchDatePricing(villaId);
       return { ok: true };
     } catch (error) {
-      console.error("[addDatePricing] failed:", error);
-      return { ok: false, message: error.message || "Failed to add pricing" };
+      console.error(`[${method} pricing] failed:`, error);
+      return { ok: false, message: failure };
     }
   }, [fetchDatePricing]);
 
-  const removeDatePricing = useCallback(async (villaId, pricingId) => {
-    try {
-      const response = await fetch(`${API_BASE_URL}/api/properties/${villaId}/pricing/${pricingId}`, {
-        method: "DELETE",
-        headers: authTokenRef.current ? { Authorization: `Bearer ${authTokenRef.current}` } : {},
-      });
-      if (!response.ok) throw new Error("Failed to delete pricing");
-      await fetchDatePricing(villaId);
-      return true;
-    } catch (error) {
-      console.error("[removeDatePricing] failed:", error);
-      return false;
-    }
-  }, [fetchDatePricing]);
+  // One price for days picked one by one ("YYYY-MM-DD"); the server saves one
+  // rule per run of days in a row, all or none.
+  const setPriceForDates = useCallback(
+    (villaId, dates, pricePerNight, label) =>
+      changeDatePricing(villaId, "", "POST", { dates, pricePerNight, label }, "Could not save the price"),
+    [changeDatePricing],
+  );
+
+  const updateDatePricing = useCallback(
+    (villaId, pricingId, { startDate, endDate, pricePerNight, label }) =>
+      changeDatePricing(villaId, `/${pricingId}`, "PUT", { startDate, endDate, pricePerNight, label }, "Could not save the price"),
+    [changeDatePricing],
+  );
+
+  const removeDatePricing = useCallback(
+    (villaId, pricingId) => changeDatePricing(villaId, `/${pricingId}`, "DELETE", null, "Could not remove the price"),
+    [changeDatePricing],
+  );
 
   const fetchAllPropertyPhotos = useCallback(async () => {
     try {
@@ -1172,7 +1177,8 @@ export const AppProvider = ({ children }) => {
         fetchBookings,
         datePricing,
         fetchDatePricing,
-        addDatePricing,
+        setPriceForDates,
+        updateDatePricing,
         removeDatePricing,
         searchDates,
         setSearchDates,

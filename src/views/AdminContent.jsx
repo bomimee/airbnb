@@ -27,14 +27,21 @@ import {
   Calendar,
   Lock,
   Unlock,
+  Pencil,
 } from "lucide-react";
 import {
+  consecutiveRuns,
   dayOfMonth,
+  eachNight,
   firstOfMonth,
   monthGrid,
   monthParts,
   todayInVillaTz,
 } from "../../lib/dates.js";
+
+// The most days one price may be set on at once, as POST
+// /api/properties/:villaId/pricing accepts (lib/validation.js MAX_PRICE_DATES).
+const MAX_PICKED_DATES = 366;
 
 const VILLA_IDS = ["sunrise", "sunset"];
 const VILLA_LABELS = { sunrise: "Sunrise Villa", sunset: "Sunset Villa" };
@@ -76,7 +83,8 @@ export default function AdminContent() {
     toggleDateBlock,
     datePricing,
     fetchDatePricing,
-    addDatePricing,
+    setPriceForDates,
+    updateDatePricing,
     removeDatePricing,
     setPropertyCover,
     reorderPropertyPhotos,
@@ -98,9 +106,14 @@ export default function AdminContent() {
   // First day of the month on display (YYYY-MM-DD), starting at the villa's month.
   const [calendarMonth, setCalendarMonth] = useState(() => firstOfMonth(todayInVillaTz()));
   const [calendarMode, setCalendarMode] = useState("block");
-  const [pricingRange, setPricingRange] = useState({ start: null, end: null });
-  const [pricingDraft, setPricingDraft] = useState({ price: "", label: "" });
-  const [showPricingModal, setShowPricingModal] = useState(false);
+  // Price setting (PLAN P2-2): the days picked one by one, the last day clicked
+  // (Shift+click adds the days from it), a hint under the calendar, and the
+  // open price form: null, { dates } for the picked days, or { ruleId, ... }
+  // to edit a saved price.
+  const [pickedDates, setPickedDates] = useState(() => new Set());
+  const [pickAnchor, setPickAnchor] = useState(null);
+  const [pickHint, setPickHint] = useState("");
+  const [pricingForm, setPricingForm] = useState(null);
 
   const config = villaConfigs[activeVilla];
   if (!config) {
@@ -138,6 +151,98 @@ export default function AdminContent() {
       setSaveError("");
       setStatusMessage("");
     }, 4000);
+  };
+
+  // ── Price setting (PLAN P2-2) ──
+  // A night has at most one price rule; the server answers 409 for days that
+  // already have one, so those days are not picked here.
+  const today = todayInVillaTz();
+  const villaPriceRules = datePricing[activeVilla] || [];
+  const priceRuleOn = (date) => villaPriceRules.find((rule) => date >= rule.start_date && date <= rule.end_date);
+  const shortDate = (date) =>
+    `${date.slice(0, 4) === today.slice(0, 4) ? "" : `${date.slice(0, 4)}/`}${Number(date.slice(5, 7))}/${Number(date.slice(8, 10))}`;
+  const describeRuns = (dates) =>
+    consecutiveRuns(dates)
+      .map((run) => (run.startDate === run.endDate ? shortDate(run.startDate) : `${shortDate(run.startDate)}~${shortDate(run.endDate)}`))
+      .join(", ");
+
+  const clearPicked = () => {
+    setPickedDates(new Set());
+    setPickAnchor(null);
+    setPickHint("");
+  };
+
+  // A click picks or unpicks the day; Shift+click picks every day from the
+  // last day clicked, leaving out days that already have a price.
+  const pickDay = (date, withRange) => {
+    if (priceRuleOn(date)) {
+      setPickHint(`${shortDate(date)}에는 이미 가격이 있습니다. 아래 목록에서 수정하거나 삭제하세요.`);
+      return;
+    }
+    const next = new Set(pickedDates);
+    let skipped = 0;
+    if (withRange && pickAnchor && pickAnchor !== date) {
+      const [from, to] = pickAnchor < date ? [pickAnchor, date] : [date, pickAnchor];
+      for (const day of [...eachNight(from, to), to]) {
+        if (day < today) continue;
+        if (priceRuleOn(day)) skipped += 1;
+        else next.add(day);
+      }
+    } else if (next.has(date)) {
+      next.delete(date);
+    } else {
+      next.add(date);
+    }
+    if (next.size > MAX_PICKED_DATES) {
+      setPickHint(`한 번에 ${MAX_PICKED_DATES}일까지 고를 수 있습니다.`);
+      return;
+    }
+    setPickedDates(next);
+    setPickAnchor(date);
+    setPickHint(skipped > 0 ? `이미 가격이 있는 ${skipped}일은 빼고 골랐습니다.` : "");
+  };
+
+  const openPickedForm = () =>
+    setPricingForm({ dates: [...pickedDates].sort(), price: "", label: "", error: "", saving: false });
+  const openRuleForm = (rule) =>
+    setPricingForm({
+      ruleId: rule.id,
+      startDate: rule.start_date,
+      endDate: rule.end_date,
+      price: String(Number(rule.price_per_night)),
+      label: rule.label || "",
+      error: "",
+      saving: false,
+    });
+  const editPricingForm = (changes) => setPricingForm((form) => form && { ...form, ...changes, error: "" });
+
+  const savePricingForm = async () => {
+    const form = pricingForm;
+    const price = Number(form.price);
+    if (form.price === "" || !Number.isFinite(price)) {
+      editPricingForm({ error: "1박 요금을 입력해 주세요." });
+      return;
+    }
+    setPricingForm({ ...form, saving: true, error: "" });
+    const fields = { pricePerNight: price, label: form.label };
+    const result = form.ruleId
+      ? await updateDatePricing(activeVilla, form.ruleId, { ...fields, startDate: form.startDate, endDate: form.endDate })
+      : await setPriceForDates(activeVilla, form.dates, fields.pricePerNight, fields.label);
+    if (!result.ok) {
+      setPricingForm((current) => current && { ...current, saving: false, error: result.message });
+      return;
+    }
+    setPricingForm(null);
+    if (!form.ruleId) clearPicked();
+    showSaved();
+  };
+
+  const removePriceRule = async (rule) => {
+    const price = Number(rule.price_per_night);
+    if (!window.confirm(`${rule.start_date} ~ ${rule.end_date} 1박 $${price} 가격을 삭제할까요?`)) return;
+    const result = await removeDatePricing(activeVilla, rule.id);
+    if (result.ok) showSaved();
+    else showSaveError(result.message);
   };
 
   useEffect(() => {
@@ -434,7 +539,7 @@ export default function AdminContent() {
           <button
             key={id}
             className="btn btn-secondary"
-            onClick={() => setActiveVilla(id)}
+            onClick={() => { setActiveVilla(id); clearPicked(); setPricingForm(null); }}
             style={{
               flex: 1,
               maxWidth: "220px",
@@ -471,7 +576,7 @@ export default function AdminContent() {
         <div className="flex gap-2" style={{ marginBottom: "20px" }}>
           <button
             className="btn btn-secondary"
-            onClick={() => { setCalendarMode("block"); setPricingRange({ start: null, end: null }); }}
+            onClick={() => { setCalendarMode("block"); clearPicked(); }}
             style={{
               padding: "8px 16px",
               fontSize: "13px",
@@ -487,7 +592,7 @@ export default function AdminContent() {
           </button>
           <button
             className="btn btn-secondary"
-            onClick={() => { setCalendarMode("pricing"); setPricingRange({ start: null, end: null }); }}
+            onClick={() => { setCalendarMode("pricing"); clearPicked(); }}
             style={{
               padding: "8px 16px",
               fontSize: "13px",
@@ -503,7 +608,7 @@ export default function AdminContent() {
           </button>
         </div>
 
-        {calendarMode === "pricing" && pricingRange.start && (
+        {calendarMode === "pricing" && (
           <div
             style={{
               padding: "12px 16px",
@@ -514,25 +619,41 @@ export default function AdminContent() {
               display: "flex",
               alignItems: "center",
               gap: "12px",
+              flexWrap: "wrap",
               fontSize: "13px",
             }}
           >
-            <span>
-              선택 범위: <strong>{pricingRange.start}</strong>
-              {pricingRange.end ? <> ~ <strong>{pricingRange.end}</strong></> : " (종료일 선택)"}
-            </span>
-            <button
-              onClick={() => setPricingRange({ start: null, end: null })}
-              style={{
-                background: "none",
-                border: "none",
-                color: "var(--gray-500)",
-                cursor: "pointer",
-                padding: "2px",
-              }}
-            >
-              <X size={14} />
-            </button>
+            {pickedDates.size === 0 ? (
+              <span style={{ color: "var(--gray-500)" }}>
+                가격을 정할 날짜를 눌러 고르세요. Shift+클릭하면 마지막으로 누른 날부터 그날까지 한 번에 고릅니다.
+              </span>
+            ) : (
+              <>
+                <span style={{ flex: "1 1 200px" }}>
+                  선택한 <strong>{pickedDates.size}일</strong>
+                  <span style={{ color: "var(--gray-500)", marginLeft: "8px" }}>{describeRuns([...pickedDates])}</span>
+                </span>
+                <button
+                  className="btn btn-primary"
+                  onClick={openPickedForm}
+                  style={{ padding: "6px 14px", fontSize: "13px" }}
+                >
+                  선택한 {pickedDates.size}일에 가격 설정
+                </button>
+                <button
+                  className="btn btn-secondary"
+                  onClick={clearPicked}
+                  style={{ padding: "6px 12px", fontSize: "13px", display: "flex", alignItems: "center", gap: "4px" }}
+                >
+                  <X size={14} /> 선택 해제
+                </button>
+              </>
+            )}
+            {pickHint && (
+              <span role="status" style={{ flexBasis: "100%", color: "var(--accent)", fontSize: "12px" }}>
+                {pickHint}
+              </span>
+            )}
           </div>
         )}
 
@@ -599,19 +720,9 @@ export default function AdminContent() {
           const villaBlocks = blockedDates[activeVilla] || [];
           // Nights booked on other channels (PLAN P1-7): not unblockable here.
           const villaImported = importedDates[activeVilla] || {};
-          const villaPricing = datePricing[activeVilla] || [];
-          const today = todayInVillaTz();
-
           const isDateBlocked = (ds) => villaBlocks.includes(ds);
-          const getPricingForDate = (ds) =>
-            villaPricing.find((p) => ds >= p.start_date && ds <= p.end_date);
-          const isInRange = (ds) => {
-            if (!pricingRange.start || !pricingRange.end) return false;
-            return ds >= pricingRange.start && ds <= pricingRange.end;
-          };
-          const isSelectedStart = (ds) => pricingRange.start === ds;
 
-          const handleDayClick = (day) => {
+          const handleDayClick = (day, event) => {
             const ds = day.date;
             if (ds < today) return;
 
@@ -619,15 +730,7 @@ export default function AdminContent() {
               if (villaImported[ds] && !isDateBlocked(ds)) return;
               toggleDateBlock(activeVilla, ds);
             } else {
-              if (!pricingRange.start || (pricingRange.start && pricingRange.end)) {
-                setPricingRange({ start: ds, end: null });
-              } else {
-                const s = pricingRange.start;
-                const e = ds > s ? ds : s;
-                const start = ds > s ? s : ds;
-                setPricingRange({ start, end: e });
-                setShowPricingModal(true);
-              }
+              pickDay(ds, event.shiftKey);
             }
           };
 
@@ -636,16 +739,19 @@ export default function AdminContent() {
               {days.map((day) => {
                 const blocked = isDateBlocked(day.date);
                 const channel = villaImported[day.date];
-                const pricing = getPricingForDate(day.date);
-                const inRange = isInRange(day.date);
-                const selStart = isSelectedStart(day.date);
+                const pricing = priceRuleOn(day.date);
+                const picked = calendarMode === "pricing" && pickedDates.has(day.date);
                 const past = day.date < today;
 
                 let bg = "transparent";
                 let color = "var(--neutral-dark)";
                 let fontWeight = "normal";
 
-                if (!day.isCurrentMonth) {
+                if (picked) {
+                  bg = "var(--secondary)";
+                  color = "#fff";
+                  fontWeight = "700";
+                } else if (!day.isCurrentMonth) {
                   color = "var(--gray-300)";
                 } else if (blocked) {
                   bg = "var(--primary)";
@@ -653,13 +759,6 @@ export default function AdminContent() {
                 } else if (channel) {
                   bg = "rgba(37, 99, 235, 0.08)";
                   color = "#1D4ED8";
-                } else if (selStart) {
-                  bg = "var(--secondary)";
-                  color = "#fff";
-                  fontWeight = "700";
-                } else if (inRange) {
-                  bg = "rgba(37, 99, 235, 0.1)";
-                  color = "var(--secondary)";
                 } else if (pricing) {
                   bg = "rgba(37, 99, 235, 0.15)";
                   color = "var(--secondary)";
@@ -669,7 +768,8 @@ export default function AdminContent() {
                 return (
                   <button
                     key={day.date}
-                    onClick={() => handleDayClick(day)}
+                    onClick={(event) => handleDayClick(day, event)}
+                    aria-pressed={calendarMode === "pricing" ? picked : undefined}
                     disabled={past}
                     title={channel ? `Booked on ${channel} (imported; cancel it on that channel)` : undefined}
                     style={{
@@ -680,9 +780,7 @@ export default function AdminContent() {
                       justifyContent: "center",
                       backgroundColor: bg,
                       color: color,
-                      border: selStart
-                        ? "2px solid var(--secondary)"
-                        : channel && !blocked && day.isCurrentMonth
+                      border: channel && !blocked && day.isCurrentMonth
                           ? "1px dashed #2563EB"
                           : "1px solid transparent",
                       borderRadius: "var(--border-radius-sm)",
@@ -727,12 +825,12 @@ export default function AdminContent() {
             <span style={{ width: "10px", height: "10px", backgroundColor: "rgba(37, 99, 235, 0.15)", border: "1px solid var(--secondary)", borderRadius: "2px" }} /> 가격 설정됨
           </span>
           <span className="flex align-center gap-1">
-            <span style={{ width: "10px", height: "10px", backgroundColor: "rgba(37, 99, 235, 0.1)", borderRadius: "2px" }} /> 범위 선택중
+            <span style={{ width: "10px", height: "10px", backgroundColor: "var(--secondary)", borderRadius: "2px" }} /> 선택됨
           </span>
         </div>
 
-        {/* Pricing Modal */}
-        {showPricingModal && (
+        {/* Price form: the picked days, or a saved price being edited */}
+        {pricingForm && (
           <div
             style={{
               position: "fixed",
@@ -743,25 +841,60 @@ export default function AdminContent() {
               justifyContent: "center",
               zIndex: 9999,
             }}
-            onClick={() => setShowPricingModal(false)}
+            onClick={() => !pricingForm.saving && setPricingForm(null)}
           >
             <div
               className="card"
-              style={{ padding: "28px", width: "380px", maxWidth: "90vw" }}
+              role="dialog"
+              aria-label={pricingForm.ruleId ? "가격 수정" : "가격 설정"}
+              style={{ padding: "28px", width: "400px", maxWidth: "90vw" }}
               onClick={(e) => e.stopPropagation()}
             >
-              <h3 style={{ fontSize: "16px", marginBottom: "16px" }}>가격 설정</h3>
-              <p style={{ fontSize: "13px", color: "var(--gray-500)", marginBottom: "16px" }}>
-                {pricingRange.start} ~ {pricingRange.end} 기간의 1박 요금을 설정하세요.
-              </p>
+              <h3 style={{ fontSize: "16px", marginBottom: "16px" }}>{pricingForm.ruleId ? "가격 수정" : "가격 설정"}</h3>
+              {pricingForm.ruleId ? (
+                <div className="flex gap-2">
+                  <div className="form-group" style={{ flex: 1 }}>
+                    <label>시작일</label>
+                    <input
+                      type="date"
+                      className="form-control"
+                      value={pricingForm.startDate}
+                      onChange={(e) => editPricingForm({ startDate: e.target.value })}
+                    />
+                  </div>
+                  <div className="form-group" style={{ flex: 1 }}>
+                    <label>마지막 날 (포함)</label>
+                    <input
+                      type="date"
+                      className="form-control"
+                      min={pricingForm.startDate}
+                      value={pricingForm.endDate}
+                      onChange={(e) => editPricingForm({ endDate: e.target.value })}
+                    />
+                  </div>
+                </div>
+              ) : (
+                <p style={{ fontSize: "13px", color: "var(--gray-500)", marginBottom: "16px", lineHeight: 1.5 }}>
+                  선택한 <strong style={{ color: "var(--neutral-dark)" }}>{pricingForm.dates.length}일</strong>의 1박 요금을 정합니다.
+                  <br />
+                  {describeRuns(pricingForm.dates)}
+                  {consecutiveRuns(pricingForm.dates).length > 1 && (
+                    <>
+                      <br />
+                      이어진 날짜끼리 묶어 {consecutiveRuns(pricingForm.dates).length}개의 가격으로 저장됩니다.
+                    </>
+                  )}
+                </p>
+              )}
               <div className="form-group">
                 <label>1박 요금 (USD)</label>
                 <input
                   type="number"
                   className="form-control"
                   min="1"
-                  value={pricingDraft.price}
-                  onChange={(e) => setPricingDraft((p) => ({ ...p, price: e.target.value }))}
+                  step="0.01"
+                  value={pricingForm.price}
+                  onChange={(e) => editPricingForm({ price: e.target.value })}
                   placeholder="예: 250"
                 />
               </div>
@@ -770,45 +903,33 @@ export default function AdminContent() {
                 <input
                   type="text"
                   className="form-control"
-                  value={pricingDraft.label}
-                  onChange={(e) => setPricingDraft((p) => ({ ...p, label: e.target.value }))}
+                  maxLength={80}
+                  value={pricingForm.label}
+                  onChange={(e) => editPricingForm({ label: e.target.value })}
                   placeholder="예: 성수기, 연말 특가"
                 />
               </div>
+              {pricingForm.error && (
+                <div
+                  role="alert"
+                  style={{
+                    marginBottom: "16px",
+                    padding: "10px 14px",
+                    borderRadius: "10px",
+                    backgroundColor: "rgba(231, 111, 81, 0.12)",
+                    color: "var(--accent)",
+                    fontSize: "13px",
+                    border: "1px solid rgba(231, 111, 81, 0.2)",
+                  }}
+                >
+                  {pricingForm.error}
+                </div>
+              )}
               <div className="flex gap-2">
-                <button
-                  className="btn btn-primary"
-                  style={{ flex: 1 }}
-                  onClick={async () => {
-                    if (!pricingDraft.price) return;
-                    const result = await addDatePricing(
-                      activeVilla,
-                      pricingRange.start,
-                      pricingRange.end,
-                      Number(pricingDraft.price),
-                      pricingDraft.label,
-                    );
-                    if (result && result.ok) {
-                      setShowPricingModal(false);
-                      setPricingRange({ start: null, end: null });
-                      setPricingDraft({ price: "", label: "" });
-                    } else {
-                      showSaveError(
-                        result?.message || "가격 설정에 실패했습니다. 기간이 겹치지 않는지 확인해 주세요.",
-                      );
-                    }
-                  }}
-                >
-                  저장
+                <button className="btn btn-primary" style={{ flex: 1 }} disabled={pricingForm.saving} onClick={savePricingForm}>
+                  {pricingForm.saving ? "저장 중..." : "저장"}
                 </button>
-                <button
-                  className="btn btn-secondary"
-                  onClick={() => {
-                    setShowPricingModal(false);
-                    setPricingRange({ start: null, end: null });
-                    setPricingDraft({ price: "", label: "" });
-                  }}
-                >
+                <button className="btn btn-secondary" disabled={pricingForm.saving} onClick={() => setPricingForm(null)}>
                   취소
                 </button>
               </div>
@@ -816,12 +937,12 @@ export default function AdminContent() {
           </div>
         )}
 
-        {/* Pricing List */}
-        {(datePricing[activeVilla] || []).length > 0 && (
+        {/* Saved prices */}
+        {villaPriceRules.length > 0 && (
           <div style={{ marginTop: "20px", borderTop: "1px solid var(--gray-200)", paddingTop: "16px" }}>
             <h4 style={{ fontSize: "14px", marginBottom: "12px", color: "var(--gray-700)" }}>설정된 가격</h4>
             <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-              {(datePricing[activeVilla] || []).map((entry) => (
+              {villaPriceRules.map((entry) => (
                 <div
                   key={entry.id}
                   style={{
@@ -836,9 +957,9 @@ export default function AdminContent() {
                   }}
                 >
                   <div>
-                    <strong style={{ color: "var(--secondary)" }}>${entry.price_per_night}/박</strong>
+                    <strong style={{ color: "var(--secondary)" }}>${Number(entry.price_per_night)}/박</strong>
                     <span style={{ color: "var(--gray-500)", marginLeft: "8px" }}>
-                      {entry.start_date} ~ {entry.end_date}
+                      {entry.start_date === entry.end_date ? entry.start_date : `${entry.start_date} ~ ${entry.end_date}`}
                     </span>
                     {entry.label && (
                       <span style={{ marginLeft: "8px", fontSize: "11px", color: "var(--gray-500)" }}>
@@ -846,18 +967,26 @@ export default function AdminContent() {
                       </span>
                     )}
                   </div>
-                  <button
-                    onClick={() => removeDatePricing(activeVilla, entry.id)}
-                    style={{
-                      background: "none",
-                      border: "none",
-                      color: "var(--danger)",
-                      cursor: "pointer",
-                      padding: "4px",
-                    }}
-                  >
-                    <Trash2 size={14} />
-                  </button>
+                  <div className="flex gap-1">
+                    {entry.end_date >= today && (
+                      <button
+                        onClick={() => openRuleForm(entry)}
+                        title="수정"
+                        aria-label={`${entry.start_date} ~ ${entry.end_date} 가격 수정`}
+                        style={{ background: "none", border: "none", color: "var(--secondary)", cursor: "pointer", padding: "4px" }}
+                      >
+                        <Pencil size={14} />
+                      </button>
+                    )}
+                    <button
+                      onClick={() => removePriceRule(entry)}
+                      title="삭제"
+                      aria-label={`${entry.start_date} ~ ${entry.end_date} 가격 삭제`}
+                      style={{ background: "none", border: "none", color: "var(--danger)", cursor: "pointer", padding: "4px" }}
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>

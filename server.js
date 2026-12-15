@@ -39,9 +39,9 @@ import {
   deleteSectionPhoto,
   migrateVillaConfigsToNewTables,
   getDatePricingByVillaId,
-  upsertDatePricing,
-  deleteDatePricing,
-  findDatePricingOverlap,
+  createPriceRules,
+  updatePriceRule,
+  deletePriceRule,
   getVillaReviews,
   hasCompletedBooking,
   createVillaReview,
@@ -81,7 +81,7 @@ import { requireJwtSecret } from "./lib/secrets.js";
 import { limitSubjectOf, trustProxySetting } from "./lib/clientAddress.js";
 import { MAX_SIGNUPS_PER_IP_PER_HOUR } from "./lib/holds.js";
 import { describeSchemaProblems } from "./lib/migrations.js";
-import { nightsBetween, todayInVillaTz } from "./lib/dates.js";
+import { consecutiveRuns, eachNight, nightsBetween, todayInVillaTz } from "./lib/dates.js";
 import { calendarDays } from "./lib/availability.js";
 import { nightlyRate, stayQuote, villaFees, weekendPriceOf } from "./lib/pricing.js";
 import { cancellationPolicyFor, refundRateFor } from "./lib/cancellation.js";
@@ -104,6 +104,10 @@ import {
   competitorParamSchema,
   externalCalendarSchema,
   paypalCaptureSchema,
+  priceDatesSchema,
+  priceRuleEditSchema,
+  priceRuleParamSchema,
+  priceRuleSchema,
   propertyPricingSchema,
   unblockQuerySchema,
   villaParamSchema,
@@ -1247,50 +1251,86 @@ app.get("/api/properties/:villaId/pricing", async (req, res) => {
   }
 });
 
-app.post("/api/properties/:villaId/pricing", authenticate, async (req, res) => {
-  if (!["host", "admin"].includes(req.user.role)) {
-    return res.status(403).json({ error: "Host access required" });
-  }
-  const { startDate, endDate, pricePerNight, label } = req.body;
-  if (!startDate || !endDate || !pricePerNight) {
-    return res.status(400).json({ error: "Missing startDate, endDate, or pricePerNight" });
-  }
+// Price rules (PLAN P2-2). A rule prices every night from its start to its end
+// day, both included; two rules of a villa never share a day, so a night has
+// at most one rule price. Saving over a day that already has one is a 409
+// naming those days: the host edits or removes that rule first.
+const PRICE_RULE_NOT_FOUND = { error: "Price rule not found" };
+const DATES_LISTED = 10;
+
+// The 409 for a save whose days `wanted` (sorted) meet the `conflicts` rules.
+const priceRuleConflict = (res, wanted, conflicts) => {
+  const details = conflicts.map((rule) => ({
+    id: rule.id,
+    startDate: rule.start_date,
+    endDate: rule.end_date,
+    pricePerNight: Number(rule.price_per_night),
+    dates: wanted.filter((date) => date >= rule.start_date && date <= rule.end_date),
+  }));
+  // Old rules may overlap each other (before P2-2), so a day can meet two.
+  const dates = [...new Set(details.flatMap((rule) => rule.dates))].sort();
+  const listed = dates.slice(0, DATES_LISTED).join(", ") + (dates.length > DATES_LISTED ? ` and ${dates.length - DATES_LISTED} more` : "");
+  const rules = details.map((rule) => `${rule.startDate} ~ ${rule.endDate} at $${rule.pricePerNight}`).join("; ");
+  res.status(409).json({
+    error: `These dates already have a price: ${listed} (set ${rules}). Edit or remove that price first.`,
+    conflicts: details,
+  });
+};
+// Every day from startDate to endDate, both included, without making the day
+// after endDate (there is none after 9999-12-31).
+const daysOfRange = (startDate, endDate) => [...eachNight(startDate, endDate), endDate];
+
+// { startDate, endDate, pricePerNight, label } adds one rule (answering the
+// row); { dates, pricePerNight, label } prices days picked one by one, as one
+// rule per run of days in a row, all or none (answering { rules }).
+app.post("/api/properties/:villaId/pricing", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const { villaId } = req.params;
+  const byDates = Boolean(req.body) && Object.hasOwn(req.body, "dates");
+  const fields = validInput(res, byDates ? priceDatesSchema : priceRuleSchema, req.body);
+  if (!fields) return;
+  const ranges = byDates ? consecutiveRuns(fields.dates) : [{ startDate: fields.startDate, endDate: fields.endDate }];
   try {
-    const overlap = await findDatePricingOverlap(
-      req.params.villaId,
-      startDate,
-      endDate,
-    );
-    if (overlap) {
-      return res.status(409).json({
-        error: `Selected range overlaps existing pricing (${overlap.start_date} ~ ${overlap.end_date} @ $${overlap.price_per_night})`,
-      });
+    if (!(await getPropertyByVillaId(villaId))) return res.status(404).json(PROPERTY_NOT_FOUND);
+    const saved = await createPriceRules(villaId, ranges, fields);
+    if (saved.conflicts) {
+      return priceRuleConflict(res, byDates ? fields.dates : daysOfRange(fields.startDate, fields.endDate), saved.conflicts);
     }
-    const entry = await upsertDatePricing({
-      villaId: req.params.villaId,
-      startDate,
-      endDate,
-      pricePerNight: Number(pricePerNight),
-      label,
-    });
-    res.status(201).json(entry);
+    res.status(201).json(byDates ? { rules: saved.rules } : saved.rules[0]);
   } catch (error) {
-    console.error("Failed to create pricing:", error);
-    res.status(500).json({ error: "Failed to create pricing" });
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error("Failed to save a price rule:", error.message);
+    res.status(500).json({ error: "Failed to save the price" });
   }
 });
 
-app.delete("/api/properties/:villaId/pricing/:pricingId", authenticate, async (req, res) => {
-  if (!["host", "admin"].includes(req.user.role)) {
-    return res.status(403).json({ error: "Host access required" });
-  }
+app.put("/api/properties/:villaId/pricing/:pricingId", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const { villaId } = req.params;
+  const param = validInput(res, priceRuleParamSchema, { pricingId: req.params.pricingId });
+  if (!param) return;
+  const fields = validInput(res, priceRuleEditSchema, req.body);
+  if (!fields) return;
   try {
-    const deleted = await deleteDatePricing(parseInt(req.params.pricingId));
-    if (!deleted) return res.status(404).json({ error: "Pricing entry not found" });
+    const saved = await updatePriceRule(villaId, param.pricingId, fields);
+    if (saved.notFound) return res.status(404).json(PRICE_RULE_NOT_FOUND);
+    if (saved.conflicts) return priceRuleConflict(res, daysOfRange(fields.startDate, fields.endDate), saved.conflicts);
+    res.json(saved.rule);
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error("Failed to edit a price rule:", error.message);
+    res.status(500).json({ error: "Failed to save the price" });
+  }
+});
+
+app.delete("/api/properties/:villaId/pricing/:pricingId", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const param = validInput(res, priceRuleParamSchema, { pricingId: req.params.pricingId });
+  if (!param) return;
+  try {
+    if (!(await deletePriceRule(req.params.villaId, param.pricingId))) return res.status(404).json(PRICE_RULE_NOT_FOUND);
     res.json({ success: true });
   } catch (error) {
-    console.error("Failed to delete pricing:", error);
-    res.status(500).json({ error: "Failed to delete pricing" });
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error("Failed to remove a price rule:", error.message);
+    res.status(500).json({ error: "Failed to remove the price" });
   }
 });
 
