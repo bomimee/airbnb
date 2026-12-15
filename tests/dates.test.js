@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import {
   isDateString,
   addDays,
+  consecutiveRuns,
   addMonths,
   nightsBetween,
   eachNight,
@@ -154,4 +155,18 @@ test("results do not depend on the machine's time zone", () => {
     "2026-12-10",
   ]);
   for (const output of outputs) assert.equal(output, expected);
+});
+
+test("dates picked one by one group into runs of days in a row (PLAN P2-2)", () => {
+  assert.deepEqual(consecutiveRuns([]), []);
+  assert.deepEqual(consecutiveRuns(["2031-01-31", "2031-01-29", "2031-02-01", "2031-01-29", "2031-02-03"]), [
+    { startDate: "2031-01-29", endDate: "2031-01-29" },
+    { startDate: "2031-01-31", endDate: "2031-02-01" },
+    { startDate: "2031-02-03", endDate: "2031-02-03" },
+  ]);
+  // Across a leap day and a year end.
+  assert.deepEqual(consecutiveRuns(["2032-02-28", "2032-02-29", "2032-03-01", "2031-12-31", "2032-01-01"]), [
+    { startDate: "2031-12-31", endDate: "2032-01-01" },
+    { startDate: "2032-02-28", endDate: "2032-03-01" },
+  ]);
 });

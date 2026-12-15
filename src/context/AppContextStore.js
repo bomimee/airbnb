@@ -50,8 +50,9 @@ export const AppContext = createContext({
   reorderPropertySections: async () => false,
   datePricing: {},
   fetchDatePricing: async () => {},
-  addDatePricing: async () => false,
-  removeDatePricing: async () => false,
+  setPriceForDates: async () => ({ ok: false }),
+  updateDatePricing: async () => ({ ok: false }),
+  removeDatePricing: async () => ({ ok: false }),
   searchDates: { checkIn: "", checkOut: "", guests: 2 },
   setSearchDates: () => {},
 });

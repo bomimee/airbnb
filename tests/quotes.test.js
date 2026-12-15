@@ -229,14 +229,14 @@ test("the host's weekend price and long-stay discounts price quotes, the calenda
 });
 
 test("a stay whose nights come to less than 1 USD is not sold", async () => {
-  // Date rules may still price a night below 1 USD (#44, P2-2).
+  // Since P2-2 the API takes date rules from 1 USD, but a rule saved before
+  // it (#44) may still price a night at 0.10: the stay total is checked.
   const villaId = await env.seedVilla({ price: 100 });
   assert.equal((await setPricing(villaId, { cleaningFee: 0, taxRate: 0, weeklyDiscount: 0.2 })).status, 200);
-  const rule = await env.api(`/api/properties/${villaId}/pricing`, {
-    token: host.token,
-    body: { startDate: daysFromNow(90), endDate: daysFromNow(99), pricePerNight: 0.1, label: "Test" },
-  });
-  assert.equal(rule.status, 201);
+  await env.pool.query(
+    "INSERT INTO date_pricing (villa_id, start_date, end_date, price_per_night, label) VALUES ($1, $2, $3, 0.1, 'Test')",
+    [villaId, daysFromNow(90), daysFromNow(99)],
+  );
   const six = { villaId, checkInDate: daysFromNow(90), checkOutDate: daysFromNow(96), guests: 2 };
   assert.equal((await quote(six)).status, 409);
   const guest = await env.createUser();

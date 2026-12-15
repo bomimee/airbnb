@@ -1458,6 +1458,9 @@ export const deleteSectionPhoto = async (photoId) => {
   return result.rows[0] || null;
 };
 
+// Villas in villa_configs but not yet in properties get a properties row, and
+// their photos and space sections from the config (once). Runs on every boot
+// and on POST /api/admin/migrate; `migrated` counts the villas copied now.
 export const migrateVillaConfigsToNewTables = async () => {
   const configsResult = await pool.query("SELECT villa_id, config FROM villa_configs");
   const client = await pool.connect();
@@ -1490,18 +1493,17 @@ export const migrateVillaConfigsToNewTables = async () => {
         ],
       );
 
-      if (propertyResult.rows.length === 0) {
-        const existing = await client.query("SELECT id FROM properties WHERE villa_id = $1", [villa_id]);
-        if (existing.rows.length === 0) continue;
-      }
-
-      const propertyId = propertyResult.rows[0]?.id || (await client.query("SELECT id FROM properties WHERE villa_id = $1", [villa_id])).rows[0].id;
+      // A villa already in properties keeps its photos and sections as the
+      // host left them: they are copied from villa_configs only once, with
+      // the villa's properties row (PLAN P4-6). Copying them on every boot
+      // added each photo again (property_photos has no unique key, #67).
+      if (propertyResult.rows.length === 0) continue;
+      const propertyId = propertyResult.rows[0].id;
 
       if (config.image) {
         await client.query(
           `INSERT INTO property_photos (property_id, image_url, is_cover, sort_order)
-           VALUES ($1, $2, TRUE, 0)
-           ON CONFLICT DO NOTHING`,
+           VALUES ($1, $2, TRUE, 0)`,
           [propertyId, config.image],
         );
       }
@@ -1510,8 +1512,7 @@ export const migrateVillaConfigsToNewTables = async () => {
       for (const imgUrl of (config.gallery || [])) {
         await client.query(
           `INSERT INTO property_photos (property_id, image_url, is_cover, sort_order)
-           VALUES ($1, $2, FALSE, $3)
-           ON CONFLICT DO NOTHING`,
+           VALUES ($1, $2, FALSE, $3)`,
           [propertyId, imgUrl, sortOrder++],
         );
       }
@@ -1531,8 +1532,7 @@ export const migrateVillaConfigsToNewTables = async () => {
         for (const photo of (section.photos || [])) {
           await client.query(
             `INSERT INTO property_photos (property_id, section_id, image_url, is_cover, sort_order)
-             VALUES ($1, $2, $3, FALSE, $4)
-             ON CONFLICT DO NOTHING`,
+             VALUES ($1, $2, $3, FALSE, $4)`,
             [propertyId, sectionId, photo, photoOrder++],
           );
         }
@@ -1542,7 +1542,7 @@ export const migrateVillaConfigsToNewTables = async () => {
     }
 
     await client.query("COMMIT");
-    console.log(`[Migration] Migrated ${migrated} villa configs to new tables`);
+    console.log(`[Migration] Copied ${migrated} new villa(s) from villa_configs`);
     return { success: true, migrated };
   } catch (error) {
     await client.query("ROLLBACK");
@@ -1566,46 +1566,75 @@ export const getDatePricingByVillaId = async (villaId) => {
   return result.rows;
 };
 
-export const getAllDatePricing = async () => {
-  const result = await pool.query(
-    `SELECT id, villa_id, start_date::text, end_date::text, price_per_night, label, created_at
+// A villa's price rules change under one lock, so two saves cannot both pass
+// the overlap check and then both insert (PLAN P2-2). A rule covers both its
+// start and end day (lib/pricing.js nightlyRate), so ranges compare as '[]'.
+const priceRuleLock = (villaId) => `price-rules:${villaId}`;
+const PRICE_RULE_COLUMNS = "id, villa_id, start_date::text, end_date::text, price_per_night, label, created_at";
+
+// The villa's rules sharing a day with any of `ranges`, other than `exceptId`.
+const priceRulesOverlapping = async (db, villaId, ranges, exceptId = null) => {
+  const result = await db.query(
+    `SELECT ${PRICE_RULE_COLUMNS}
      FROM date_pricing
-     ORDER BY villa_id, start_date`,
+     WHERE villa_id = $1
+       AND ($4::bigint IS NULL OR id <> $4)
+       AND EXISTS (
+         SELECT 1 FROM unnest($2::date[], $3::date[]) AS wanted(start_date, end_date)
+         WHERE daterange(wanted.start_date, wanted.end_date, '[]')
+               && daterange(date_pricing.start_date, date_pricing.end_date, '[]')
+       )
+     ORDER BY start_date, id`,
+    [villaId, ranges.map((range) => range.startDate), ranges.map((range) => range.endDate), exceptId],
   );
   return result.rows;
 };
 
-export const upsertDatePricing = async ({ villaId, startDate, endDate, pricePerNight, label }) => {
-  const result = await pool.query(
-    `INSERT INTO date_pricing (villa_id, start_date, end_date, price_per_night, label)
-     VALUES ($1, $2, $3, $4, $5)
-     RETURNING id, villa_id, start_date::text, end_date::text, price_per_night, label, created_at`,
-    [villaId, startDate, endDate, pricePerNight, label || null],
-  );
-  return result.rows[0];
-};
+// New rules, one per range in `ranges` ({startDate, endDate}, not overlapping
+// each other), at one price and label: all of them, or, when a rule of the
+// villa already shares a day with one, none and { conflicts }.
+export const createPriceRules = (villaId, ranges, { pricePerNight, label }) =>
+  withLocks([priceRuleLock(villaId)], async (client) => {
+    const conflicts = await priceRulesOverlapping(client, villaId, ranges);
+    if (conflicts.length > 0) return { conflicts };
+    const result = await client.query(
+      `INSERT INTO date_pricing (villa_id, start_date, end_date, price_per_night, label)
+       SELECT $1, wanted.start_date, wanted.end_date, $4, $5
+       FROM unnest($2::date[], $3::date[]) AS wanted(start_date, end_date)
+       RETURNING ${PRICE_RULE_COLUMNS}`,
+      [villaId, ranges.map((range) => range.startDate), ranges.map((range) => range.endDate), pricePerNight, label],
+    );
+    return { rules: result.rows.sort((a, b) => a.start_date.localeCompare(b.start_date)) };
+  });
 
-export const deleteDatePricing = async (pricingId) => {
-  const result = await pool.query(
-    `DELETE FROM date_pricing WHERE id = $1 RETURNING *`,
-    [pricingId],
-  );
-  return result.rows[0] || null;
-};
+// The villa's rule `ruleId` with every field replaced: { rule }, { notFound }
+// when the villa has no such rule, or { conflicts } when another of its rules
+// shares a day with the new range.
+export const updatePriceRule = (villaId, ruleId, { startDate, endDate, pricePerNight, label }) =>
+  withLocks([priceRuleLock(villaId)], async (client) => {
+    const current = await client.query("SELECT id FROM date_pricing WHERE id = $1 AND villa_id = $2", [ruleId, villaId]);
+    if (current.rows.length === 0) return { notFound: true };
+    const conflicts = await priceRulesOverlapping(client, villaId, [{ startDate, endDate }], ruleId);
+    if (conflicts.length > 0) return { conflicts };
+    const result = await client.query(
+      `UPDATE date_pricing
+       SET start_date = $3, end_date = $4, price_per_night = $5, label = $6
+       WHERE id = $1 AND villa_id = $2
+       RETURNING ${PRICE_RULE_COLUMNS}`,
+      [ruleId, villaId, startDate, endDate, pricePerNight, label],
+    );
+    return { rule: result.rows[0] };
+  });
 
-export const findDatePricingOverlap = async (villaId, startDate, endDate, excludeId = null) => {
-  const result = await pool.query(
-    `SELECT id, villa_id, start_date::text, end_date::text, price_per_night, label
-     FROM date_pricing
-     WHERE villa_id = $1
-       AND ($2::date, $3::date) OVERLAPS (start_date, end_date)
-       AND ($4::BIGINT IS NULL OR id != $4)
-     ORDER BY start_date
-     LIMIT 1`,
-    [villaId, startDate, endDate, excludeId],
-  );
-  return result.rows[0] || null;
-};
+// Whether the villa had the rule `ruleId` (now removed).
+export const deletePriceRule = (villaId, ruleId) =>
+  withLocks([priceRuleLock(villaId)], async (client) => {
+    const result = await client.query("DELETE FROM date_pricing WHERE id = $1 AND villa_id = $2 RETURNING id", [
+      ruleId,
+      villaId,
+    ]);
+    return result.rows.length > 0;
+  });
 
 // ── Reviews ──
 
