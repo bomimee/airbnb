@@ -228,23 +228,26 @@ test("the host's weekend price and long-stay discounts price quotes, the calenda
   assert.equal(Number(stored.json.booking.total_amount), q.totalAmount);
 });
 
-test("a stay whose nights come to less than 1 USD is not sold", async () => {
-  // Since P2-2 the API takes date rules from 1 USD, but a rule saved before
-  // it (#44) may still price a night at 0.10: the stay total is checked.
-  const villaId = await env.seedVilla({ price: 100 });
+test("no night costs under 1 USD, so the cheapest stay is 1 USD", async () => {
+  // Rules saved before P2-2 could price a night at 0.10 (#44). Since 012 the
+  // database refuses them as the API does (P2-8). quoteStay's check that a
+  // stay's nights come to at least 1 USD is now a last guard that no valid
+  // data reaches, so no test runs it.
+  const villaId = await env.seedVilla({ price: 1 });
   assert.equal((await setPricing(villaId, { cleaningFee: 0, taxRate: 0, weeklyDiscount: 0.2 })).status, 200);
-  await env.pool.query(
-    "INSERT INTO date_pricing (villa_id, start_date, end_date, price_per_night, label) VALUES ($1, $2, $3, 0.1, 'Test')",
-    [villaId, daysFromNow(90), daysFromNow(99)],
+  await assert.rejects(
+    env.pool.query(
+      "INSERT INTO date_pricing (villa_id, start_date, end_date, price_per_night, label) VALUES ($1, $2, $3, 0.1, 'Test')",
+      [villaId, daysFromNow(90), daysFromNow(99)],
+    ),
+    (error) => error.code === "23514",
   );
-  const six = { villaId, checkInDate: daysFromNow(90), checkOutDate: daysFromNow(96), guests: 2 };
-  assert.equal((await quote(six)).status, 409);
+  const night = { villaId, checkInDate: daysFromNow(90), checkOutDate: daysFromNow(91), guests: 2 };
+  assert.equal((await quote(night)).json.quote.totalAmount, 1);
   const guest = await env.createUser();
-  assert.equal((await book(guest, six)).status, 409);
-  // 7 nights: 0.70, less 20% = 0.56. Still under 1 USD.
-  assert.equal((await quote({ ...six, checkOutDate: daysFromNow(97) })).status, 409);
-  // 5 nights at 100 and 6 at 0.10 are 500.60, less 20% (100.12): sold.
-  assert.equal((await quote({ ...six, checkInDate: daysFromNow(85) })).json.quote.totalAmount, 400.48);
+  assert.equal((await book(guest, night)).status, 201);
+  // 7 nights at 1 USD, less 20%.
+  assert.equal((await quote({ ...night, checkInDate: daysFromNow(92), checkOutDate: daysFromNow(99) })).json.quote.totalAmount, 5.6);
 });
 
 test("only the host edits prices, with valid values, for a villa that exists", async () => {

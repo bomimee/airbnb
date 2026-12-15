@@ -334,8 +334,8 @@ const quoteStay = async ({ villaId, checkInDate, checkOutDate, guests }) => {
   if (ruleError) throw Object.assign(new Error(ruleError), { status: 400 });
   const quote = stayQuote(rateFor, checkInDate, checkOutDate, fees);
   // Nor for less than 1 USD of nights after any long-stay discount (P2-3
-  // review): date rules may still price a night below 1 USD (#44, P2-2).
-  // In cents: 1.13 − 0.13 is 0.9999999999999999 in floating point.
+  // review). Since 012 no night costs under 1 USD (P2-8, #44), so this is the
+  // last guard. In cents: 1.13 − 0.13 is 0.9999999999999999 in floating point.
   if (!(Math.round(quote.nightlyTotal * 100) - Math.round((quote.discount?.amount ?? 0) * 100) >= 100)) {
     throw Object.assign(new Error("This villa is not open for booking yet"), { status: 409 });
   }
@@ -1267,7 +1267,8 @@ const priceRuleConflict = (res, wanted, conflicts) => {
     pricePerNight: Number(rule.price_per_night),
     dates: wanted.filter((date) => date >= rule.start_date && date <= rule.end_date),
   }));
-  // Old rules may overlap each other (before P2-2), so a day can meet two.
+  // Each day once: rules saved before P2-2 could overlap each other until
+  // 012 required them not to (P2-8).
   const dates = [...new Set(details.flatMap((rule) => rule.dates))].sort();
   const listed = dates.slice(0, DATES_LISTED).join(", ") + (dates.length > DATES_LISTED ? ` and ${dates.length - DATES_LISTED} more` : "");
   const rules = details.map((rule) => `${rule.startDate} ~ ${rule.endDate} at $${rule.pricePerNight}`).join("; ");

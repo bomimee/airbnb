@@ -906,6 +906,116 @@ test("011: a new table of comparable listings; nothing else changes, and impossi
   });
 });
 
+// ── 012_price_rule_constraints (PLAN P2-8, #65) ──
+
+// Until another connection's statement on `table` waits for a lock, as an
+// INSERT does on an exclusion constraint while a conflicting row is uncommitted.
+const waitForLockWait = async (pool, table) => {
+  for (let i = 0; i < 200; i += 1) {
+    const { rows } = await pool.query(
+      `SELECT 1 FROM pg_stat_activity
+        WHERE datname = current_database() AND wait_event_type = 'Lock'
+          AND query LIKE $1 AND pid <> pg_backend_pid()`,
+      [`%${table}%`],
+    );
+    if (rows.length > 0) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.fail(`no statement on ${table} started waiting for a lock`);
+};
+
+test("012: rules that share a day, cost under 1 USD or start before year 1 stop it, named, and nothing changes", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("011"), ...quiet });
+    const rule = async (villaId, start, end, price) =>
+      (await pool.query(
+        "INSERT INTO date_pricing (villa_id, start_date, end_date, price_per_night) VALUES ($1, $2, $3, $4) RETURNING id",
+        [villaId, start, end, price],
+      )).rows[0].id;
+    // As text: the app's DATE parser refuses BC dates (lib/dates.js).
+    const allRules = async () =>
+      (await pool.query("SELECT id, villa_id, start_date::text, end_date::text, price_per_night, label FROM date_pricing ORDER BY id")).rows;
+    // Before P2-2 the API let two rules share an end day, and saved 0.10 and BC dates (#44).
+    const first = await rule("sunrise", "2027-01-10", "2027-01-15", 300);
+    const second = await rule("sunrise", "2027-01-15", "2027-01-20", 250);
+    const cheap = await rule("sunset", "2027-02-01", "2027-02-03", 0.1);
+    const ancient = await rule("sunset", "0044-03-15 BC", "2027-01-01", 200);
+    // Not problems: days in a row, the same days at another villa, the last date there is.
+    await rule("sunrise", "2027-01-21", "2027-01-21", 1);
+    await rule("sunset", "2027-01-10", "2027-01-20", 180);
+    await rule("sunset", "9999-12-31", "9999-12-31", 400);
+    const before = await allRules();
+
+    const upTo012 = { dir: await migrationsUpTo("012"), ...quiet };
+    const failure = await runMigrations(pool, upTo012).then(
+      () => assert.fail("012 applied over rules that break it"),
+      (error) => error.message,
+    );
+    assert.match(failure, /fix these price rules in the host pricing screen first/);
+    assert.match(failure, new RegExp(`sharing a day: sunrise #${first} \\(2027-01-10 ~ 2027-01-15\\) and #${second} \\(2027-01-15 ~ 2027-01-20\\)`));
+    assert.match(failure, new RegExp(`sunset #${ancient} \\(0044-03-15 BC ~ 2027-01-01 at 200\\.00\\); sunset #${cheap} \\(2027-02-01 ~ 2027-02-03 at 0\\.10\\)`));
+    assert.deepEqual(await allRules(), before, "nothing changed");
+    assert.equal(
+      (await pool.query("SELECT count(*)::int AS n FROM pg_constraint WHERE conrelid = 'date_pricing'::regclass AND contype IN ('c', 'x')")).rows[0].n,
+      1,
+      "only the old end-after-start check",
+    );
+
+    await pool.query("UPDATE date_pricing SET start_date = '2027-01-16' WHERE id = $1", [second]);
+    await pool.query("UPDATE date_pricing SET price_per_night = 1 WHERE id = $1", [cheap]);
+    await pool.query("UPDATE date_pricing SET start_date = '0001-01-01' WHERE id = $1", [ancient]);
+    assert.deepEqual((await runMigrations(pool, upTo012)).applied, ["012_price_rule_constraints.sql"]);
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM date_pricing")).rows[0].n, before.length, "every rule kept");
+
+    // Written straight to the table, without the server's lock or checks.
+    for (const [villaId, start, end] of [
+      ["sunrise", "2027-01-15", "2027-01-15"],
+      ["sunrise", "2027-01-01", "2027-01-10"],
+      ["sunrise", "2027-01-21", "2027-02-01"],
+      ["sunset", "9999-12-31", "9999-12-31"],
+    ]) {
+      await assert.rejects(rule(villaId, start, end, 300), (error) => error.code === "23P01", `${villaId} ${start} ~ ${end}`);
+    }
+    for (const [start, end, price] of [
+      ["2027-03-01", "2027-03-01", 0.99],
+      ["2027-03-02", "2027-03-02", 0],
+      ["0001-12-31 BC", "2027-03-03", 300],
+    ]) {
+      await assert.rejects(rule("other", start, end, price), (error) => error.code === "23514", `${start} at ${price}`);
+    }
+    await rule("sunrise", "2027-01-22", "2027-01-31", 1);
+    await rule("other", "2027-01-10", "2027-01-20", 300);
+    await pool.query("UPDATE date_pricing SET price_per_night = 280 WHERE id = $1", [first]);
+    await assert.rejects(
+      pool.query("UPDATE date_pricing SET end_date = '2027-01-16' WHERE id = $1", [first]),
+      (error) => error.code === "23P01",
+    );
+  });
+});
+
+test("012: two writes that skip the lock cannot both give a villa's day a price", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, quiet);
+    const writer = await pool.connect();
+    try {
+      await writer.query("BEGIN");
+      await writer.query("INSERT INTO date_pricing (villa_id, start_date, end_date, price_per_night) VALUES ('v', '2027-05-01', '2027-05-05', 300)");
+      // The second waits for the first to finish, then is refused.
+      const second = pool.query("INSERT INTO date_pricing (villa_id, start_date, end_date, price_per_night) VALUES ('v', '2027-05-05', '2027-05-09', 250)");
+      const outcome = second.then(() => "saved", (error) => error.code);
+      await waitForLockWait(pool, "date_pricing");
+      await writer.query("COMMIT");
+      assert.equal(await outcome, "23P01");
+    } finally {
+      writer.release();
+    }
+    assert.deepEqual(
+      (await pool.query("SELECT start_date::text, end_date::text FROM date_pricing")).rows,
+      [{ start_date: "2027-05-01", end_date: "2027-05-05" }],
+    );
+  });
+});
+
 // Checksums of migrations that may already be applied somewhere. Editing one of
 // these files (even a comment) makes the production server refuse to boot, so it
 // must fail here, before deploying. Add each new file; change an existing value
@@ -922,6 +1032,7 @@ const PINNED_CHECKSUMS = {
   "009_weekend_and_long_stay.sql": "c14e2e8e8704760ed5f8df11ad15b984ef906713dd66104bb01b98817491ebc2",
   "010_discount_cap.sql": "3af0d8039d75e425aae51249cfa05e1443f75fc2cf070e7c081dadc2703eae82",
   "011_competitor_listings.sql": "bf1bf34d4ed2b5308caa348d97a3f6fa4701c886a133b5aafe52dee80a66a146",
+  "012_price_rule_constraints.sql": "55efbd46ac7000f269d0e768e217c10cf5188831aca8d8c4cee8fbd0ad28a188",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {

@@ -1569,6 +1569,7 @@ export const getDatePricingByVillaId = async (villaId) => {
 // A villa's price rules change under one lock, so two saves cannot both pass
 // the overlap check and then both insert (PLAN P2-2). A rule covers both its
 // start and end day (lib/pricing.js nightlyRate), so ranges compare as '[]'.
+// The database refuses two rules sharing a day too (012, PLAN P2-8).
 const priceRuleLock = (villaId) => `price-rules:${villaId}`;
 const PRICE_RULE_COLUMNS = "id, villa_id, start_date::text, end_date::text, price_per_night, label, created_at";
 
@@ -1590,6 +1591,18 @@ const priceRulesOverlapping = async (db, villaId, ranges, exceptId = null) => {
   return result.rows;
 };
 
+// When the database refused a write for sharing a day with another rule (a
+// write that skipped the lock got there first; 23P01), answer as the check
+// under the lock does: { conflicts } with the rules it meets now. Looked up
+// after the rollback, so if that rule is already gone again the answer is a
+// plain 409 (no test can time this).
+const refusedOverlap = (villaId, ranges, exceptId = null) => async (error) => {
+  if (error.code !== "23P01") throw error;
+  const conflicts = await priceRulesOverlapping(pool, villaId, ranges, exceptId);
+  if (conflicts.length > 0) return { conflicts };
+  throw conflict("These dates were given a price at the same time. Reload and try again.");
+};
+
 // New rules, one per range in `ranges` ({startDate, endDate}, not overlapping
 // each other), at one price and label: all of them, or, when a rule of the
 // villa already shares a day with one, none and { conflicts }.
@@ -1605,7 +1618,7 @@ export const createPriceRules = (villaId, ranges, { pricePerNight, label }) =>
       [villaId, ranges.map((range) => range.startDate), ranges.map((range) => range.endDate), pricePerNight, label],
     );
     return { rules: result.rows.sort((a, b) => a.start_date.localeCompare(b.start_date)) };
-  });
+  }).catch(refusedOverlap(villaId, ranges));
 
 // The villa's rule `ruleId` with every field replaced: { rule }, { notFound }
 // when the villa has no such rule, or { conflicts } when another of its rules
@@ -1624,7 +1637,7 @@ export const updatePriceRule = (villaId, ruleId, { startDate, endDate, pricePerN
       [ruleId, villaId, startDate, endDate, pricePerNight, label],
     );
     return { rule: result.rows[0] };
-  });
+  }).catch(refusedOverlap(villaId, [{ startDate, endDate }], ruleId));
 
 // Whether the villa had the rule `ruleId` (now removed).
 export const deletePriceRule = (villaId, ruleId) =>
