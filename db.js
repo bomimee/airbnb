@@ -1458,6 +1458,9 @@ export const deleteSectionPhoto = async (photoId) => {
   return result.rows[0] || null;
 };
 
+// Villas in villa_configs but not yet in properties get a properties row, and
+// their photos and space sections from the config (once). Runs on every boot
+// and on POST /api/admin/migrate; `migrated` counts the villas copied now.
 export const migrateVillaConfigsToNewTables = async () => {
   const configsResult = await pool.query("SELECT villa_id, config FROM villa_configs");
   const client = await pool.connect();
@@ -1490,18 +1493,17 @@ export const migrateVillaConfigsToNewTables = async () => {
         ],
       );
 
-      if (propertyResult.rows.length === 0) {
-        const existing = await client.query("SELECT id FROM properties WHERE villa_id = $1", [villa_id]);
-        if (existing.rows.length === 0) continue;
-      }
-
-      const propertyId = propertyResult.rows[0]?.id || (await client.query("SELECT id FROM properties WHERE villa_id = $1", [villa_id])).rows[0].id;
+      // A villa already in properties keeps its photos and sections as the
+      // host left them: they are copied from villa_configs only once, with
+      // the villa's properties row (PLAN P4-6). Copying them on every boot
+      // added each photo again (property_photos has no unique key, #67).
+      if (propertyResult.rows.length === 0) continue;
+      const propertyId = propertyResult.rows[0].id;
 
       if (config.image) {
         await client.query(
           `INSERT INTO property_photos (property_id, image_url, is_cover, sort_order)
-           VALUES ($1, $2, TRUE, 0)
-           ON CONFLICT DO NOTHING`,
+           VALUES ($1, $2, TRUE, 0)`,
           [propertyId, config.image],
         );
       }
@@ -1510,8 +1512,7 @@ export const migrateVillaConfigsToNewTables = async () => {
       for (const imgUrl of (config.gallery || [])) {
         await client.query(
           `INSERT INTO property_photos (property_id, image_url, is_cover, sort_order)
-           VALUES ($1, $2, FALSE, $3)
-           ON CONFLICT DO NOTHING`,
+           VALUES ($1, $2, FALSE, $3)`,
           [propertyId, imgUrl, sortOrder++],
         );
       }
@@ -1531,8 +1532,7 @@ export const migrateVillaConfigsToNewTables = async () => {
         for (const photo of (section.photos || [])) {
           await client.query(
             `INSERT INTO property_photos (property_id, section_id, image_url, is_cover, sort_order)
-             VALUES ($1, $2, $3, FALSE, $4)
-             ON CONFLICT DO NOTHING`,
+             VALUES ($1, $2, $3, FALSE, $4)`,
             [propertyId, sectionId, photo, photoOrder++],
           );
         }
@@ -1542,7 +1542,7 @@ export const migrateVillaConfigsToNewTables = async () => {
     }
 
     await client.query("COMMIT");
-    console.log(`[Migration] Migrated ${migrated} villa configs to new tables`);
+    console.log(`[Migration] Copied ${migrated} new villa(s) from villa_configs`);
     return { success: true, migrated };
   } catch (error) {
     await client.query("ROLLBACK");

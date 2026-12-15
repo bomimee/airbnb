@@ -149,8 +149,9 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
 
 67. (T) 서버를 켤 때마다(`startServer` → `migrateVillaConfigsToNewTables`), 그리고 관리자가 `POST /api/admin/migrate`를 부를 때마다 `villa_configs`의 사진(`image`, `gallery`, `spaceSections[].photos`)이 `property_photos`에 다시 들어간다. `ON CONFLICT DO NOTHING`이 있지만 `property_photos`에 유일 제약이 없어 아무것도 막지 않는다. 임베디드 DB에서 재현: 사진 3장이 두 번 실행하면 3행 → 6행.
     - 운영(소유자 조회): sunrise는 130행 중 서로 다른 사진이 79장이고, 대표 사진이 4개다(1개여야 한다). sunset은 6행·6장·대표 1개로 정상이다. `villa_configs`에는 sunrise의 대표와 갤러리 2장, sunset의 대표가 남아 있다.
-    - 게스트 화면에는 같은 사진이 갤러리·공간별로 반복된다. 대표 사진은 `sort_order, created_at` 순 첫 번째라서, 호스트가 고른 대표가 부팅 뒤 옛 사진으로 바뀔 수 있다 → P4-6
+    - 게스트 화면에는 같은 사진이 갤러리·공간별로 반복된다. 대표 사진은 `sort_order, created_at` 순 첫 번째라서, 호스트가 고른 대표가 부팅 뒤 옛 사진으로 바뀔 수 있다 → P4-6 (P4-6에서 코드 수정. 운영의 복사본 정리는 배포 뒤 소유자가 한다)
 68. (C) 운영 DB에 사진 관련 이름의 빈 테이블 두 개가 남아 있다(소유자 조회 0행). 옛 스키마(2026-07-05 `sql/airbnb_like_schema.sql`의 `property_images`·`property_section_photos`)가 만든 것으로 보인다. git 기록 전체에서 이 테이블을 읽거나 쓰는 코드는 없었다. 영향이 없어 그대로 둔다. 지우려면 소유자가 직접 한다(마이그레이션에는 `DROP`을 넣지 않는다)
+69. (C) 사진 삭제 `DELETE /api/properties/:villaId/photos/:photoId`는 사진이 그 빌라의 것인지 확인하지 않고(`deletePropertyPhoto(id)`), id도 `parseInt`만 한다. P2-2 전 요금 규칙 삭제와 같은 문제다. 호스트·관리자만 부를 수 있고, 호스트별 빌라 소유 개념도 없어 지금 위험은 작다. 고치지 않았다 → P5-2
 
 참고: `test` 브랜치에 `createApp({ env, db })` 주입 구조, 인증 복구, 마이그레이션 시도가 남아 있다. main과 갈라져 있어 병합 대상은 아니고, 설계 참고용으로만 본다.
 
@@ -616,11 +617,52 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
 - [ ] **P4-4 호스트↔게스트 메시지.** `messages`(booking_id, sender, body, read_at). 예약 상세에 대화 스레드, 호스트 대시보드에 예약별 받은편지함과 미확인 표시, 새 메시지는 상대에게 이메일 알림. 호스트용 저장 답변(체크인 방법, 와이파이, 공항 픽업). 권한: 해당 예약의 게스트와 호스트만.
   완료: 권한 테스트(타인 예약 스레드 접근 403) + 알림 outbox 테스트.
 - [ ] **P4-5 예약 시 게스트 정보.** 대표자 이름, 전화/WhatsApp, 국적, 도착 예정 시간, 요청 사항. 호스트 예약 목록·상세에 표시. 개인정보는 필요한 범위만 저장하고 로그에 남기지 않는다.
-- [ ] **P4-6 빌라 사진 중복 막기와 정리 (#67, 2026-12-15 발견).**
+- [x] **P4-6 빌라 사진 중복 막기와 정리 (#67, 2026-12-15 발견).**
   - 코드: 부팅과 관리자 migrate는 빌라에 사진이 하나도 없을 때만 `villa_configs`의 사진을 옮긴다(이미 있으면 건드리지 않는다).
   - 테스트: 두 번 실행해도 행 수가 같다. 호스트가 바꾼 대표 사진이 부팅 뒤에도 그대로다.
   - 배포 뒤 소유자: 미리보기 쿼리로 지울 행을 확인한다. 같은 빌라·공간·대표 여부·사진의 복사본 중 가장 먼저 들어온 것만 남긴다. 대표 사진은 하나만 남긴다(어느 것을 남길지 소유자가 고른다). 마이그레이션에는 `DELETE`를 넣지 않으므로 소유자가 직접 실행한다.
   완료: 테스트 통과 + 운영 정리 뒤 sunrise에서 `photos = distinct_images`, `covers = 1`.
+  - 결과(2026-12-15):
+    - `migrateVillaConfigsToNewTables`([db.js](../db.js))는 `properties`에 처음 들어가는 빌라만 사진과 공간을 옮긴다. 이미 있는 빌라는 건드리지 않는다. 그래서 호스트가 지운 사진이 돌아오지 않고, 고른 대표 사진도 유지된다.
+    - 아무것도 막지 못하던 `ON CONFLICT DO NOTHING`을 지웠다. 부팅 로그는 `Copied N new villa(s) from villa_configs`로 바꿨다.
+    - 예약·결제·가격 코드는 건드리지 않아 booking-reviewer는 생략했다.
+    - 운영 정리 SQL을 임베디드 DB에서 확인했다. 부팅 4번과 호스트의 대표 선택을 흉내 낸 데이터로 돌렸다.
+      - 복사본만 지웠다. 같은 빌라·공간·사진마다 대표인 행을, 없으면 가장 먼저 들어온 행을 남긴다.
+      - 같은 사진이 갤러리와 공간에 함께 있으면 둘 다 남겼다.
+      - 다른 빌라는 건드리지 않았다.
+      - 두 번 실행하면 0행이다.
+      ```sql
+      -- 1) 미리보기(읽기만): 남길 행(keep_id)과 지울 복사본 수
+      WITH ranked AS (
+        SELECT p.id, pr.villa_id, p.section_id, md5(p.image_url) AS img,
+               ROW_NUMBER() OVER (PARTITION BY p.property_id, p.section_id, md5(p.image_url)
+                                  ORDER BY p.is_cover DESC, p.id) AS rn
+        FROM property_photos p JOIN properties pr ON pr.id = p.property_id
+      )
+      SELECT villa_id, section_id, MIN(id) FILTER (WHERE rn = 1) AS keep_id,
+             COUNT(*) FILTER (WHERE rn > 1) AS copies_to_delete
+      FROM ranked GROUP BY villa_id, section_id, img
+      HAVING COUNT(*) > 1 ORDER BY villa_id, section_id NULLS FIRST;
+
+      -- 2) 복사본 지우기
+      DELETE FROM property_photos
+      WHERE id IN (
+        SELECT id FROM (
+          SELECT p.id, ROW_NUMBER() OVER (PARTITION BY p.property_id, p.section_id, md5(p.image_url)
+                                          ORDER BY p.is_cover DESC, p.id) AS rn
+          FROM property_photos p
+        ) ranked
+        WHERE rn > 1
+      );
+      ```
+    - 소유자 할 일(배포 뒤 순서대로):
+      1. 이 코드를 배포한다. 먼저 정리하면 옛 코드가 다음 부팅 때 사진을 다시 넣는다.
+      2. Neon에서 브랜치를 만들어 백업한다.
+      3. 미리보기로 지울 행 수를 확인한다.
+      4. DELETE를 실행한다.
+      5. 관리자 화면에서 sunrise의 대표 사진을 한 번 다시 고른다. 대표가 둘 이상 남을 수 있는데, "대표로 설정"이 나머지를 끈다.
+      6. 앞의 빌라별 확인 쿼리를 다시 실행해 `photos = distinct_images`, `covers = 1`인지 본다.
+  - 테스트: `tests/photos.test.js` 3개. 한 번만 복사되는지(부팅 두 번 + 관리자 migrate), 호스트의 대표 선택과 사진 삭제가 부팅 뒤에도 유지되는지, 이미 있는 빌라에는 복사하지 않는지.
 
 ### P5 — 인증·보안
 
@@ -686,3 +728,4 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
 - 2026-12-15 · P2-6 · 소유자 요청("비슷한 숙소의 가격을 읽어와 다른 숙소는 어떻게 판매하는지 확인")으로 P2-2보다 먼저 했다. 소유자가 "링크로 직접 넣는 방식"을 골라 D13으로 기록했다(다른 채널 페이지 자동 수집 없음). 011 마이그레이션(새 테이블 `competitor_listings`만). 호스트가 링크·스펙·가격을 적으면 우리 빌라와 침실 수가 같은 숙소만 골라 평일·주말 1박, 7박·28박 할인 뒤 1박 평균, 주간·월간 할인, 청소비의 중앙값·범위·차이를 보여 준다(`lib/marketComparison.js`, 센트 정수). 서버는 링크를 열지 않고, http(s) 링크만 받는다. API 4개(호스트·관리자만), 콘텐츠 관리 탭의 비교 카드. 예약·결제·환불 코드는 건드리지 않아 booking-reviewer는 생략했다. 발견해서 넘긴 것: #63(`properties.bedrooms` 사본이 갱신되지 않음). Claude 요약은 P2-7로 나눴다 · passed 269 · todo 5 · ESLint 29 유지 · 같은 컴퓨터에서 다른 프로젝트의 테스트가 함께 돌 때 임베디드 DB 시작이 늦어 verify가 한 번 131건 hookFailed로 실패했고, 부하가 줄어든 뒤 다시 돌려 통과했다 · 소유자 할 일: 다음 배포 때 마이그레이션을 적용하면 009·010·011이 함께 적용된다(011은 새 테이블만).
 - 2026-12-15 · P2-7 · 소유자 요청("API 키는 나중에 넣을 테니 기능을 구현")으로 키 없이 만들었다. 비교 카드의 "Claude 가격 요약" 버튼을 누르면 비교표와 비교 숙소의 스펙·가격만 Claude(`claude-opus-5-5`, effort medium, 거절 시 서버 측 대체 모델 `fallbacks: "default"`)에 보내 한국어 요약과 조정 제안을 structured outputs로 받는다. 서버가 제안을 요금 폼의 한도(1달러 이상, 할인 20% 이하 등)로 다시 검사하고, 요금은 바꾸지 않는다. `POST /api/properties/:villaId/competitors/advice`(호스트·관리자, 키 없음 503, 빌라당 동시 1건·시간당 10건, 실패 502). 새 의존성 `@anthropic-ai/sdk` 1.21. 새 환경변수 `ANTHROPIC_API_KEY`(`.env.example`). 테스트·`dev:local`은 키를 비운다(`dev:local -- --claude`로만 켠다). 마이그레이션 없음. 예약·결제·환불 코드는 건드리지 않아 booking-reviewer는 생략했다. 발견해서 넘긴 것: #64(`npm audit` 운영 의존성 취약점 10건, 새 SDK는 해당 없음) → P5-2 · passed 285 · todo 5 · ESLint 29 유지 · 소유자 할 일: Claude Console에서 키를 만들어 운영 서버 `.env`에 `ANTHROPIC_API_KEY`로 넣고 재시작한 뒤, 버튼으로 실제 요약을 한 번 확인한다(지출 한도를 걸어 두기를 권한다).
 - 2026-12-15 · P2-2 · 요금 규칙 검증·수정과 떨어진 날짜에 한 번에 가격 설정(2026-12-11 소유자 요청). 날짜·가격을 zod로 검증해 #44(`"today"`·BC 날짜 저장, 2월 29일 500)와 #14의 음수·역전 기간을 400으로 막았다. 겹침 검사는 양끝 포함(`daterange '[]'`)으로 `nightlyRate`와 같은 기준이고, 빌라별 잠금 안에서 검사하고 쓴다. `PUT /pricing/:pricingId`(새로)와 `DELETE`는 그 빌라의 규칙만 고친다(다른 빌라면 404). `POST`가 `dates` 목록도 받아 이어진 날짜끼리 한 줄로 묶어 전부 또는 하나도 저장하지 않는다. 이미 가격이 있는 날이 섞이면 409로 그 날짜를 알려 준다(덮어쓰기 없음, 기본 가정). 호스트 달력은 클릭으로 날짜를 넣고 빼고 Shift+클릭으로 구간을 더하며, 설정된 가격을 수정할 수 있다. 마이그레이션 없음. booking-reviewer: 치명·중요 없음, 경미 3건 반영(9999-12-31 500, 테스트 3종, `.env.example` 빈 줄 제외). 옛 행(끝날 공유·BC·$1 미만)은 #65로 기록하고 DB 제약은 P2-8로 나눴다. `dev:local`이 남은 postgres 프로세스 때문에 이유 없이 죽는 문제는 #66. PLAN 정리: P2-7 때 #63 끝부분이 #64 뒤로 잘려 붙어 있던 것을 되돌렸다 · passed 300 · todo 3 · ESLint 29 유지 · 화면 확인은 P2-2 결과에 · 소유자 할 일: (1) 운영 DB에서 P2-8의 읽기 전용 점검 쿼리를 실행해 겹치거나 이상한 옛 규칙이 있는지 본다(2026-12-15 실행, 둘 다 결과 없음), (2) 이미 가격이 있는 날을 다시 고를 때 덮어쓰기를 원하면 알려 준다, (3) 다음 배포 때 마이그레이션 009·010·011 적용은 그대로(P2-2는 마이그레이션 없음).
+- 2026-12-15 · P4-6 · 소유자 질문("빌라 이미지는 어느 테이블에서 가져와?")을 확인하다 발견했다(#67). 사이트는 `property_photos`만 읽고, 사진이 없으면 `villa_configs`의 사진을 쓴다. 운영의 빈 사진 테이블 두 개는 옛 스키마의 잔재다(#68). 부팅과 관리자 migrate가 `villa_configs`의 사진을 매번 다시 넣어, 운영 sunrise는 130행 중 79장, 대표 4개였다. 이제 `properties`에 처음 들어가는 빌라만 사진을 옮긴다. 테스트 3개. 운영 정리 SQL은 임베디드 DB에서 확인해 P4-6 결과에 적었다. 예약·결제·가격 코드는 건드리지 않아 booking-reviewer는 생략했다. 발견해서 넘긴 것: #69(사진 삭제가 빌라를 확인하지 않음) → P5-2 · passed 303 · todo 3 · ESLint 29 유지 · 화면 변경 없음 · 소유자 할 일: 배포한 뒤 P4-6 결과의 순서대로 한다(Neon 브랜치 백업 → 미리보기 → DELETE → sunrise 대표 다시 고르기 → 확인 쿼리).
