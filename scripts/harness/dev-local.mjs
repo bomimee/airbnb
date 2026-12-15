@@ -9,6 +9,8 @@
 // Payment keys in .env are blanked (#31), so this server holds no payment
 // credentials. `npm run dev:local:paypal` keeps the PayPal keys, and only when
 // PAYPAL_ENV=sandbox; live PayPal keys stop it from starting.
+// ANTHROPIC_API_KEY is blanked too, so the price summary (P2-7) makes no paid
+// call; `npm run dev:local -- --claude` keeps it.
 import { existsSync } from "node:fs";
 import path from "node:path";
 import dotenv from "dotenv";
@@ -16,6 +18,7 @@ import EmbeddedPostgres from "embedded-postgres";
 import bcrypt from "bcrypt";
 import pkg from "pg";
 import { devLocalPaymentEnv } from "../../lib/payments/config.js";
+import { devLocalAdvisorEnv } from "../../lib/priceAdvisor/claude.js";
 
 const PG_PORT = Number(process.env.DEV_PG_PORT || 54329);
 
@@ -27,9 +30,11 @@ process.env.JWT_SECRET ||= "local-dev-secret";
 dotenv.config();
 try {
   const payment = devLocalPaymentEnv(process.env, { paypalSandbox: process.argv.includes("--paypal-sandbox") });
+  const advisor = devLocalAdvisorEnv(process.env, { claude: process.argv.includes("--claude") });
   // Blank, not deleted: db.js and server.js call dotenv.config() again.
-  Object.assign(process.env, payment.overrides);
+  Object.assign(process.env, payment.overrides, advisor.overrides);
   console.log(`[dev-local] ${payment.notice}`);
+  console.log(`[dev-local] ${advisor.notice}`);
 } catch (error) {
   console.error(`[dev-local] ${error.message}`);
   process.exit(1);

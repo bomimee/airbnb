@@ -75,6 +75,8 @@ import {
   ourMarketValues,
   STALE_AFTER_DAYS,
 } from "./lib/marketComparison.js";
+import { PRICE_ADVICE_PER_HOUR, priceAdviceRequest, readPriceAdvice } from "./lib/priceAdvice.js";
+import { claudePriceAdvisorFromEnv, PriceAdvisorError } from "./lib/priceAdvisor/claude.js";
 import { requireJwtSecret } from "./lib/secrets.js";
 import { limitSubjectOf, trustProxySetting } from "./lib/clientAddress.js";
 import { MAX_SIGNUPS_PER_IP_PER_HOUR } from "./lib/holds.js";
@@ -140,6 +142,15 @@ let paymentAdapter = paypalAdapterFromEnv(process.env);
 // Tests swap in lib/payments/fake.js; nothing else calls this.
 export const setPaymentAdapter = (adapter) => {
   paymentAdapter = adapter;
+};
+
+// The price summary (PLAN P2-7): Claude when ANTHROPIC_API_KEY is set,
+// otherwise none and the summary is off. `npm run dev:local` blanks the key.
+let priceAdvisor = claudePriceAdvisorFromEnv(process.env);
+
+// Tests swap in lib/priceAdvisor/fake.js; nothing else calls this.
+export const setPriceAdvisor = (advisor) => {
+  priceAdvisor = advisor;
 };
 
 app.use(cors({ origin: ORIGIN }));
@@ -1043,16 +1054,27 @@ app.post("/api/properties/:villaId/ical/calendars/:calendarId/sync", authenticat
 // public route. Every answer is the whole report, so the screen redraws from it.
 const PROPERTY_NOT_FOUND = { error: "Property not found" };
 const LISTING_NOT_FOUND = { error: "Listing not found" };
-const competitorReport = async (villaId) => {
+// The report and the villa's specs it leaves out (for the price summary).
+const loadCompetitorReport = async (villaId) => {
   const property = await getPropertyByVillaId(villaId);
   if (!property) throw Object.assign(new Error(PROPERTY_NOT_FOUND.error), { status: 404 });
+  const config = await getVillaConfig(villaId);
   const report = marketReport({
-    ours: ourMarketValues(property, await getVillaConfig(villaId)),
+    ours: ourMarketValues(property, config),
     listings: (await listCompetitorListings(villaId)).map(listingFromRow),
     today: todayInVillaTz(),
   });
-  return { ...report, maxListings: MAX_COMPETITORS_PER_VILLA, staleAfterDays: STALE_AFTER_DAYS };
+  return {
+    report: {
+      ...report,
+      maxListings: MAX_COMPETITORS_PER_VILLA,
+      staleAfterDays: STALE_AFTER_DAYS,
+      priceAdvice: { available: priceAdvisor !== null, perHour: PRICE_ADVICE_PER_HOUR },
+    },
+    villa: { maxGuests: property.capacity, baths: config?.baths ?? property.baths },
+  };
 };
+const competitorReport = async (villaId) => (await loadCompetitorReport(villaId)).report;
 const withListing = (report, listingId) => ({
   ...report,
   listing: report.listings.find((listing) => listing.id === listingId) ?? null,
@@ -1111,6 +1133,68 @@ app.delete("/api/properties/:villaId/competitors/:listingId", authenticate, requ
     if (error.status) return res.status(error.status).json({ error: error.message });
     console.error("Failed to remove a comparable listing:", error.message);
     res.status(500).json({ error: "Failed to remove the listing" });
+  }
+});
+
+// A summary in Korean and price suggestions from Claude for the villa's
+// comparison (PLAN P2-7). Only on the host's click; each is a paid call, so one
+// at a time per villa and at most PRICE_ADVICE_PER_HOUR an hour. Only the
+// comparison is sent (lib/priceAdvice.js); a suggestion changes no price.
+//   503  ANTHROPIC_API_KEY not set     404  no such villa
+//   409  no listing with the villa's bedroom count, or a summary already running
+//   429  the hour's summaries are used up    502  no usable answer from Claude
+const ADVICE_OFF = { error: "The price summary is off: ANTHROPIC_API_KEY is not set on the server" };
+const ADVICE_FAILED = {
+  unavailable: "Claude could not be reached. Try again in a few minutes.",
+  rejected: "The Claude API refused the request. Check ANTHROPIC_API_KEY and the account's credit.",
+  refused: "Claude declined to write this summary. Try again later.",
+  incomplete: "The summary came back incomplete. Try again.",
+  invalid: "The summary could not be read. Try again.",
+};
+const adviceRunning = new Set(); // villa ids
+app.post("/api/properties/:villaId/competitors/advice", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const advisor = priceAdvisor;
+  if (!advisor) return res.status(503).json(ADVICE_OFF);
+  const { villaId } = req.params;
+  if (adviceRunning.has(villaId)) {
+    return res.status(409).json({ error: "A summary for this villa is already being written. Wait for it to finish." });
+  }
+  adviceRunning.add(villaId);
+  try {
+    const { report, villa } = await loadCompetitorReport(villaId);
+    if (report.comparison.similarCount === 0) {
+      return res.status(409).json({ error: "Add a listing with the same number of bedrooms as the villa first." });
+    }
+    const slot = await takeRateLimitSlot({ bucket: "price-advice", subject: villaId, limit: PRICE_ADVICE_PER_HOUR, windowMinutes: 60 });
+    if (!slot.allowed) {
+      return sendTooMany(res, slot.retryAfterSeconds, {
+        error: `At most ${PRICE_ADVICE_PER_HOUR} summaries per villa an hour. Try again later.`,
+      });
+    }
+    let answer;
+    try {
+      answer = await advisor.advise(priceAdviceRequest(report, { today: todayInVillaTz(), villa }));
+    } catch (error) {
+      if (!(error instanceof PriceAdvisorError)) throw error;
+      console.error(`[price-advice] ${villaId}: ${error.kind}${error.status ? ` (HTTP ${error.status})` : ""}: ${error.message}`);
+      return res.status(502).json({ error: ADVICE_FAILED[error.kind] ?? ADVICE_FAILED.unavailable });
+    }
+    const advice = readPriceAdvice(answer.output, report.ours);
+    if (!advice) {
+      console.error(`[price-advice] ${villaId}: the answer has no summary`);
+      return res.status(502).json({ error: ADVICE_FAILED.invalid });
+    }
+    res.json({
+      ...advice,
+      model: answer.model,
+      basedOn: { similarCount: report.comparison.similarCount, staleCount: report.comparison.staleCount },
+    });
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error("Price summary failed:", error.message);
+    res.status(500).json({ error: "Failed to write the price summary" });
+  } finally {
+    adviceRunning.delete(villaId);
   }
 });
 
@@ -1632,6 +1716,7 @@ export const startServer = async (port = PORT) => {
     ? `PayPal ${paymentAdapter.mode}${paymentAdapter.canVerifyWebhooks ? "" : " (webhooks off: PAYPAL_WEBHOOK_ID is not set)"}`
     : "off";
   console.log(`[payments] ${payments}`);
+  console.log(`[price-advice] ${priceAdvisor ? `on (${priceAdvisor.model})` : "off: ANTHROPIC_API_KEY is not set"}`);
   const server = app.listen(port, () => {
     console.log(`Server listening on http://localhost:${server.address().port}`);
   });
