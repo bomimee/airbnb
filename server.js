@@ -46,6 +46,7 @@ import {
   createSeason,
   updateSeason,
   deleteSeason,
+  getHostCalendarHolds,
   getVillaReviews,
   hasCompletedBooking,
   createVillaReview,
@@ -87,10 +88,11 @@ import { MAX_SIGNUPS_PER_IP_PER_HOUR } from "./lib/holds.js";
 import { describeSchemaProblems } from "./lib/migrations.js";
 import { consecutiveRuns, eachNight, nightsBetween, todayInVillaTz } from "./lib/dates.js";
 import { calendarDays } from "./lib/availability.js";
-import { nightlyRate, stayQuote, villaFees, weekendPriceOf } from "./lib/pricing.js";
+import { nightlyRateDetail, stayQuote, villaFees, weekendPriceOf } from "./lib/pricing.js";
 import { cancellationPolicyFor, refundRateFor } from "./lib/cancellation.js";
 import { bookingWindowEnd, stayRuleError, stayRulesOf, stayRulesOn } from "./lib/stayRules.js";
-import { minNightsOn } from "./lib/seasons.js";
+import { minNightsOn, seasonDatesText } from "./lib/seasons.js";
+import { hostCalendarDays } from "./lib/hostCalendar.js";
 import { paypalAdapterFromEnv, PaymentProviderError } from "./lib/payments/paypal.js";
 import { captureOrderForBooking, createOrderForBooking, handleWebhookEvent, retryUnsentRefunds } from "./lib/payments/checkout.js";
 import { buildCalendar, exportUid, icalTimestamp } from "./lib/ical.js";
@@ -326,7 +328,9 @@ const loadVilla = async (villaId) => {
     stayRulesFor: (checkIn) => stayRulesOn(stayRules, seasons, checkIn),
     minNightsOn: (checkIn) => minNightsOn(seasons, checkIn, stayRules.minNights),
     basePrice,
-    rateFor: (night) => nightlyRate(night, basePrice, pricingRules, weekendPrice, seasons),
+    rateFor: (night) => nightlyRateDetail(night, basePrice, pricingRules, weekendPrice, seasons).price,
+    // The same price with where it comes from (the host calendar, P2-4).
+    rateDetailFor: (night) => nightlyRateDetail(night, basePrice, pricingRules, weekendPrice, seasons),
     fees: villaFees(property),
   };
 };
@@ -601,7 +605,7 @@ app.put("/api/properties/:villaId", authenticate, requireRole("host", "admin"), 
   const fields = validInput(res, propertyPricingSchema, req.body);
   if (!fields) return;
   try {
-    const property = await updatePropertyPricing(req.params.villaId, fields);
+    const property = await updatePropertyPricing(req.params.villaId, fields, { today: todayInVillaTz() });
     if (!property) return res.status(404).json({ error: "Property not found" });
     res.json({ property });
   } catch (error) {
@@ -1266,6 +1270,55 @@ app.get("/api/properties/:villaId/calendar", async (req, res) => {
   }
 });
 
+// The host's price calendar (PLAN P2-4): for each night of [from, to) its price
+// and where the price comes from (lib/pricing.js, as quotes charge it), the
+// fewest nights of a stay checking in that day, and what holds the night; and
+// the bookings holding nights with the amount each was booked for. A booking
+// keeps that amount when prices change later (invariant 5): the calendar's
+// prices are what a new booking would pay. Hosts and admins only, as it names
+// bookings (invariant 10); it says nothing about who the guests are.
+app.get("/api/properties/:villaId/host-calendar", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const { villaId } = req.params;
+  const input = validInput(res, calendarQuerySchema, req.query);
+  if (!input) return;
+  const { from, to } = input;
+
+  try {
+    const { stayRules, rateDetailFor, minNightsOn: minNightsFrom } = await loadVilla(villaId);
+    const { bookings, blocks } = await getHostCalendarHolds(villaId, from, to);
+    const today = todayInVillaTz();
+    res.json({
+      villaId,
+      from,
+      to,
+      today,
+      stayRules: {
+        minNights: stayRules.minNights,
+        maxNights: stayRules.maxNights,
+        maxGuests: stayRules.maxGuests,
+        lastCheckOut: bookingWindowEnd(today, stayRules),
+      },
+      days: hostCalendarDays({ from, to, rateDetailFor, minNightsOn: minNightsFrom, blocks, bookings }),
+      bookings: bookings.map((row) => ({
+        id: row.id,
+        bookingNumber: row.booking_number,
+        checkInDate: row.check_in_date,
+        checkOutDate: row.check_out_date,
+        nights: row.nights,
+        guests: row.guests,
+        totalAmount: Number(row.total_amount),
+        status: row.booking_status,
+        paymentStatus: row.payment_status,
+        holdExpiresAt: row.booking_status === "pending" ? row.hold_expires_at : null,
+      })),
+    });
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error("Host calendar failed:", error.message);
+    res.status(500).json({ error: "Failed to load the calendar" });
+  }
+});
+
 app.get("/api/properties/:villaId/pricing", async (req, res) => {
   try {
     const pricing = await getDatePricingByVillaId(req.params.villaId);
@@ -1364,20 +1417,14 @@ app.delete("/api/properties/:villaId/pricing/:pricingId", authenticate, requireR
 // anyone may read a villa's seasons; hosts and admins change them. Two seasons
 // of one kind never share a night: saving over one is a 409 naming it.
 const SEASON_NOT_FOUND = { error: "Season not found" };
-const seasonDates = (season) =>
-  season.yearly
-    ? `every year ${season.start_date.slice(5)} ~ ${season.end_date.slice(5)}`
-    : `${season.start_date} ~ ${season.end_date}`;
 // A season's minimum stay must fit the villa's longest stay, or no stay could
-// check in during it.
-const seasonStayError = (property, fields) =>
-  fields.minNights !== null && fields.minNights > Number(property.max_nights)
-    ? `minNights: must not be more than the villa's longest stay (${Number(property.max_nights)} nights)`
-    : null;
+// check in during it (checked under the seasons' lock, #70).
+const seasonTooLong = (res, villaMaxNights) =>
+  res.status(400).json({ error: `minNights: must not be more than the villa's longest stay (${villaMaxNights} nights)` });
 const seasonConflict = (res, conflicts) =>
   res.status(409).json({
     error: `These dates already have a season: ${conflicts
-      .map((season) => `${season.name} (${seasonDates(season)})`)
+      .map((season) => `${season.name} (${seasonDatesText(season)})`)
       .join("; ")}. Edit or remove that season first.`,
     conflicts,
   });
@@ -1397,11 +1444,9 @@ app.post("/api/properties/:villaId/seasons", authenticate, requireRole("host", "
   const fields = validInput(res, seasonSchema, req.body);
   if (!fields) return;
   try {
-    const property = await getPropertyByVillaId(villaId);
-    if (!property) return res.status(404).json(PROPERTY_NOT_FOUND);
-    const stayError = seasonStayError(property, fields);
-    if (stayError) return res.status(400).json({ error: stayError });
+    if (!(await getPropertyByVillaId(villaId))) return res.status(404).json(PROPERTY_NOT_FOUND);
     const saved = await createSeason(villaId, fields);
+    if (saved.villaMaxNights) return seasonTooLong(res, saved.villaMaxNights);
     if (saved.conflicts) return seasonConflict(res, saved.conflicts);
     res.status(201).json(saved.season);
   } catch (error) {
@@ -1417,12 +1462,10 @@ app.put("/api/properties/:villaId/seasons/:seasonId", authenticate, requireRole(
   const fields = validInput(res, seasonEditSchema, req.body);
   if (!fields) return;
   try {
-    const property = await getPropertyByVillaId(req.params.villaId);
-    if (!property) return res.status(404).json(PROPERTY_NOT_FOUND);
-    const stayError = seasonStayError(property, fields);
-    if (stayError) return res.status(400).json({ error: stayError });
+    if (!(await getPropertyByVillaId(req.params.villaId))) return res.status(404).json(PROPERTY_NOT_FOUND);
     const saved = await updateSeason(req.params.villaId, param.seasonId, fields);
     if (saved.notFound) return res.status(404).json(SEASON_NOT_FOUND);
+    if (saved.villaMaxNights) return seasonTooLong(res, saved.villaMaxNights);
     if (saved.conflicts) return seasonConflict(res, saved.conflicts);
     res.json(saved.season);
   } catch (error) {

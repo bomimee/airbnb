@@ -204,8 +204,9 @@ export default function VillaPricingForm({ villaId }) {
         </fieldset>
       ))}
       <p style={{ fontSize: "12px", color: "var(--gray-500)", margin: "0 0 12px" }}>
-        세금·봉사료는 할인 뒤 숙박 요금(청소비 제외)에 붙고 달러 단위로 반올림됩니다. 특정 기간 요금은 위 달력의
-        "가격 설정"에서 정하고, 주말 요금보다 우선합니다. 이미 받은 예약의 금액은 바뀌지 않습니다.
+        세금·봉사료는 할인 뒤 숙박 요금(청소비 제외)에 붙고 달러 단위로 반올림됩니다. 날짜별 가격과 시즌(기간별 요금·최소
+        숙박일)은 위 가격 캘린더에서 정합니다. 우선순위는 날짜별 가격 &gt; 시즌 &gt; 주말 요금 &gt; 기본가입니다. 최대
+        숙박일은 앞으로 남은 시즌의 최소 숙박일보다 짧게 줄일 수 없습니다. 이미 받은 예약의 금액은 바뀌지 않습니다.
       </p>
       <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
         <button
