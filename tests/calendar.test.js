@@ -62,7 +62,7 @@ test("calendar: booked and blocked nights are unavailable, checkout and block-en
   assert.equal(available[daysFromNow(27)], true, "a block's end date is not blocked");
 });
 
-test("calendar reveals nothing about bookings or blocks beyond available/price", async () => {
+test("calendar reveals nothing about bookings or blocks beyond available/price (and each day's minimum stay, a villa rule)", async () => {
   const villaId = await env.seedVilla();
   const bookingId = await env.seedBooking({ villaId, guestId: guest.id, checkIn: daysFromNow(30), checkOut: daysFromNow(32) });
   const { rows } = await env.pool.query("SELECT booking_number FROM bookings WHERE id = $1", [bookingId]);
@@ -71,7 +71,7 @@ test("calendar reveals nothing about bookings or blocks beyond available/price",
   const res = await calendar(villaId, daysFromNow(29), daysFromNow(35));
   assert.deepEqual(Object.keys(res.json).sort(), ["days", "from", "stayRules", "to", "villaId"]);
   assert.deepEqual(Object.keys(res.json.stayRules).sort(), ["lastCheckOut", "maxGuests", "maxNights", "minNights"]);
-  for (const day of res.json.days) assert.deepEqual(Object.keys(day).sort(), ["available", "date", "price"]);
+  for (const day of res.json.days) assert.deepEqual(Object.keys(day).sort(), ["available", "date", "minNights", "price"]);
   for (const secret of [guest.email, "Private Guestname", rows[0].booking_number, "Owner family visit", "confirmed", "guest_id"]) {
     assert.ok(!res.text.includes(secret), `calendar response leaks ${secret}`);
   }

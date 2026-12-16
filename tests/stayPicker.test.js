@@ -10,6 +10,8 @@ import {
   canCheckIn,
   canCheckOut,
   checkOutProblem,
+  minNightsFor,
+  minNightsFromCalendarDays,
   NIGHTS_NOT_AVAILABLE,
   nightsFromCalendarDays,
   selectionProblem,
@@ -115,6 +117,47 @@ test("calendarFetchRange covers the grid, a look-ahead for check-ins, and the pi
   const long = calendarFetchRange({ ...grid, minNights: 365 });
   assert.equal(long.from, grid.gridFirst);
   assert.equal(long.to, addDays(grid.gridFirst, MAX_CALENDAR_NIGHTS), "never more than the API allows");
+});
+
+test("PLAN P2-5: a stay is judged by its check-in day's minimum stay, as the server judges it", () => {
+  assert.deepEqual(
+    minNightsFromCalendarDays([
+      { date: "2031-07-01", available: true, price: 100, minNights: 2 },
+      { date: "2031-07-02", available: false, price: 100, minNights: 4 },
+      { date: "2031-07-03", available: true, price: 100 },
+    ]),
+    { "2031-07-01": 2, "2031-07-02": 4 },
+  );
+  assert.deepEqual(minNightsFromCalendarDays(undefined), {});
+
+  // A season asks 4 nights from 07-10 to 07-14 and 1 night on 07-20.
+  const minNightsOn = Object.fromEntries(eachNight("2031-07-01", "2031-08-01").map((d) => [d, 2]));
+  for (const d of eachNight("2031-07-10", "2031-07-15")) minNightsOn[d] = 4;
+  minNightsOn["2031-07-20"] = 1;
+  const seasonal = { ...rules, minNights: 2, maxNights: 10, minNightsOn };
+  const nights = nightsWithout();
+  assert.equal(minNightsFor(seasonal, "2031-07-10"), 4);
+  assert.equal(minNightsFor(seasonal, "2031-08-15"), 2, "a day not loaded: the villa's");
+  assert.equal(minNightsFor(rules, "2031-07-10"), 2, "no minNightsOn at all");
+
+  assert.equal(canCheckOut({ nights, rules: seasonal, checkIn: "2031-07-10", checkOut: "2031-07-13" }), false);
+  assert.equal(
+    checkOutProblem({ nights, rules: seasonal, checkIn: "2031-07-10", checkOut: "2031-07-13" }),
+    "Stays checking in on 2031-07-10 are at least 4 nights",
+  );
+  assert.equal(canCheckOut({ nights, rules: seasonal, checkIn: "2031-07-10", checkOut: "2031-07-14" }), true);
+  assert.equal(canCheckOut({ nights, rules: seasonal, checkIn: "2031-07-09", checkOut: "2031-07-11" }), true, "the day before: 2");
+  assert.equal(canCheckOut({ nights, rules: seasonal, checkIn: "2031-07-20", checkOut: "2031-07-21" }), true, "a season may ask fewer");
+  assert.equal(
+    checkOutProblem({ nights, rules: seasonal, checkIn: "2031-07-21", checkOut: "2031-07-22" }),
+    "This villa takes stays of at least 2 nights",
+  );
+  // A check-in needs room for its own day's shortest stay.
+  const takenAfter = nightsWithout("2031-07-13");
+  assert.equal(canCheckIn({ nights: takenAfter, rules: seasonal, checkIn: "2031-07-10" }), false, "4 nights do not fit");
+  assert.equal(canCheckIn({ nights: takenAfter, rules: { ...seasonal, minNightsOn: {} }, checkIn: "2031-07-10" }), true);
+  assert.equal(selectionProblem({ nights, rules: seasonal, checkIn: "2031-07-11", checkOut: "2031-07-13" }), "Stays checking in on 2031-07-11 are at least 4 nights");
+  assert.equal(selectionStillOpen({ nights: takenAfter, rules: seasonal, checkIn: "2031-07-10", checkOut: "" }), false);
 });
 
 test("the frontend keeps no availability cache and no made-up blocked dates", () => {

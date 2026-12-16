@@ -341,24 +341,75 @@ test("editing or removing a rule leaves bookings already made at their amount", 
   assert.equal(await stored(), amount);
 });
 
-test("rules saved before P2-2 that share a day: the one starting first prices it, and the other is edited off it", async () => {
-  // The old check (OVERLAPS, end day excluded) let two rules share an end day.
-  const villaId = await env.seedVilla({ price: 100 });
-  const insert = async (start, end, price) =>
-    (await env.pool.query(
-      "INSERT INTO date_pricing (villa_id, start_date, end_date, price_per_night) VALUES ($1, $2, $3, $4) RETURNING id",
-      [villaId, start, end, price],
-    )).rows[0].id;
-  await insert(daysFromNow(150), daysFromNow(152), 300);
-  await insert(daysFromNow(152), daysFromNow(152), 500);
-  const later = await insert(daysFromNow(152), daysFromNow(154), 200);
-  assert.deepEqual(Object.values(await nightlyPrices(villaId, daysFromNow(150), daysFromNow(155))), [300, 300, 300, 200, 200]);
+// ───────────── PLAN P2-8: the database keeps a villa's day to one rule ─────────────
 
-  const repriced = await editRule(villaId, later, { startDate: daysFromNow(152), endDate: daysFromNow(154), pricePerNight: 250 });
-  assert.equal(repriced.status, 409);
-  assert.match(repriced.json.error, new RegExp(`^These dates already have a price: ${daysFromNow(152)} \\(`), "the day once");
-  assert.equal(repriced.json.conflicts.length, 2);
-  const moved = await editRule(villaId, later, { startDate: daysFromNow(153), endDate: daysFromNow(154), pricePerNight: 250 });
-  assert.equal(moved.status, 200, moved.text);
-  assert.deepEqual(Object.values(await nightlyPrices(villaId, daysFromNow(150), daysFromNow(155))), [300, 300, 300, 250, 250]);
+// Another connection writes a rule at $500 without the server's lock and
+// keeps its transaction open while `request` runs. The request does not see
+// that row, so its own check passes and its write waits on the constraint
+// (012). Commit only once it waits there, so this goes through the 23P01
+// path and not the check.
+const withRuleWrittenMeanwhile = async (villaId, startDate, endDate, request) => {
+  const client = await env.pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows } = await client.query(
+      "INSERT INTO date_pricing (villa_id, start_date, end_date, price_per_night) VALUES ($1, $2, $3, 500) RETURNING id",
+      [villaId, startDate, endDate],
+    );
+    const pending = request();
+    let waiting = false;
+    for (let i = 0; i < 200 && !waiting; i += 1) {
+      const found = await env.pool.query(
+        `SELECT 1 FROM pg_stat_activity
+          WHERE wait_event_type = 'Lock' AND query LIKE '%date_pricing%' AND pid <> pg_backend_pid()`,
+      );
+      waiting = found.rows.length > 0;
+      if (!waiting) await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.ok(waiting, "the request's write should be waiting on the uncommitted rule");
+    await client.query("COMMIT");
+    return { id: String(rows[0].id), res: await pending };
+  } finally {
+    await client.query("ROLLBACK").catch(() => {}); // no-op after COMMIT
+    client.release();
+  }
+};
+
+test("a rule written without the lock still keeps its days: the constraint's 23P01 is the same 409", async () => {
+  const villaId = await env.seedVilla({ price: 100 });
+
+  const added = await withRuleWrittenMeanwhile(villaId, daysFromNow(160), daysFromNow(162), () =>
+    addRule(villaId, daysFromNow(162), daysFromNow(165), 300),
+  );
+  assert.equal(added.res.status, 409, added.res.text);
+  assert.equal(
+    added.res.json.error,
+    `These dates already have a price: ${daysFromNow(162)} (set ${daysFromNow(160)} ~ ${daysFromNow(162)} at $500). Edit or remove that price first.`,
+  );
+  assert.deepEqual(added.res.json.conflicts.map((rule) => String(rule.id)), [added.id]);
+
+  const picked = await withRuleWrittenMeanwhile(villaId, daysFromNow(170), daysFromNow(171), () =>
+    priceDates(villaId, [daysFromNow(167), daysFromNow(169), daysFromNow(170)], 300),
+  );
+  assert.equal(picked.res.status, 409, picked.res.text);
+  assert.match(picked.res.json.error, new RegExp(`^These dates already have a price: ${daysFromNow(170)} \\(`));
+  assert.deepEqual(picked.res.json.conflicts.map((rule) => String(rule.id)), [picked.id]);
+
+  const mine = String((await addRule(villaId, daysFromNow(180), daysFromNow(182), 300)).json.id);
+  const edited = await withRuleWrittenMeanwhile(villaId, daysFromNow(184), daysFromNow(185), () =>
+    editRule(villaId, mine, { startDate: daysFromNow(180), endDate: daysFromNow(184), pricePerNight: 300 }),
+  );
+  assert.equal(edited.res.status, 409, edited.res.text);
+  assert.deepEqual(edited.res.json.conflicts.map((rule) => String(rule.id)), [edited.id]);
+
+  // All or nothing, and the rule edited keeps its days.
+  assert.deepEqual(
+    (await rulesOf(villaId)).map((rule) => [String(rule.id), rule.start_date, rule.end_date, Number(rule.price_per_night)]),
+    [
+      [added.id, daysFromNow(160), daysFromNow(162), 500],
+      [picked.id, daysFromNow(170), daysFromNow(171), 500],
+      [mine, daysFromNow(180), daysFromNow(182), 300],
+      [edited.id, daysFromNow(184), daysFromNow(185), 500],
+    ],
+  );
 });

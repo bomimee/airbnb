@@ -3,6 +3,7 @@ import dotenv from "dotenv";
 import { parseBigintAsNumber, parseDateAsString } from "./lib/pgTypes.js";
 import { getMigrationStatus, runMigrations } from "./lib/migrations.js";
 import { eachNight } from "./lib/dates.js";
+import { seasonDatesText, seasonsLongerThan, seasonsShareANight } from "./lib/seasons.js";
 import {
   MAX_HOLDS_PER_GUEST,
   MAX_HOLDS_PER_HOUR,
@@ -309,6 +310,34 @@ export const getTakenRanges = async (villaId, from, to, db = pool, { openHoldsOf
     [villaId, from, to, openHoldsOf],
   );
   return result.rows;
+};
+
+// What holds a villa's nights of [from, to), for the host calendar (PLAN P2-4):
+// the bookings (confirmed and completed stays, and payment holds still live,
+// as ACTIVE_BOOKING counts them) with what tells them apart, and the blocks,
+// the host's own and other channels' (with the channel's name). Nothing about
+// who the guest is; the host's booking list shows that.
+export const getHostCalendarHolds = async (villaId, from, to) => {
+  const [bookings, blocks] = await Promise.all([
+    pool.query(
+      `SELECT id, booking_number, check_in_date, check_out_date, nights, guests, total_amount,
+              booking_status, payment_status, hold_expires_at
+         FROM bookings
+        WHERE villa_id = $1 AND (${ACTIVE_BOOKING} OR booking_status = 'completed')
+          AND check_in_date < $3 AND check_out_date > $2
+        ORDER BY check_in_date, id`,
+      [villaId, from, to],
+    ),
+    pool.query(
+      `SELECT b.start_date, b.end_date, b.source, c.name AS channel
+         FROM availability_blocks b
+         LEFT JOIN external_calendars c ON b.source = 'ical:' || c.id
+        WHERE b.villa_id = $1 AND b.start_date < $3 AND b.end_date > $2
+        ORDER BY b.start_date`,
+      [villaId, from, to],
+    ),
+  ]);
+  return { bookings: bookings.rows, blocks: blocks.rows };
 };
 
 // Blocks as the nights they cover, per villa. Blocks may overlap; each night
@@ -1225,7 +1254,10 @@ const PRICING_RETURNING = `villa_id, currency, ${Object.values(PRICING_COLUMNS).
 // rules. Null when the villa has no properties row. Bookings already made keep
 // their amounts (invariant 5): only new quotes and holds read these. A minimum
 // above the stored maximum (or the reverse) is a 400 from properties_stay_rules.
-export const updatePropertyPricing = async (villaId, fields) => {
+// A new longest stay (maxNights) must leave room for every season still to
+// come: checked under the seasons' lock, which saving a season also takes, so
+// neither can slip past the other (#70). `today` is the villa's date.
+export const updatePropertyPricing = async (villaId, fields, { today } = {}) => {
   const values = [villaId];
   const sets = [];
   for (const [field, column] of Object.entries(PRICING_COLUMNS)) {
@@ -1233,14 +1265,31 @@ export const updatePropertyPricing = async (villaId, fields) => {
     values.push(fields[field]);
     sets.push(`${column} = $${values.length}`);
   }
+  const update = async (db) =>
+    (
+      await db.query(
+        `UPDATE properties SET ${sets.join(", ")}, updated_at = NOW()
+          WHERE villa_id = $1
+          RETURNING ${PRICING_RETURNING}`,
+        values,
+      )
+    ).rows[0] || null;
   try {
-    const result = await pool.query(
-      `UPDATE properties SET ${sets.join(", ")}, updated_at = NOW()
-        WHERE villa_id = $1
-        RETURNING ${PRICING_RETURNING}`,
-      values,
-    );
-    return result.rows[0] || null;
+    if (fields.maxNights === undefined) return await update(pool);
+    if (!today) throw new Error("updatePropertyPricing: today is needed to change maxNights");
+    return await withLocks([seasonLock(villaId)], async (client) => {
+      const shutOut = seasonsLongerThan(await seasonsOf(client, villaId), fields.maxNights, today);
+      if (shutOut.length > 0) {
+        const named = shutOut
+          .map((season) => `${season.name} (${seasonDatesText(season)}, at least ${Number(season.min_nights)} nights)`)
+          .join("; ");
+        throw Object.assign(
+          new Error(`maxNights: stays checking in during these seasons need more nights: ${named}. Lower their minimum stay first.`),
+          { status: 400 },
+        );
+      }
+      return update(client);
+    });
   } catch (error) {
     if (error.code === "23514" && error.constraint === "properties_stay_rules") {
       throw Object.assign(new Error("minNights: must not be more than maxNights"), { status: 400 });
@@ -1569,6 +1618,7 @@ export const getDatePricingByVillaId = async (villaId) => {
 // A villa's price rules change under one lock, so two saves cannot both pass
 // the overlap check and then both insert (PLAN P2-2). A rule covers both its
 // start and end day (lib/pricing.js nightlyRate), so ranges compare as '[]'.
+// The database refuses two rules sharing a day too (012, PLAN P2-8).
 const priceRuleLock = (villaId) => `price-rules:${villaId}`;
 const PRICE_RULE_COLUMNS = "id, villa_id, start_date::text, end_date::text, price_per_night, label, created_at";
 
@@ -1590,6 +1640,18 @@ const priceRulesOverlapping = async (db, villaId, ranges, exceptId = null) => {
   return result.rows;
 };
 
+// When the database refused a write for sharing a day with another rule (a
+// write that skipped the lock got there first; 23P01), answer as the check
+// under the lock does: { conflicts } with the rules it meets now. Looked up
+// after the rollback, so if that rule is already gone again the answer is a
+// plain 409 (no test can time this).
+const refusedOverlap = (villaId, ranges, exceptId = null) => async (error) => {
+  if (error.code !== "23P01") throw error;
+  const conflicts = await priceRulesOverlapping(pool, villaId, ranges, exceptId);
+  if (conflicts.length > 0) return { conflicts };
+  throw conflict("These dates were given a price at the same time. Reload and try again.");
+};
+
 // New rules, one per range in `ranges` ({startDate, endDate}, not overlapping
 // each other), at one price and label: all of them, or, when a rule of the
 // villa already shares a day with one, none and { conflicts }.
@@ -1605,7 +1667,7 @@ export const createPriceRules = (villaId, ranges, { pricePerNight, label }) =>
       [villaId, ranges.map((range) => range.startDate), ranges.map((range) => range.endDate), pricePerNight, label],
     );
     return { rules: result.rows.sort((a, b) => a.start_date.localeCompare(b.start_date)) };
-  });
+  }).catch(refusedOverlap(villaId, ranges));
 
 // The villa's rule `ruleId` with every field replaced: { rule }, { notFound }
 // when the villa has no such rule, or { conflicts } when another of its rules
@@ -1624,13 +1686,114 @@ export const updatePriceRule = (villaId, ruleId, { startDate, endDate, pricePerN
       [ruleId, villaId, startDate, endDate, pricePerNight, label],
     );
     return { rule: result.rows[0] };
-  });
+  }).catch(refusedOverlap(villaId, [{ startDate, endDate }], ruleId));
 
 // Whether the villa had the rule `ruleId` (now removed).
 export const deletePriceRule = (villaId, ruleId) =>
   withLocks([priceRuleLock(villaId)], async (client) => {
     const result = await client.query("DELETE FROM date_pricing WHERE id = $1 AND villa_id = $2 RETURNING id", [
       ruleId,
+      villaId,
+    ]);
+    return result.rows.length > 0;
+  });
+
+// ── Seasons (PLAN P2-5) ──
+
+// A villa's seasons change under one lock: the database keeps one-year seasons
+// from sharing a night (013), but yearly ones only this check does.
+const seasonLock = (villaId) => `price-seasons:${villaId}`;
+const SEASON_COLUMNS =
+  "id, villa_id, name, start_date::text, end_date::text, yearly, price_per_night, adjust_rate, min_nights, created_at";
+
+const seasonsOf = async (db, villaId) =>
+  (await db.query(`SELECT ${SEASON_COLUMNS} FROM price_seasons WHERE villa_id = $1 ORDER BY start_date, id`, [villaId]))
+    .rows;
+
+export const getSeasonsByVillaId = (villaId) => seasonsOf(pool, villaId);
+
+// The villa's seasons of the same kind as `wanted` that share a night with it,
+// other than `exceptId`. A one-year season may sit inside a yearly one.
+const seasonConflicts = (seasons, wanted, exceptId) =>
+  seasons.filter(
+    (season) => String(season.id) !== String(exceptId) && season.yearly === wanted.yearly && seasonsShareANight(season, wanted),
+  );
+
+const asSeasonRow = ({ startDate, endDate, yearly }) => ({ start_date: startDate, end_date: endDate, yearly });
+const seasonValues = (fields) => [
+  fields.name,
+  fields.startDate,
+  fields.endDate,
+  fields.yearly,
+  fields.pricePerNight,
+  fields.adjustRate,
+  fields.minNights,
+];
+
+// The database refused a one-year season for sharing a night with another (a
+// write that skipped the lock got there first; 23P01): answer as the check
+// does, with the seasons it meets now, else a plain 409.
+const refusedSeasonOverlap = (villaId, fields, exceptId = null) => async (error) => {
+  if (error.code !== "23P01") throw error;
+  const conflicts = seasonConflicts(await seasonsOf(pool, villaId), asSeasonRow(fields), exceptId);
+  if (conflicts.length > 0) return { conflicts };
+  throw conflict("These dates were given a season at the same time. Reload and try again.");
+};
+
+// The villa's longest stay when a season's minimum stay is longer, else null:
+// no stay could check in during that season. Read under the seasons' lock,
+// which a change of the longest stay also takes (#70).
+const seasonLongerThanVilla = async (db, villaId, fields) => {
+  if (fields.minNights === null) return null;
+  const result = await db.query("SELECT max_nights FROM properties WHERE villa_id = $1", [villaId]);
+  const maxNights = result.rows[0] ? Number(result.rows[0].max_nights) : null;
+  return maxNights !== null && fields.minNights > maxNights ? maxNights : null;
+};
+
+// A new season of the villa: { season }, { conflicts } when a season of the
+// same kind already shares a night with it, or { villaMaxNights } when its
+// minimum stay is longer than the villa's longest.
+export const createSeason = (villaId, fields) =>
+  withLocks([seasonLock(villaId)], async (client) => {
+    const villaMaxNights = await seasonLongerThanVilla(client, villaId, fields);
+    if (villaMaxNights !== null) return { villaMaxNights };
+    const conflicts = seasonConflicts(await seasonsOf(client, villaId), asSeasonRow(fields));
+    if (conflicts.length > 0) return { conflicts };
+    const result = await client.query(
+      `INSERT INTO price_seasons (villa_id, name, start_date, end_date, yearly, price_per_night, adjust_rate, min_nights)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       RETURNING ${SEASON_COLUMNS}`,
+      [villaId, ...seasonValues(fields)],
+    );
+    return { season: result.rows[0] };
+  }).catch(refusedSeasonOverlap(villaId, fields));
+
+// The villa's season `seasonId` with every field replaced: { season },
+// { notFound }, or { conflicts } or { villaMaxNights } as for a new one (its
+// own old dates aside).
+export const updateSeason = (villaId, seasonId, fields) =>
+  withLocks([seasonLock(villaId)], async (client) => {
+    const seasons = await seasonsOf(client, villaId);
+    if (!seasons.some((season) => String(season.id) === String(seasonId))) return { notFound: true };
+    const villaMaxNights = await seasonLongerThanVilla(client, villaId, fields);
+    if (villaMaxNights !== null) return { villaMaxNights };
+    const conflicts = seasonConflicts(seasons, asSeasonRow(fields), seasonId);
+    if (conflicts.length > 0) return { conflicts };
+    const result = await client.query(
+      `UPDATE price_seasons
+       SET name = $3, start_date = $4, end_date = $5, yearly = $6, price_per_night = $7, adjust_rate = $8, min_nights = $9
+       WHERE id = $1 AND villa_id = $2
+       RETURNING ${SEASON_COLUMNS}`,
+      [seasonId, villaId, ...seasonValues(fields)],
+    );
+    return { season: result.rows[0] };
+  }).catch(refusedSeasonOverlap(villaId, fields, seasonId));
+
+// Whether the villa had the season `seasonId` (now removed).
+export const deleteSeason = (villaId, seasonId) =>
+  withLocks([seasonLock(villaId)], async (client) => {
+    const result = await client.query("DELETE FROM price_seasons WHERE id = $1 AND villa_id = $2 RETURNING id", [
+      seasonId,
       villaId,
     ]);
     return result.rows.length > 0;
