@@ -144,13 +144,18 @@ export const startTestEnv = async () => {
     total = 274,
     bookingStatus = "confirmed",
     paymentStatus = "paid",
+    // The policy the booking keeps (P3-1); null is a booking from before it.
+    cancellationPolicy = null,
   }) => {
     const result = await pool.query(
       `INSERT INTO bookings (booking_number, villa_id, guest_id, check_in_date, check_out_date,
-         guests, nights, price_per_night, total_amount, payment_status, booking_status)
-       VALUES ($1, $2, $3, $4::date, $5::date, 2, ($5::date - $4::date), 100, $6, $7, $8)
+         guests, nights, price_per_night, total_amount, payment_status, booking_status, cancellation_policy)
+       VALUES ($1, $2, $3, $4::date, $5::date, 2, ($5::date - $4::date), 100, $6, $7, $8, $9::jsonb)
        RETURNING id`,
-      [`BK-T${randomUUID().slice(0, 10)}`, villaId, guestId, checkIn, checkOut, total, paymentStatus, bookingStatus],
+      [
+        `BK-T${randomUUID().slice(0, 10)}`, villaId, guestId, checkIn, checkOut, total, paymentStatus, bookingStatus,
+        cancellationPolicy && JSON.stringify(cancellationPolicy),
+      ],
     );
     return Number(result.rows[0].id);
   };

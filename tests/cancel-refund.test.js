@@ -1,6 +1,7 @@
 import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { startTestEnv, daysFromNow } from "./helpers/testEnv.js";
+import { DEFAULT_CANCELLATION_POLICY as D3 } from "../lib/cancellation.js";
 
 let env;
 let guest;
@@ -16,8 +17,12 @@ beforeEach(async () => {
 });
 after(() => env?.stop());
 
-const cancel = (token, bookingId) =>
-  env.api(`/api/bookings/${bookingId}/cancel`, { method: "POST", token });
+const cancel = (token, bookingId, body) =>
+  env.api(`/api/bookings/${bookingId}/cancel`, { method: "POST", token, ...(body ? { body } : {}) });
+const preview = (token, bookingId) =>
+  env.api(`/api/bookings/${bookingId}/cancellation-preview`, { token });
+const bookingRow = async (bookingId) =>
+  (await env.pool.query("SELECT * FROM bookings WHERE id = $1", [bookingId])).rows[0];
 
 test("guest can cancel their own pending booking; nothing is refunded", async () => {
   const villaId = await env.seedVilla();
@@ -55,9 +60,10 @@ test("cancelled and completed bookings cannot be cancelled again", async () => {
 
 // ───────────── Known gaps. Remove `todo` when the PLAN task is done. ─────────────
 
-test("paid booking cancelled inside the free-cancellation window is refunded 100%", { todo: "PLAN P3-1" }, async () => {
-  // Currently computeRefundPolicy builds a Date from a pg Date object and gets
-  // NaN, so every cancellation is treated as "no refund".
+test("paid booking cancelled inside the free-cancellation window is refunded 100%", async () => {
+  // Before P1-1 computeRefundPolicy built a Date from a pg Date object, got NaN
+  // and treated every cancellation as "no refund" (#7). No policy kept: a
+  // booking from before P3-1, refunded fully more than 7 days ahead.
   const villaId = await env.seedVilla();
   const bookingId = await env.seedBooking({
     villaId, guestId: guest.id, checkIn: daysFromNow(60), checkOut: daysFromNow(63), total: 386,
@@ -80,7 +86,7 @@ test("a booking is only marked refunded when a refund was actually issued", { to
   assert.notEqual(row.rows[0].payment_status, "refunded");
 });
 
-test("when the host cancels a paid booking the guest gets 100% regardless of timing", { todo: "PLAN P3-1" }, async () => {
+test("when the host cancels a paid booking the guest gets 100% regardless of timing", async () => {
   const villaId = await env.seedVilla();
   const bookingId = await env.seedBooking({
     villaId, guestId: guest.id, checkIn: daysFromNow(1), checkOut: daysFromNow(3), total: 274,
@@ -102,4 +108,275 @@ test("cancelling frees the dates for another guest", async () => {
     body: { villaId, checkInDate: daysFromNow(80), checkOutDate: daysFromNow(83), guests: 2 },
   });
   assert.equal(res.status, 201);
+});
+
+// ───────────── PLAN P3-1: cancellation policies ─────────────
+
+const confirmPaid = (bookingId) =>
+  env.pool.query("UPDATE bookings SET booking_status = 'confirmed', payment_status = 'paid' WHERE id = $1", [bookingId]);
+const setVillaPolicy = (villaId, policy) =>
+  env.pool.query("UPDATE properties SET cancellation_policy = $2::jsonb WHERE villa_id = $1", [villaId, JSON.stringify(policy)]);
+
+test("a booking keeps the policy it was made under; the preview and the cancel follow it, not the villa's newer one", async () => {
+  const villaId = await env.seedVilla();
+  const made = await env.api("/api/bookings", {
+    token: guest.token,
+    body: { villaId, checkInDate: daysFromNow(10), checkOutDate: daysFromNow(13), guests: 2 },
+  });
+  assert.equal(made.status, 201);
+  const bookingId = made.json.booking.id;
+  assert.deepEqual((await bookingRow(bookingId)).cancellation_policy, D3, "the villa's policy (D3 by default) is kept");
+  await confirmPaid(bookingId);
+  const totalCents = Math.round(Number((await bookingRow(bookingId)).total_amount) * 100);
+
+  // The host changes the villa's policy: new quotes show it, the booking keeps its own.
+  await setVillaPolicy(villaId, { tiers: [{ daysBefore: 30, refundRate: 1 }] });
+  const quoted = await env.api("/api/quotes", {
+    body: { villaId, checkInDate: daysFromNow(40), checkOutDate: daysFromNow(42), guests: 2 },
+  });
+  assert.deepEqual(quoted.json.quote.cancellationPolicy, { tiers: [{ cancelBy: daysFromNow(10), refundRate: 1 }], afterLastTier: 0 });
+
+  const half = Math.floor((totalCents * 50 + 50) / 100) / 100;
+  const shown = await preview(guest.token, bookingId);
+  assert.equal(shown.status, 200);
+  assert.deepEqual(shown.json, {
+    canCancel: true,
+    refundRate: 0.5,
+    refundAmount: half,
+    currency: "USD",
+    reason: "Cancelled 10 days before check-in: 50% refund.",
+    refundIssued: false,
+  });
+  const done = await cancel(guest.token, bookingId);
+  assert.equal(done.status, 200);
+  assert.equal(done.json.booking.booking_status, "cancelled");
+  assert.deepEqual(
+    { refundRate: done.json.refundRate, refundAmount: done.json.refundAmount, reason: done.json.reason, refundIssued: done.json.refundIssued },
+    { refundRate: 0.5, refundAmount: half, reason: shown.json.reason, refundIssued: false },
+    "the cancel does what the preview said",
+  );
+});
+
+test("#35: half of 273 USD is 136.50 USD, not 137", async () => {
+  const villaId = await env.seedVilla();
+  const bookingId = await env.seedBooking({
+    villaId, guestId: guest.id, checkIn: daysFromNow(10), checkOut: daysFromNow(12), total: 273, cancellationPolicy: D3,
+  });
+  assert.equal((await preview(guest.token, bookingId)).json.refundAmount, 136.5);
+  const done = await cancel(guest.token, bookingId);
+  assert.equal(done.json.refundAmount, 136.5);
+  assert.equal(done.json.refundRate, 0.5);
+});
+
+test("#28: the guest cannot cancel from the check-in day; the host can, and the guest gets everything back", async () => {
+  const villaId = await env.seedVilla();
+  const bookingId = await env.seedBooking({
+    villaId, guestId: guest.id, checkIn: daysFromNow(0), checkOut: daysFromNow(3), total: 274, cancellationPolicy: D3,
+  });
+  assert.deepEqual((await preview(guest.token, bookingId)).json, {
+    canCancel: false,
+    code: "STAY_STARTED",
+    reason: "Bookings cannot be cancelled online from the check-in day. Please contact the host.",
+  });
+  const byGuest = await cancel(guest.token, bookingId);
+  assert.equal(byGuest.status, 409);
+  assert.equal(byGuest.json.code, "STAY_STARTED");
+  assert.equal((await bookingRow(bookingId)).booking_status, "confirmed", "the stay keeps its nights");
+
+  assert.deepEqual((await preview(host.token, bookingId)).json, {
+    canCancel: true,
+    refundRate: 1,
+    refundAmount: 274,
+    currency: "USD",
+    reason: "Cancelled by the host: full refund.",
+    refundIssued: false,
+    // Had the guest asked the host to cancel, the policy would give nothing.
+    policyRefund: { refundRate: 0, refundAmount: 0, reason: "Cancelled on the check-in day: no refund." },
+  });
+  const byHost = await cancel(host.token, bookingId);
+  assert.equal(byHost.status, 200);
+  assert.equal(byHost.json.refundAmount, 274);
+  assert.equal(byHost.json.refundRate, 1);
+});
+
+test("#28: a guest in the middle of a stay cannot cancel it either", async () => {
+  const villaId = await env.seedVilla();
+  const bookingId = await env.seedBooking({
+    villaId, guestId: guest.id, checkIn: daysFromNow(-1), checkOut: daysFromNow(2), cancellationPolicy: D3,
+  });
+  const byGuest = await cancel(guest.token, bookingId);
+  assert.equal(byGuest.status, 409);
+  assert.equal(byGuest.json.code, "STAY_STARTED");
+  assert.equal((await bookingRow(bookingId)).booking_status, "confirmed");
+});
+
+test("#28: a stay that has ended is not cancelled, by the guest or the host", async () => {
+  const villaId = await env.seedVilla();
+  // Still confirmed: past stays are marked completed only when the server starts.
+  const bookingId = await env.seedBooking({
+    villaId, guestId: guest.id, checkIn: daysFromNow(-5), checkOut: daysFromNow(-2),
+  });
+  for (const who of [guest, host]) {
+    assert.deepEqual((await preview(who.token, bookingId)).json, {
+      canCancel: false,
+      code: "STAY_ENDED",
+      reason: "This stay has ended, so it cannot be cancelled.",
+    });
+    const res = await cancel(who.token, bookingId);
+    assert.equal(res.status, 409);
+    assert.equal(res.json.code, "STAY_ENDED");
+  }
+  const row = await bookingRow(bookingId);
+  assert.deepEqual([row.booking_status, row.payment_status], ["confirmed", "paid"]);
+});
+
+test("the cancellation preview: the guest's own booking or the host, of a booking that exists", async () => {
+  const villaId = await env.seedVilla();
+  const bookingId = await env.seedBooking({
+    villaId, guestId: guest.id, checkIn: daysFromNow(30), checkOut: daysFromNow(33), cancellationPolicy: D3,
+  });
+  const stranger = await env.createUser();
+  assert.equal((await env.api(`/api/bookings/${bookingId}/cancellation-preview`)).status, 401);
+  assert.equal((await preview(stranger.token, bookingId)).status, 403);
+  assert.equal((await preview(guest.token, 99_999_999)).status, 404);
+  assert.equal((await preview(guest.token, "abc")).status, 400);
+  assert.equal((await preview(host.token, bookingId)).json.canCancel, true);
+  assert.equal((await bookingRow(bookingId)).booking_status, "confirmed", "a preview changes nothing");
+
+  // A payment hold: nothing was paid, so nothing comes back.
+  const held = await env.api("/api/bookings", {
+    token: guest.token,
+    body: { villaId, checkInDate: daysFromNow(50), checkOutDate: daysFromNow(52), guests: 2 },
+  });
+  assert.deepEqual((await preview(guest.token, held.json.booking.id)).json, {
+    canCancel: true,
+    refundRate: 0,
+    refundAmount: 0,
+    currency: "USD",
+    reason: "No payment has been completed for this booking.",
+    refundIssued: false,
+  });
+
+  const cancelled = await env.seedBooking({
+    villaId, guestId: guest.id, checkIn: daysFromNow(60), checkOut: daysFromNow(62), bookingStatus: "cancelled",
+  });
+  const completed = await env.seedBooking({
+    villaId, guestId: guest.id, checkIn: daysFromNow(70), checkOut: daysFromNow(72), bookingStatus: "completed",
+  });
+  assert.deepEqual((await preview(guest.token, cancelled)).json, {
+    canCancel: false, code: "ALREADY_CANCELLED", reason: "Booking is already cancelled",
+  });
+  assert.deepEqual((await preview(guest.token, completed)).json, {
+    canCancel: false, code: "COMPLETED", reason: "Completed bookings cannot be cancelled",
+  });
+});
+
+test("a hold is not reused once the villa's policy changed: the guest gets the policy the quote showed", async () => {
+  const villaId = await env.seedVilla();
+  const stay = { villaId, checkInDate: daysFromNow(20), checkOutDate: daysFromNow(22), guests: 2 };
+  const first = await env.api("/api/bookings", { token: guest.token, body: stay });
+  assert.equal(first.status, 201);
+  const again = await env.api("/api/bookings", { token: guest.token, body: stay });
+  assert.equal(again.status, 200);
+  assert.equal(again.json.booking.id, first.json.booking.id);
+
+  const stricter = { tiers: [{ daysBefore: 30, refundRate: 1 }] };
+  await setVillaPolicy(villaId, stricter);
+  const after = await env.api("/api/bookings", { token: guest.token, body: stay });
+  assert.equal(after.status, 201);
+  assert.notEqual(after.json.booking.id, first.json.booking.id);
+  assert.deepEqual((await bookingRow(after.json.booking.id)).cancellation_policy, stricter);
+  assert.equal((await bookingRow(first.json.booking.id)).booking_status, "cancelled");
+});
+
+// ───────────── P3-1 review ─────────────
+
+test("the cancel goes ahead only for the refund that was shown: otherwise a 409 with the new one, and nothing changes", async () => {
+  const villaId = await env.seedVilla();
+  const bookingId = await env.seedBooking({
+    villaId, guestId: guest.id, checkIn: daysFromNow(10), checkOut: daysFromNow(12), total: 273, cancellationPolicy: D3,
+  });
+  for (const bad of [-1, 1.234, "136.5", null]) {
+    const res = await cancel(guest.token, bookingId, { expectedRefundAmount: bad });
+    assert.equal(res.status, 400, `expectedRefundAmount ${JSON.stringify(bad)}`);
+  }
+
+  // Shown 273 (say, more than 14 days ahead), but it is 10 days now: half.
+  const stale = await cancel(guest.token, bookingId, { expectedRefundAmount: 273 });
+  assert.equal(stale.status, 409);
+  assert.equal(stale.json.code, "REFUND_CHANGED");
+  assert.deepEqual(stale.json.preview, (await preview(guest.token, bookingId)).json);
+  assert.equal(stale.json.preview.refundAmount, 136.5);
+  assert.equal((await bookingRow(bookingId)).booking_status, "confirmed", "nothing was cancelled");
+
+  const done = await cancel(guest.token, bookingId, { expectedRefundAmount: 136.5 });
+  assert.equal(done.status, 200);
+  assert.equal(done.json.refundAmount, 136.5);
+  assert.equal((await bookingRow(bookingId)).booking_status, "cancelled");
+});
+
+test("the host of a paid booking sees both refunds: everything if the host cancels, the policy's if the guest asked", async () => {
+  const villaId = await env.seedVilla();
+  const bookingId = await env.seedBooking({
+    villaId, guestId: guest.id, checkIn: daysFromNow(10), checkOut: daysFromNow(12), total: 273, cancellationPolicy: D3,
+  });
+  assert.deepEqual((await preview(host.token, bookingId)).json, {
+    canCancel: true,
+    refundRate: 1,
+    refundAmount: 273,
+    currency: "USD",
+    reason: "Cancelled by the host: full refund.",
+    refundIssued: false,
+    policyRefund: { refundRate: 0.5, refundAmount: 136.5, reason: "Cancelled 10 days before check-in: 50% refund." },
+  });
+  // The guest cancelling themselves is shown only their own refund.
+  assert.equal((await preview(guest.token, bookingId)).json.policyRefund, undefined);
+  // An unpaid booking has nothing to refund either way.
+  const unpaid = await env.seedBooking({
+    villaId, guestId: guest.id, checkIn: daysFromNow(20), checkOut: daysFromNow(22), paymentStatus: "pending", cancellationPolicy: D3,
+  });
+  assert.equal((await preview(host.token, unpaid)).json.policyRefund, undefined);
+
+  const byHost = await cancel(host.token, bookingId, { expectedRefundAmount: 273 });
+  assert.equal(byHost.status, 200);
+  assert.equal(byHost.json.refundAmount, 273);
+});
+
+test("concurrent cancels of one booking by the guest and the host: exactly one goes through", async () => {
+  const villaId = await env.seedVilla();
+  for (let round = 0; round < 5; round++) {
+    const bookingId = await env.seedBooking({
+      villaId, guestId: guest.id, checkIn: daysFromNow(10 + round * 5), checkOut: daysFromNow(12 + round * 5), total: 273, cancellationPolicy: D3,
+    });
+    const results = await Promise.all([
+      ...Array.from({ length: 5 }, () => cancel(guest.token, bookingId)),
+      cancel(host.token, bookingId),
+    ]);
+    const statuses = results.map((res) => res.status);
+    assert.equal(statuses.filter((status) => status === 200).length, 1, statuses.join(","));
+    assert.ok(statuses.every((status) => [200, 400, 409].includes(status)), statuses.join(","));
+    const row = await bookingRow(bookingId);
+    assert.deepEqual([row.booking_status, row.payment_status], ["cancelled", "refunded"]);
+  }
+});
+
+test("a hold PayPal is capturing comes back after the villa's policy changed, under the policy it was made with", async () => {
+  const villaId = await env.seedVilla();
+  const stay = { villaId, checkInDate: daysFromNow(20), checkOutDate: daysFromNow(22), guests: 2 };
+  const first = await env.api("/api/bookings", { token: guest.token, body: stay });
+  assert.equal(first.status, 201);
+  const holdId = first.json.booking.id;
+  await env.pool.query(
+    `INSERT INTO payments (booking_id, provider, provider_reference, provider_capture_id, amount, amount_minor, currency, status)
+     VALUES ($1, 'paypal', $2, $3, $4, $5, 'USD', 'pending')`,
+    [holdId, `ORDER-${holdId}`, `CAPTURE-${holdId}`, first.json.booking.total_amount, Math.round(Number(first.json.booking.total_amount) * 100)],
+  );
+  await setVillaPolicy(villaId, { tiers: [{ daysBefore: 30, refundRate: 1 }] });
+
+  const again = await env.api("/api/bookings", { token: guest.token, body: stay });
+  assert.equal(again.status, 200);
+  assert.equal(again.json.booking.id, holdId);
+  const row = await bookingRow(holdId);
+  assert.equal(row.booking_status, "pending", "the hold being paid for is not released");
+  assert.deepEqual(row.cancellation_policy, D3);
 });

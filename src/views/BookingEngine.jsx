@@ -24,7 +24,7 @@ import {
   NIGHTS_NOT_AVAILABLE,
   selectionProblem,
 } from "../../lib/stayPicker.js";
-import { discountLabel, formatUsd, rateGroupsOf, taxPercent } from "../utils/villaHelpers";
+import { cancellationPolicyLines, discountLabel, formatUsd, rateGroupsOf, taxPercent } from "../utils/villaHelpers";
 
 const MONTH_NAMES = [
   "January",
@@ -760,6 +760,28 @@ export default function BookingEngine({ onOpenAuth }) {
                   <span>Total (USD)</span>
                   <span>{formatUsd(quote.totalAmount)}</span>
                 </div>
+
+                {quote.cancellationPolicy && (
+                  <div
+                    style={{
+                      marginTop: "16px",
+                      padding: "12px 14px",
+                      borderRadius: "8px",
+                      backgroundColor: "var(--gray-50, #F9FAFB)",
+                      fontSize: "13px",
+                      color: "var(--gray-600)",
+                      lineHeight: 1.6,
+                    }}
+                  >
+                    <div style={{ fontWeight: 700, color: "var(--primary)", marginBottom: "4px" }}>Cancellation policy</div>
+                    {cancellationPolicyLines(quote.cancellationPolicy).map((line) => (
+                      <div key={line}>{line}</div>
+                    ))}
+                    <div style={{ marginTop: "4px", fontSize: "12px" }}>
+                      Dates are in Bali time. Bookings cannot be cancelled online from the check-in day.
+                    </div>
+                  </div>
+                )}
               </>
             )}
           </div>

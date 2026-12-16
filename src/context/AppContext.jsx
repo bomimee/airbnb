@@ -907,8 +907,11 @@ export const AppProvider = ({ children }) => {
     }
   };
 
-  // Returns { ok: true } or { ok: false, error } with the server's reason.
-  const cancelBooking = async (bookingId) => {
+  // Cancels for the refund the cancellation preview showed, `expectedRefundAmount`
+  // (P3-1): if the refund has changed since, nothing is cancelled and the new
+  // preview comes back. Returns { ok: true, refundAmount, refundIssued } or
+  // { ok: false, error, code, preview } with the server's reason.
+  const cancelBooking = async (bookingId, expectedRefundAmount) => {
     if (!authToken || !currentUser) return { ok: false, error: "Please sign in again." };
 
     try {
@@ -918,13 +921,20 @@ export const AppProvider = ({ children }) => {
           method: "POST",
           headers: {
             Authorization: `Bearer ${authToken}`,
+            "Content-Type": "application/json",
           },
+          body: JSON.stringify(expectedRefundAmount === undefined ? {} : { expectedRefundAmount }),
         },
       );
       const payload = await response.json();
       if (!response.ok) {
         console.warn(payload.error || "Failed to cancel booking");
-        return { ok: false, error: payload.error || "The booking could not be cancelled." };
+        return {
+          ok: false,
+          error: payload.error || "The booking could not be cancelled.",
+          code: payload.code,
+          preview: payload.preview,
+        };
       }
 
       const updatedBookings = bookings.map((booking) => {
@@ -935,7 +945,8 @@ export const AppProvider = ({ children }) => {
       });
       setBookings(updatedBookings);
       await fetchBookings(currentUser, authToken, currentUser.email);
-      return { ok: true };
+      // What the booking's policy gives back, and whether it was sent (P3-1).
+      return { ok: true, refundAmount: payload.refundAmount, refundIssued: payload.refundIssued };
     } catch (error) {
       console.error("Failed to cancel booking:", error);
       return { ok: false, error: "The booking could not be cancelled. Please try again." };

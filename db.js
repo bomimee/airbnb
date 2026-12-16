@@ -679,8 +679,11 @@ const BOOKING_COLUMNS =
 //      so a failed request leaves the guest's existing hold alone;
 //   7. insert. The exclusion constraint is the last line: 23P01 is a 409 too.
 // Amounts come from the server's quote (invariant 4) and are stored with the
-// booking (invariant 5).
-export const createBookingHold = ({ villaId, guestId, checkInDate, checkOutDate, guests, nights, pricePerNight, totalAmount }) =>
+// booking, with the villa's cancellation policy (invariant 5, P3-1). A hold
+// is reused only for the same amount and policy, except that a hold PayPal is
+// capturing comes back under the policy it was made with: the guest is paying
+// for it as it is.
+export const createBookingHold = ({ villaId, guestId, checkInDate, checkOutDate, guests, nights, pricePerNight, totalAmount, cancellationPolicy }) =>
   withLocks([guestLock(guestId), villaLock(villaId)], async (client) => {
     await cancelHoldsThatLapsed(client, villaId);
 
@@ -688,11 +691,12 @@ export const createBookingHold = ({ villaId, guestId, checkInDate, checkOutDate,
       `SELECT ${BOOKING_COLUMNS} FROM bookings
         WHERE guest_id = $1 AND villa_id = $2 AND check_in_date = $3 AND check_out_date = $4
           AND guests = $5 AND total_amount = $6
+          AND (cancellation_policy = $8::jsonb OR ${CAPTURE_IN_PROGRESS})
           AND booking_status = 'pending' AND hold_expires_at > NOW()
           AND (hold_expires_at > clock_timestamp() + make_interval(mins => $7) OR ${CAPTURE_IN_PROGRESS})
         ORDER BY created_at DESC, id DESC
         LIMIT 1`,
-      [guestId, villaId, checkInDate, checkOutDate, guests, totalAmount, MIN_MINUTES_LEFT_TO_PAY],
+      [guestId, villaId, checkInDate, checkOutDate, guests, totalAmount, MIN_MINUTES_LEFT_TO_PAY, JSON.stringify(cancellationPolicy)],
     );
     if (existing.rowCount > 0) return { booking: existing.rows[0], reused: true };
 
@@ -788,9 +792,10 @@ export const createBookingHold = ({ villaId, guestId, checkInDate, checkOutDate,
       const result = await client.query(
         `INSERT INTO bookings (
            booking_number, villa_id, guest_id, check_in_date, check_out_date, guests, nights,
-           price_per_night, total_amount, payment_status, booking_status, hold_expires_at, hold_extended
+           price_per_night, total_amount, payment_status, booking_status, hold_expires_at, hold_extended,
+           cancellation_policy
          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending', 'pending',
-                   COALESCE($10::timestamptz, NOW() + make_interval(mins => $11)), $12)
+                   COALESCE($10::timestamptz, NOW() + make_interval(mins => $11)), $12, $13::jsonb)
          RETURNING ${BOOKING_COLUMNS}`,
         [
           bookingNumber,
@@ -805,6 +810,7 @@ export const createBookingHold = ({ villaId, guestId, checkInDate, checkOutDate,
           terms.inherit ? recent.rows[0].ends_at : null,
           terms.minutes ?? 0,
           terms.extended,
+          JSON.stringify(cancellationPolicy),
         ],
       );
       return { booking: result.rows[0], reused: false };

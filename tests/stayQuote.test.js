@@ -1,9 +1,9 @@
-// PLAN P2-1: the price of a stay and the cancellation policy a quote shows,
-// as pure functions. PLAN P2-3: weekend nights and long-stay discounts.
+// PLAN P2-1: the price of a stay, as pure functions. PLAN P2-3: weekend
+// nights and long-stay discounts. The cancellation policy a quote shows is in
+// cancellation.test.js (P3-1).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { nightlyRate, stayQuote, villaFees } from "../lib/pricing.js";
-import { CANCELLATION_TIERS, cancellationPolicyFor, refundRateFor } from "../lib/cancellation.js";
 import { addDays, nightsBetween, weekdayOf } from "../lib/dates.js";
 import { checkInput, propertyPricingSchema } from "../lib/validation.js";
 
@@ -53,32 +53,6 @@ test("villaFees reads the NUMERIC strings of a properties row", () => {
     villaFees({ cleaning_fee: "42.50", tax_rate: "0.1100", currency: "USD", weekly_discount: "0.1000", monthly_discount: "0.2500" }),
     { currency: "USD", cleaningFee: 42.5, taxRate: 0.11, weeklyDiscount: 0.1, monthlyDiscount: 0.25 },
   );
-});
-
-test("refunds by days before check-in: more than 7 all, 2 to 7 half, later nothing", () => {
-  assert.deepEqual(
-    [30, 8, 7, 2, 1, 0, -1].map(refundRateFor),
-    [1, 1, 0.5, 0.5, 0, 0, 0],
-  );
-});
-
-test("the policy a quote shows gives the refund a cancellation on each day gets", () => {
-  const checkIn = "2031-07-08";
-  for (let daysAhead = -2; daysAhead <= 20; daysAhead++) {
-    const today = addDays(checkIn, -daysAhead);
-    const policy = cancellationPolicyFor(checkIn, today);
-    for (const tier of policy.tiers) assert.ok(tier.cancelBy >= today, "no tier whose day has passed");
-    const shown = policy.tiers.find((tier) => today <= tier.cancelBy)?.refundRate ?? policy.afterLastTier;
-    assert.equal(shown, refundRateFor(nightsBetween(today, checkIn)), `cancelling ${daysAhead} days ahead`);
-  }
-  assert.deepEqual(cancellationPolicyFor(checkIn, "2031-06-01"), {
-    tiers: [
-      { cancelBy: "2031-06-30", refundRate: 1 },
-      { cancelBy: "2031-07-06", refundRate: 0.5 },
-    ],
-    afterLastTier: 0,
-  });
-  assert.equal(CANCELLATION_TIERS.length, 2);
 });
 
 test("the pricing form's fields: amounts in cents, a tax fraction, whole-number rules", () => {

@@ -1,5 +1,7 @@
 import React, { useContext, useState } from "react";
+import { createPortal } from "react-dom";
 import { AppContext } from "../context/AppContextStore";
+import { formatUsd } from "../utils/villaHelpers";
 import {
   Calendar,
   User,
@@ -20,8 +22,11 @@ export default function GuestDashboard() {
     cancelBooking,
     setSelectedVillaId,
     setCurrentView,
+    apiRequest,
   } = useContext(AppContext);
-  const [cancellingId, setCancellingId] = useState(null);
+  // The booking being cancelled: { id, bookingNumber, preview }, preview being
+  // the server's answer to "what would cancelling do" (P3-1), null meanwhile.
+  const [cancelling, setCancelling] = useState(null);
   const [successMsg, setSuccessMsg] = useState("");
 
   if (!currentUser) {
@@ -65,18 +70,34 @@ export default function GuestDashboard() {
     setCurrentView(`details-${villaId}`);
   };
 
-  const handleCancelClick = (bookingId) => {
-    setCancellingId(bookingId);
+  const handleCancelClick = async (booking) => {
+    setCancelling({ id: booking.id, bookingNumber: booking.bookingNumber, preview: null });
+    const result = await apiRequest(`/api/bookings/${booking.id}/cancellation-preview`);
+    const preview = result.ok
+      ? result.data
+      : { canCancel: false, reason: result.data.error || "We could not check this booking. Please try again." };
+    setCancelling((current) => (current?.id === booking.id ? { ...current, preview } : current));
   };
 
-  // Shows what the server answered: a paid booking may have to be cancelled
+  // Cancels for the refund shown. If it has changed meanwhile (the day turned
+  // over in Bali), the new one is shown to confirm again (P3-1). Otherwise
+  // shows what the server answered: a paid booking may have to be cancelled
   // by the host (P3-3).
   const confirmCancel = async () => {
-    const id = cancellingId;
-    setCancellingId(null);
-    const result = await cancelBooking(id);
-    setSuccessMsg(result?.ok ? "Your reservation has been successfully cancelled." : result?.error || "The booking could not be cancelled.");
-    setTimeout(() => setSuccessMsg(""), result?.ok ? 4000 : 8000);
+    const current = cancelling;
+    setCancelling(null);
+    const result = await cancelBooking(current.id, current.preview.refundAmount);
+    if (result?.code === "REFUND_CHANGED" && result.preview) {
+      setCancelling({ ...current, preview: result.preview, changed: true });
+      return;
+    }
+    const message = !result?.ok
+      ? result?.error || "The booking could not be cancelled."
+      : result.refundAmount > 0
+        ? `Your reservation has been cancelled. Refund due: ${formatUsd(result.refundAmount)}.`
+        : "Your reservation has been successfully cancelled.";
+    setSuccessMsg(message);
+    setTimeout(() => setSuccessMsg(""), result?.ok ? 6000 : 8000);
   };
 
   return (
@@ -402,7 +423,7 @@ export default function GuestDashboard() {
                         >
                           <button
                             className="btn btn-danger"
-                            onClick={() => handleCancelClick(booking.id)}
+                            onClick={() => handleCancelClick(booking)}
                             style={{
                               padding: "8px 16px",
                               fontSize: "12px",
@@ -448,8 +469,9 @@ export default function GuestDashboard() {
         </div>
       </div>
 
-      {/* Confirmation Modal for Cancel */}
-      {cancellingId && (
+      {/* Confirmation Modal for Cancel. On document.body: the page's fade-in
+          animation would otherwise hold position: fixed inside the page. */}
+      {cancelling && createPortal(
         <div
           style={{
             position: "fixed",
@@ -484,35 +506,77 @@ export default function GuestDashboard() {
             >
               Cancel Reservation?
             </h4>
-            <p
+            <div
               style={{
                 color: "var(--gray-500)",
                 fontSize: "14.5px",
                 marginBottom: "24px",
+                lineHeight: 1.6,
               }}
             >
-              Are you sure you want to cancel booking{" "}
-              <strong>{cancellingId}</strong>? This action is permanent and will
-              issue a mock refund to your card.
-            </p>
+              {!cancelling.preview ? (
+                <p>Checking your refund…</p>
+              ) : cancelling.preview.canCancel ? (
+                <>
+                  {cancelling.changed && (
+                    <p style={{ marginBottom: "8px", color: "var(--accent)", fontWeight: 600 }}>
+                      The refund has changed since you opened this. Please check it again.
+                    </p>
+                  )}
+                  <p>
+                    Cancel booking <strong>{cancelling.bookingNumber}</strong>? This cannot be undone.
+                  </p>
+                  <p style={{ marginTop: "8px", color: "var(--primary)" }}>
+                    {cancelling.preview.reason}
+                    {cancelling.preview.refundAmount > 0 && (
+                      <>
+                        {" "}
+                        Refund: <strong>{formatUsd(cancelling.preview.refundAmount)}</strong>
+                      </>
+                    )}
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p>{cancelling.preview.reason}</p>
+                  {/* A paid booking the host cancels for now (#45): what the
+                      booking's policy gives back if the guest asks today. */}
+                  {cancelling.preview.policyRefund && (
+                    <p style={{ marginTop: "8px", color: "var(--primary)" }}>
+                      {cancelling.preview.policyRefund.refundAmount > 0 ? (
+                        <>
+                          If cancelled today, your booking&apos;s cancellation policy refunds{" "}
+                          <strong>{formatUsd(cancelling.preview.policyRefund.refundAmount)}</strong>.
+                        </>
+                      ) : (
+                        "If cancelled today, your booking's cancellation policy gives no refund."
+                      )}
+                    </p>
+                  )}
+                </>
+              )}
+            </div>
             <div className="flex gap-2" style={{ width: "100%" }}>
               <button
                 className="btn btn-secondary"
-                onClick={() => setCancellingId(null)}
+                onClick={() => setCancelling(null)}
                 style={{ flex: 1 }}
               >
-                No, Keep It
+                {cancelling.preview && !cancelling.preview.canCancel ? "Close" : "No, Keep It"}
               </button>
-              <button
-                className="btn btn-danger"
-                onClick={confirmCancel}
-                style={{ flex: 1 }}
-              >
-                Yes, Cancel Booking
-              </button>
+              {cancelling.preview?.canCancel && (
+                <button
+                  className="btn btn-danger"
+                  onClick={confirmCancel}
+                  style={{ flex: 1 }}
+                >
+                  Yes, Cancel Booking
+                </button>
+              )}
             </div>
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );

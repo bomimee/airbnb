@@ -91,14 +91,15 @@ test("a quote needs no sign-in, holds nothing and shows the cancellation policy"
   const stay = { villaId, checkInDate: daysFromNow(30), checkOutDate: daysFromNow(32), guests: 2 };
   const quoted = await quote(stay);
   assert.equal(quoted.status, 200);
+  // The villa's policy, D3 by default (P3-1): all back up to 14 days before, half up to 7.
   assert.deepEqual(quoted.json.quote.cancellationPolicy, {
     tiers: [
-      { cancelBy: daysFromNow(22), refundRate: 1 },
-      { cancelBy: daysFromNow(28), refundRate: 0.5 },
+      { cancelBy: daysFromNow(16), refundRate: 1 },
+      { cancelBy: daysFromNow(23), refundRate: 0.5 },
     ],
     afterLastTier: 0,
   });
-  const soon = await quote({ ...stay, checkInDate: daysFromNow(5), checkOutDate: daysFromNow(7) });
+  const soon = await quote({ ...stay, checkInDate: daysFromNow(10), checkOutDate: daysFromNow(12) });
   assert.deepEqual(soon.json.quote.cancellationPolicy.tiers, [{ cancelBy: daysFromNow(3), refundRate: 0.5 }]);
 
   const held = await env.pool.query("SELECT count(*)::int AS n FROM bookings WHERE villa_id = $1", [villaId]);

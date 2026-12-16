@@ -128,3 +128,21 @@ export const formatUsd = (amount) => {
 // A fraction (tax rate, discount) as a percentage for display: 0.12 → "12",
 // 0.105 → "10.5".
 export const taxPercent = (taxRate) => String(Math.round(Number(taxRate) * 10000) / 100);
+
+const MONTH_ABBREVIATIONS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+// "Jan 3, 2027" for a villa date ("2027-01-03"), read from the string itself
+// (no Date, so no time zone moves it a day).
+export const formatVillaDate = (date) => {
+  const [year, month, day] = String(date).split("-").map(Number);
+  return `${MONTH_ABBREVIATIONS[month - 1]} ${day}, ${year}`;
+};
+
+// A quote's cancellation policy (P3-1), as lines a guest reads. The dates and
+// refunds come from the server; this only words them.
+export const cancellationPolicyLines = (policy) => {
+  const refund = (rate) => (rate === 1 ? "Full refund" : `${taxPercent(rate)}% refund`);
+  const lines = policy.tiers.map((tier) => `${refund(tier.refundRate)} if cancelled by ${formatVillaDate(tier.cancelBy)}`);
+  lines.push(lines.length > 0 ? "No refund after that" : "No refund if cancelled");
+  return lines;
+};
