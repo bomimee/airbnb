@@ -12,6 +12,7 @@ import {
   Edit3,
 } from "lucide-react";
 import { dayOfMonth, firstOfMonth, monthGrid, monthParts, todayInVillaTz } from "../../lib/dates.js";
+import { formatUsd } from "../utils/villaHelpers";
 
 export default function HostDashboard() {
   const {
@@ -24,7 +25,41 @@ export default function HostDashboard() {
     blockedDatesError,
     toggleDateBlock,
     cancelBooking,
+    apiRequest,
   } = useContext(AppContext);
+
+  // Before cancelling, the refund (P3-1): for a paid booking, everything if the
+  // host cancels, but only what the booking's policy gives if the guest asked
+  // (P3-1 review). Nothing is refunded from this site yet, so the host refunds
+  // in PayPal (#45, until P3-2). The cancel goes ahead only for the amount shown.
+  const confirmHostCancel = async (booking) => {
+    const preview = await apiRequest(`/api/bookings/${booking.id}/cancellation-preview`);
+    if (!preview.ok || !preview.data.canCancel) {
+      window.alert(`취소할 수 없습니다: ${preview.data.reason || preview.data.error || "예약을 확인하지 못했습니다."}`);
+      return;
+    }
+    const { refundAmount, policyRefund } = preview.data;
+    // "100%", or "첫날 요금 $X 제외" / "첫날 요금 $X 제외 후 50%" when the
+    // booking's policy keeps the first night (P3-6).
+    const policyBasis = (refund) => {
+      const percent = `${Math.round(refund.refundRate * 100)}%`;
+      if (refund.firstNightKept === undefined) return percent;
+      const kept = `첫날 요금 ${formatUsd(refund.firstNightKept)} 제외`;
+      return refund.refundRate === 1 ? kept : `${kept} 후 ${percent}`;
+    };
+    const policyText = !policyRefund
+      ? ""
+      : policyRefund.refundAmount > 0
+        ? `- 게스트가 취소를 요청했다면: 예약 당시 취소 정책에 따라 ${formatUsd(policyRefund.refundAmount)}(${policyBasis(policyRefund)})\n`
+        : "- 게스트가 취소를 요청했다면: 예약 당시 취소 정책상 환불 없음\n";
+    const refundText =
+      refundAmount > 0
+        ? `돌려줄 금액:\n${policyText}- 호스트 사정으로 취소한다면: 전액 ${formatUsd(refundAmount)}\n\n이 사이트는 아직 환불을 보내지 않으니 PayPal에서 직접 환불해 주세요.`
+        : "결제된 금액이 없어 환불할 것이 없습니다.";
+    if (!window.confirm(`예약 ${booking.bookingNumber}을(를) 취소할까요?\n\n${refundText}`)) return;
+    const done = await cancelBooking(booking.id, refundAmount);
+    if (!done.ok) window.alert(`취소하지 못했습니다: ${done.error}`);
+  };
 
   const [activeTab, setActiveTab] = useState("dashboard");
   const [activeVillaTab, setActiveVillaTab] = useState("sunrise");
@@ -789,7 +824,7 @@ export default function HostDashboard() {
                           {isConfirmed && (
                             <button
                               className="btn btn-danger"
-                              onClick={() => cancelBooking(booking.id)}
+                              onClick={() => confirmHostCancel(booking)}
                               style={{
                                 padding: "6px 12px",
                                 fontSize: "11px",

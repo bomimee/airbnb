@@ -4,6 +4,8 @@ import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { startTestEnv, daysFromNow } from "./helpers/testEnv.js";
 import { createFakePayPal, fakeWebhookHeaders } from "../lib/payments/fake.js";
+import { DEFAULT_CANCELLATION_POLICY, policyRefund } from "../lib/cancellation.js";
+import { todayInVillaTz } from "../lib/dates.js";
 
 let env;
 let server;
@@ -433,6 +435,25 @@ test("a PayPal-paid booking is not marked refunded when no refund was made (#8)"
   const booking = await hold();
   await capture(booking, (await order(booking)).json.orderId);
 
+  const preview = (who) => env.api(`/api/bookings/${booking.id}/cancellation-preview`, { token: who.token });
+  // What the booking's policy gives a guest asking today, shown to the guest
+  // sent to the host and to the host (P3-1 review).
+  const owed = Number(booking.total_amount);
+  const asked = policyRefund({
+    checkInDate: booking.check_in_date,
+    today: todayInVillaTz(),
+    amountMinor: Math.round(owed * 100),
+    firstNightMinor: Math.round(Number(booking.first_night_amount) * 100),
+    policy: DEFAULT_CANCELLATION_POLICY,
+  });
+  assert.equal(asked.firstNightKeptMinor, undefined, "far enough ahead for a full refund");
+  const policyRefundShown = { refundRate: asked.refundRate, refundAmount: asked.refundMinor / 100, reason: asked.reason };
+  assert.deepEqual((await preview(guest)).json, {
+    canCancel: false,
+    code: "CONTACT_HOST",
+    reason: "Paid bookings cannot be cancelled online yet. Please contact the host to cancel.",
+    policyRefund: policyRefundShown,
+  });
   const byGuest = await env.api(`/api/bookings/${booking.id}/cancel`, { token: guest.token, body: {} });
   assert.equal(byGuest.status, 409);
   assert.equal(byGuest.json.code, "CONTACT_HOST");
@@ -440,11 +461,23 @@ test("a PayPal-paid booking is not marked refunded when no refund was made (#8)"
   assert.equal(current.booking_status, "confirmed");
   assert.equal(current.payment_status, "paid");
 
-  // The host can free the nights; nothing claims the guest was refunded.
+  // The host can free the nights. The guest is owed everything back (a host's
+  // cancellation, P3-1), which the host refunds in PayPal: nothing claims it
+  // was refunded here.
+  assert.deepEqual((await preview(host)).json, {
+    canCancel: true,
+    refundRate: 1,
+    refundAmount: owed,
+    currency: "USD",
+    reason: "Cancelled by the host: full refund.",
+    refundIssued: false,
+    policyRefund: policyRefundShown,
+  });
   const byHost = await env.api(`/api/bookings/${booking.id}/cancel`, { token: host.token, body: {} });
   assert.equal(byHost.status, 200);
   assert.equal(byHost.json.refundIssued, false);
-  assert.equal(byHost.json.refundAmount, 0);
+  assert.equal(byHost.json.refundAmount, owed);
+  assert.equal(byHost.json.refundRate, 1);
   current = await bookingRow(booking.id);
   assert.equal(current.booking_status, "cancelled");
   assert.equal(current.payment_status, "paid");

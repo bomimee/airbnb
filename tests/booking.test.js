@@ -325,6 +325,28 @@ test("a retry after the host changed the price makes a new hold at the new price
   assert.equal((await bookingRow(first.json.booking.id)).booking_status, "cancelled");
 });
 
+test("a retry after only the first night's price moved (same total, same policy) makes a new hold with the new first night (P3-6)", async () => {
+  const villaId = await env.seedVilla({ price: 100 });
+  const first = await book(guest.token, villaId, daysFromNow(235), daysFromNow(237));
+  assert.equal(first.status, 201);
+  // 2 × 100 + 24 tax: half of 224 is the first night's.
+  assert.equal(Number(first.json.booking.first_night_amount), 112);
+  // The host moves 50 from the second night to the first: the total stays.
+  // (A date rule's end_date is its last night.)
+  await env.pool.query(
+    `INSERT INTO date_pricing (villa_id, start_date, end_date, price_per_night)
+     VALUES ($1, $2, $2, 150), ($1, $3, $3, 50)`,
+    [villaId, daysFromNow(235), daysFromNow(236)],
+  );
+  const again = await book(guest.token, villaId, daysFromNow(235), daysFromNow(237));
+  assert.equal(again.status, 201, "not the old hold: its first night is not what the guest is quoted now");
+  assert.notEqual(again.json.booking.id, first.json.booking.id);
+  assert.equal(Number(again.json.booking.total_amount), Number(first.json.booking.total_amount));
+  assert.deepEqual(again.json.booking.cancellation_policy, first.json.booking.cancellation_policy);
+  assert.equal(Number(again.json.booking.first_night_amount), 168, "150 of 200: 168 of 224");
+  assert.equal((await bookingRow(first.json.booking.id)).booking_status, "cancelled");
+});
+
 test("a guest holds one stay at a time: a new request releases their previous hold", async () => {
   const villaA = await env.seedVilla();
   const villaB = await env.seedVilla();

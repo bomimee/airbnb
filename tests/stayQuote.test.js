@@ -1,9 +1,9 @@
-// PLAN P2-1: the price of a stay and the cancellation policy a quote shows,
-// as pure functions. PLAN P2-3: weekend nights and long-stay discounts.
+// PLAN P2-1: the price of a stay, as pure functions. PLAN P2-3: weekend
+// nights and long-stay discounts. The cancellation policy a quote shows is in
+// cancellation.test.js (P3-1). PLAN P3-6: the first night's charge.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { nightlyRate, stayQuote, villaFees } from "../lib/pricing.js";
-import { CANCELLATION_TIERS, cancellationPolicyFor, refundRateFor } from "../lib/cancellation.js";
+import { firstNightCharge, nightlyRate, stayQuote, villaFees } from "../lib/pricing.js";
 import { addDays, nightsBetween, weekdayOf } from "../lib/dates.js";
 import { checkInput, propertyPricingSchema } from "../lib/validation.js";
 
@@ -53,32 +53,6 @@ test("villaFees reads the NUMERIC strings of a properties row", () => {
     villaFees({ cleaning_fee: "42.50", tax_rate: "0.1100", currency: "USD", weekly_discount: "0.1000", monthly_discount: "0.2500" }),
     { currency: "USD", cleaningFee: 42.5, taxRate: 0.11, weeklyDiscount: 0.1, monthlyDiscount: 0.25 },
   );
-});
-
-test("refunds by days before check-in: more than 7 all, 2 to 7 half, later nothing", () => {
-  assert.deepEqual(
-    [30, 8, 7, 2, 1, 0, -1].map(refundRateFor),
-    [1, 1, 0.5, 0.5, 0, 0, 0],
-  );
-});
-
-test("the policy a quote shows gives the refund a cancellation on each day gets", () => {
-  const checkIn = "2031-07-08";
-  for (let daysAhead = -2; daysAhead <= 20; daysAhead++) {
-    const today = addDays(checkIn, -daysAhead);
-    const policy = cancellationPolicyFor(checkIn, today);
-    for (const tier of policy.tiers) assert.ok(tier.cancelBy >= today, "no tier whose day has passed");
-    const shown = policy.tiers.find((tier) => today <= tier.cancelBy)?.refundRate ?? policy.afterLastTier;
-    assert.equal(shown, refundRateFor(nightsBetween(today, checkIn)), `cancelling ${daysAhead} days ahead`);
-  }
-  assert.deepEqual(cancellationPolicyFor(checkIn, "2031-06-01"), {
-    tiers: [
-      { cancelBy: "2031-06-30", refundRate: 1 },
-      { cancelBy: "2031-07-06", refundRate: 0.5 },
-    ],
-    afterLastTier: 0,
-  });
-  assert.equal(CANCELLATION_TIERS.length, 2);
 });
 
 test("the pricing form's fields: amounts in cents, a tax fraction, whole-number rules", () => {
@@ -209,5 +183,31 @@ test("the pricing form's weekend price and discounts", () => {
     for (const value of values) {
       assert.match(ok({ [field]: value }).error ?? "", new RegExp(`^${field}: `), `${field} = ${value}`);
     }
+  }
+});
+
+test("the first night's charge: its price with the stay's discount and tax shared by night price, in cents; the cleaning fee is not a night's (P3-6)", () => {
+  // One night: all the nights and tax. 300 + 12% = 336; the 50 cleaning fee is not in it.
+  assert.equal(firstNightCharge(stayQuote(flat(300), "2031-07-08", "2031-07-09", fees)), 336);
+  // 3 × 180 + 65 tax (64.80 rounded) = 605 for the nights; a third is 201.666… → 201.67.
+  assert.equal(firstNightCharge(stayQuote(flat(180), "2031-07-08", "2031-07-11", fees)), 201.67);
+  // By price: the first night is half of 400 of nights, so half of 448.
+  const rateFor = (night) => (night === "2031-07-08" ? 200 : 100);
+  assert.equal(firstNightCharge(stayQuote(rateFor, "2031-07-08", "2031-07-11", fees)), 224);
+  // A weekly discount of 10%: 700 − 70 = 630, + 76 tax = 706 for 7 nights; 100.857… → 100.86.
+  const weekly = stayQuote(flat(100), "2031-07-08", "2031-07-15", { ...fees, weeklyDiscount: 0.1 });
+  assert.equal(weekly.totalAmount, 756);
+  assert.equal(firstNightCharge(weekly), 100.86);
+  // Half a cent goes to the guest (#35): 8 × 100 − 5% = 760, + 91 tax = 851 for
+  // 8 nights; an eighth is 106.375 → 106.37 kept, so the refund is a cent more.
+  const tie = stayQuote(flat(100), "2031-07-08", "2031-07-16", { ...fees, weeklyDiscount: 0.05 });
+  assert.equal(tie.totalAmount - tie.cleaningFee, 851);
+  assert.equal(firstNightCharge(tie), 106.37);
+  // Never more than the nights and tax paid, whatever the prices.
+  for (const [price, nights] of [[99.99, 1], [1, 3], [12345.67, 30], [100000, 365]]) {
+    const quote = stayQuote(flat(price), "2031-07-08", addDays("2031-07-08", nights), { ...fees, monthlyDiscount: 0.2 });
+    const charge = firstNightCharge(quote);
+    assert.ok(Number.isInteger(Math.round(charge * 100)) && Math.abs(charge * 100 - Math.round(charge * 100)) < 1e-6, `${charge} is whole cents`);
+    assert.ok(charge > 0 && charge <= quote.totalAmount - quote.cleaningFee, `${price} × ${nights}: ${charge}`);
   }
 });

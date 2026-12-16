@@ -7,6 +7,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { startTestEnv, daysFromNow } from "./helpers/testEnv.js";
 import { addDays, weekdayOf } from "../lib/dates.js";
+import { DEFAULT_CANCELLATION_POLICY } from "../lib/cancellation.js";
 
 let env;
 let host;
@@ -91,15 +92,20 @@ test("a quote needs no sign-in, holds nothing and shows the cancellation policy"
   const stay = { villaId, checkInDate: daysFromNow(30), checkOutDate: daysFromNow(32), guests: 2 };
   const quoted = await quote(stay);
   assert.equal(quoted.status, 200);
-  assert.deepEqual(quoted.json.quote.cancellationPolicy, {
+  // The villa's policy, D3 by default (owner, 2026-12-16): all back up to 14
+  // days before, all but the first night up to 7 (P3-6). Two nights at one
+  // price: the first night is half of what the nights and their tax cost.
+  const { quote: q } = quoted.json;
+  assert.deepEqual(q.cancellationPolicy, {
     tiers: [
-      { cancelBy: daysFromNow(22), refundRate: 1 },
-      { cancelBy: daysFromNow(28), refundRate: 0.5 },
+      { cancelBy: daysFromNow(16), refundRate: 1 },
+      { cancelBy: daysFromNow(23), refundRate: 1, keepFirstNight: true },
     ],
     afterLastTier: 0,
+    firstNightAmount: (q.totalAmount - q.cleaningFee) / 2,
   });
-  const soon = await quote({ ...stay, checkInDate: daysFromNow(5), checkOutDate: daysFromNow(7) });
-  assert.deepEqual(soon.json.quote.cancellationPolicy.tiers, [{ cancelBy: daysFromNow(3), refundRate: 0.5 }]);
+  const soon = await quote({ ...stay, checkInDate: daysFromNow(10), checkOutDate: daysFromNow(12) });
+  assert.deepEqual(soon.json.quote.cancellationPolicy.tiers, [{ cancelBy: daysFromNow(3), refundRate: 1, keepFirstNight: true }]);
 
   const held = await env.pool.query("SELECT count(*)::int AS n FROM bookings WHERE villa_id = $1", [villaId]);
   assert.equal(held.rows[0].n, 0);
@@ -132,6 +138,7 @@ test("the host sets a villa's prices, guest limit and stay rules; new quotes and
     weekend_price: null,
     weekly_discount: "0.0000",
     monthly_discount: "0.0000",
+    cancellation_policy: DEFAULT_CANCELLATION_POLICY,
   });
 
   // The villa list the screens read carries the same values.

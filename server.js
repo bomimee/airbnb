@@ -86,10 +86,11 @@ import { requireJwtSecret } from "./lib/secrets.js";
 import { limitSubjectOf, trustProxySetting } from "./lib/clientAddress.js";
 import { MAX_SIGNUPS_PER_IP_PER_HOUR } from "./lib/holds.js";
 import { describeSchemaProblems } from "./lib/migrations.js";
-import { consecutiveRuns, eachNight, nightsBetween, todayInVillaTz } from "./lib/dates.js";
+import { consecutiveRuns, eachNight, todayInVillaTz } from "./lib/dates.js";
 import { calendarDays } from "./lib/availability.js";
-import { nightlyRateDetail, stayQuote, villaFees, weekendPriceOf } from "./lib/pricing.js";
-import { cancellationPolicyFor, refundRateFor } from "./lib/cancellation.js";
+import { firstNightCharge, nightlyRateDetail, stayQuote, villaFees, weekendPriceOf } from "./lib/pricing.js";
+import { cancellationOutcome, cancellationPolicyFor, policyRefund, readCancellationPolicy } from "./lib/cancellation.js";
+import { formatMinorUnits, toMinorUnits } from "./lib/payments/money.js";
 import { bookingWindowEnd, stayRuleError, stayRulesOf, stayRulesOn } from "./lib/stayRules.js";
 import { minNightsOn, seasonDatesText } from "./lib/seasons.js";
 import { hostCalendarDays } from "./lib/hostCalendar.js";
@@ -106,6 +107,7 @@ import {
   calendarParamSchema,
   calendarQuerySchema,
   calendarSyncSchema,
+  cancelRequestSchema,
   checkInput,
   competitorListingSchema,
   competitorParamSchema,
@@ -332,6 +334,7 @@ const loadVilla = async (villaId) => {
     // The same price with where it comes from (the host calendar, P2-4).
     rateDetailFor: (night) => nightlyRateDetail(night, basePrice, pricingRules, weekendPrice, seasons),
     fees: villaFees(property),
+    cancellationPolicy: property.cancellation_policy,
   };
 };
 
@@ -342,8 +345,12 @@ const loadVilla = async (villaId) => {
 // (invariant 4). 404 for an unknown villa; 409 for one without a base price
 // (a villa copied from a config that had none, or an impossible one, P2-1
 // review), so it is never sold for its fees alone.
+//
+// Returns the quote and the villa's cancellation policy, which a booking keeps
+// (invariant 5, P3-1). A stored policy that is not one is a 500, never a sale
+// under no policy.
 const quoteStay = async ({ villaId, checkInDate, checkOutDate, guests }) => {
-  const { stayRulesFor, rateFor, fees, basePrice } = await loadVilla(villaId);
+  const { stayRulesFor, rateFor, fees, basePrice, cancellationPolicy } = await loadVilla(villaId);
   if (!(basePrice >= 1)) {
     throw Object.assign(new Error("This villa is not open for booking yet"), { status: 409 });
   }
@@ -363,19 +370,125 @@ const quoteStay = async ({ villaId, checkInDate, checkOutDate, guests }) => {
   if (!(Math.round(quote.nightlyTotal * 100) - Math.round((quote.discount?.amount ?? 0) * 100) >= 100)) {
     throw Object.assign(new Error("This villa is not open for booking yet"), { status: 409 });
   }
-  return quote;
+  return {
+    quote,
+    cancellationPolicy: readCancellationPolicy(cancellationPolicy),
+    // What a tier that keeps the first night keeps (P3-6): shown with the
+    // quote and stored with the hold, from the same quote.
+    firstNightAmount: firstNightCharge(quote),
+  };
 };
 
-const computeRefundPolicy = (booking) => {
-  // Calendar days from today at the villa to check-in. Before P1-1 the DATE
-  // column arrived as a Date object, this came out NaN and every refund was 0
-  // (defect #7). Policy values and who cancels are P3-1. A half refund is
-  // rounded to whole dollars, as it always has been.
-  const daysUntil = nightsBetween(todayInVillaTz(), booking.check_in_date);
-  const refundRate = refundRateFor(daysUntil);
-  const total = Number(booking.total_amount);
-  const refundAmount = refundRate === 1 ? total : Math.round(total * refundRate);
-  return { refundAmount, refundRate };
+const PAID_CANCEL_CONTACT_HOST = "Paid bookings cannot be cancelled online yet. Please contact the host to cancel.";
+
+// What cancelling `booking` as `user` does (PLAN P3-1). The preview shows it
+// and the cancel does it, so the two never disagree. Either
+//   { refused: { status, error, code } }, or
+//   { action, refundRate, refundMinor, reason }, action being
+//     "release"      a payment hold: no payment was completed;
+//     "cancel"       a confirmed booking that was not paid;
+//     "paid_legacy"  paid without a payment provider (seeded or old rows),
+//                    still marked refunded with no money moving (#8, P3-2);
+//     "paid_host"    paid through PayPal and cancelled by the host: the nights
+//                    are freed and the host refunds in PayPal (#45, until P3-2).
+// The refund follows the policy the booking was made under (invariant 5) and
+// is computed from its total in USD cents, which PayPal charged as is
+// (invariant 8). A guest on a PayPal-paid booking is still sent to the host
+// (#45). Nothing here sends money yet.
+//
+// The host always refunds everything, but a guest who asks the host to cancel
+// is owed only what the policy gives. So for a paid booking the host, and the
+// guest sent to the host, also get `policyRefund`: the policy's refund for a
+// guest asking today (P3-1 review).
+const planCancellation = async (booking, user) => {
+  if (booking.booking_status === "cancelled") {
+    return { refused: { status: 400, error: "Booking is already cancelled", code: "ALREADY_CANCELLED" } };
+  }
+  if (booking.booking_status === "completed") {
+    return { refused: { status: 400, error: "Completed bookings cannot be cancelled", code: "COMPLETED" } };
+  }
+  if (booking.booking_status === "pending") {
+    // PayPal may be capturing it right now; a capture that lands after the
+    // release is refunded by the webhook (#50).
+    return { action: "release", refundRate: 0, refundMinor: 0, reason: "No payment has been completed for this booking." };
+  }
+  const by = ["host", "admin"].includes(user.role) ? "host" : "guest";
+  const paid = booking.payment_status === "paid";
+  const stay = {
+    checkInDate: booking.check_in_date,
+    checkOutDate: booking.check_out_date,
+    today: todayInVillaTz(),
+    amountMinor: paid ? toMinorUnits(booking.total_amount, "USD") : 0,
+    // Kept with the booking (P3-6); null for bookings made before, whose
+    // policies never keep it.
+    firstNightMinor: booking.first_night_amount == null ? null : toMinorUnits(booking.first_night_amount, "USD"),
+    policy: readCancellationPolicy(booking.cancellation_policy, { legacy: true }),
+  };
+  const outcome = cancellationOutcome({ ...stay, by });
+  if (!outcome.allowed) return { refused: { status: 409, error: outcome.reason, code: outcome.code } };
+  const { refundRate, refundMinor, firstNightKeptMinor, reason } = outcome;
+  const kept = firstNightKeptMinor === undefined ? {} : { firstNightKeptMinor };
+  if (!paid) return { action: "cancel", refundRate: 0, refundMinor: 0, reason: "Nothing was paid for this booking." };
+  const guestAsked = policyRefund(stay);
+  if (await hasSucceededPayment(booking.id)) {
+    if (by === "guest") {
+      return { refused: { status: 409, error: PAID_CANCEL_CONTACT_HOST, code: "CONTACT_HOST" }, policyRefund: guestAsked };
+    }
+    return { action: "paid_host", refundRate, refundMinor, ...kept, reason, policyRefund: guestAsked };
+  }
+  return { action: "paid_legacy", refundRate, refundMinor, ...kept, reason, ...(by === "host" ? { policyRefund: guestAsked } : {}) };
+};
+
+const usdOf = (minor) => Number(formatMinorUnits(minor, "USD"));
+
+// The cancellation preview's body for a plan; also sent with a 409
+// REFUND_CHANGED. `refundIssued` is false: no refund is sent from here yet
+// (P3-2). `firstNightKept`: the first night's charge a tier kept (P3-6).
+const firstNightKeptOf = ({ firstNightKeptMinor }) =>
+  firstNightKeptMinor === undefined ? {} : { firstNightKept: usdOf(firstNightKeptMinor) };
+const cancellationPreviewOf = (plan) => {
+  const guestAsked = plan.policyRefund
+    ? {
+        policyRefund: {
+          refundRate: plan.policyRefund.refundRate,
+          refundAmount: usdOf(plan.policyRefund.refundMinor),
+          ...firstNightKeptOf(plan.policyRefund),
+          reason: plan.policyRefund.reason,
+        },
+      }
+    : {};
+  if (plan.refused) return { canCancel: false, code: plan.refused.code, reason: plan.refused.error, ...guestAsked };
+  return {
+    canCancel: true,
+    refundRate: plan.refundRate,
+    refundAmount: usdOf(plan.refundMinor),
+    ...firstNightKeptOf(plan),
+    currency: "USD",
+    reason: plan.reason,
+    refundIssued: false,
+    ...guestAsked,
+  };
+};
+
+// The booking a guest may see and cancel: their own, or any for the host.
+// Answers 400/404/403 itself and returns null then.
+const cancellableBookingFor = async (req, res) => {
+  const bookingId = parseInt(req.params.id, 10);
+  if (!bookingId) {
+    res.status(400).json({ error: "Invalid booking id" });
+    return null;
+  }
+  const booking = await getBookingById(bookingId);
+  if (!booking) {
+    res.status(404).json({ error: "Booking not found" });
+    return null;
+  }
+  // Both come from BIGINT columns, which db.js parses as Numbers.
+  if (booking.guest_id !== req.user.id && !["host", "admin"].includes(req.user.role)) {
+    res.status(403).json({ error: "Not authorized to cancel this booking" });
+    return null;
+  }
+  return booking;
 };
 
 app.get("/api/health", (req, res) => {
@@ -1498,7 +1611,7 @@ app.post("/api/quotes", async (req, res) => {
   if (!input) return;
   const { villaId, checkInDate, checkOutDate, guests } = input;
   try {
-    const quote = await quoteStay(input);
+    const { quote, cancellationPolicy, firstNightAmount } = await quoteStay(input);
     res.json({
       quote: {
         villaId,
@@ -1506,7 +1619,7 @@ app.post("/api/quotes", async (req, res) => {
         checkOutDate,
         guests,
         ...quote,
-        cancellationPolicy: cancellationPolicyFor(checkInDate, todayInVillaTz()),
+        cancellationPolicy: cancellationPolicyFor(checkInDate, todayInVillaTz(), cancellationPolicy, firstNightAmount),
       },
     });
   } catch (error) {
@@ -1524,7 +1637,7 @@ app.post("/api/bookings", authenticate, async (req, res) => {
   const { villaId, checkInDate, checkOutDate, guests } = input;
 
   try {
-    const total = await quoteStay({ villaId, checkInDate, checkOutDate, guests });
+    const { quote: total, cancellationPolicy, firstNightAmount } = await quoteStay({ villaId, checkInDate, checkOutDate, guests });
 
     // A payment hold (P1-4): booked, held or blocked nights are a 409, checked
     // and inserted under the villa lock with the database constraint behind it.
@@ -1538,6 +1651,8 @@ app.post("/api/bookings", authenticate, async (req, res) => {
       nights: total.nights,
       pricePerNight: Math.round(total.nightlyTotal / total.nights),
       totalAmount: total.totalAmount,
+      firstNightAmount,
+      cancellationPolicy,
     });
 
     res.status(reused ? 200 : 201).json({ booking, priceBreakdown: total });
@@ -1688,70 +1803,77 @@ app.post("/api/bookings/:id/paypal-capture", authenticate, async (req, res) => {
   }
 });
 
-app.post("/api/bookings/:id/cancel", authenticate, async (req, res) => {
-  const bookingId = parseInt(req.params.id, 10);
-  if (!bookingId) {
-    return res.status(400).json({ error: "Invalid booking id" });
-  }
-
+// What cancelling would do, before doing it (PLAN P3-1): whether it may be
+// cancelled and, if so, the refund the booking's policy gives. Same decision
+// as the cancel below.
+app.get("/api/bookings/:id/cancellation-preview", authenticate, async (req, res) => {
   try {
-    const booking = await getBookingById(bookingId);
-    if (!booking) {
-      return res.status(404).json({ error: "Booking not found" });
+    const booking = await cancellableBookingFor(req, res);
+    if (!booking) return;
+    res.json(cancellationPreviewOf(await planCancellation(booking, req.user)));
+  } catch (error) {
+    console.error("Failed to preview a cancellation:", error);
+    res.status(500).json({ error: "Failed to preview the cancellation" });
+  }
+});
+
+// Cancels the booking as planCancellation says. `refundAmount` is what the
+// booking's policy gives back; `refundIssued` says whether this sent it, which
+// it does not yet (P3-2): a PayPal-paid booking is refunded by the host in
+// PayPal (#45). A client that sends the `expectedRefundAmount` it showed gets
+// a 409 REFUND_CHANGED with the new preview, and nothing cancelled, when the
+// refund is no longer that (the day turned over in Bali, or the booking
+// changed).
+app.post("/api/bookings/:id/cancel", authenticate, async (req, res) => {
+  const input = validInput(res, cancelRequestSchema, req.body ?? {});
+  if (!input) return;
+  try {
+    const booking = await cancellableBookingFor(req, res);
+    if (!booking) return;
+    const plan = await planCancellation(booking, req.user);
+    if (plan.refused) {
+      const { status, error, code } = plan.refused;
+      return res.status(status).json({ error, ...(code ? { code } : {}) });
+    }
+    if (input.expectedRefundAmount !== undefined && toMinorUnits(input.expectedRefundAmount, "USD") !== plan.refundMinor) {
+      return res.status(409).json({
+        error: "The refund for this cancellation has changed. Please check it and try again.",
+        code: "REFUND_CHANGED",
+        preview: cancellationPreviewOf(plan),
+      });
     }
 
-    const isHostOrAdmin = ["host", "admin"].includes(req.user.role);
-    // Both come from BIGINT columns, which db.js parses as Numbers.
-    const isOwner = booking.guest_id === req.user.id;
-    if (!isOwner && !isHostOrAdmin) {
-      return res.status(403).json({ error: "Not authorized to cancel this booking" });
-    }
-
-    if (booking.booking_status === "cancelled") {
-      return res.status(400).json({ error: "Booking is already cancelled" });
-    }
-    if (booking.booking_status === "completed") {
-      return res.status(400).json({ error: "Completed bookings cannot be cancelled" });
-    }
-
-    let refundAmount = 0;
-    let refundRate = 0;
-
-    if (booking.booking_status === "pending") {
+    if (plan.action === "release") {
       if (!(await cancelPendingBooking(booking.id))) {
         // It stopped being pending meanwhile (a payment confirmed it).
         return res.status(409).json({ error: "This booking has just changed. Please reload it and try again." });
       }
-    } else if (booking.payment_status === "paid" && (await hasSucceededPayment(booking.id))) {
-      // Money was taken through a payment provider, and refunds are not
-      // issued from here until P3-2. Recording "refunded" without a refund
-      // would be defect #8, so: the guest asks the host, and the host's
-      // cancellation frees the nights without claiming a refund.
-      if (!isHostOrAdmin) {
-        return res.status(409).json({
-          error: "Paid bookings cannot be cancelled online yet. Please contact the host to cancel.",
-          code: "CONTACT_HOST",
-        });
-      }
-      await cancelBookingForHost(booking.id);
-      console.warn(`[payments] booking ${booking.id} was cancelled by the host; no refund was issued (refund it in PayPal)`);
-      const updated = await getBookingById(booking.id);
-      return res.json({ booking: updated, refundAmount: 0, refundRate: 0, refundIssued: false });
-    } else if (booking.payment_status === "paid") {
-      const policy = computeRefundPolicy(booking);
-      refundAmount = policy.refundAmount;
-      refundRate = policy.refundRate;
-      // No payment provider is connected (Stripe removed in P0-5, PayPal in
-      // P3-3), so no refund is issued here. Recording "refunded" anyway is
-      // defect #8, fixed by P3-2.
-      await markBookingRefunded(booking.id);
-      await cancelBookingForHost(booking.id);
     } else {
-      await cancelBookingForHost(booking.id);
+      // Only a booking still confirmed is cancelled: a second cancel of it
+      // racing this one gets the 409.
+      if (!(await cancelBookingForHost(booking.id))) {
+        return res.status(409).json({ error: "This booking has just changed. Please reload it and try again." });
+      }
+      if (plan.action === "paid_legacy") {
+        // No payment provider took this money, so none is refunded; recording
+        // "refunded" anyway is defect #8, fixed by P3-2.
+        await markBookingRefunded(booking.id);
+      }
+      if (plan.action === "paid_host") {
+        console.warn(
+          `[payments] booking ${booking.id} was cancelled by the host; refund ${formatMinorUnits(plan.refundMinor, "USD")} USD in PayPal`,
+        );
+      }
     }
 
     const updated = await getBookingById(booking.id);
-    res.json({ booking: updated, refundAmount, refundRate });
+    res.json({
+      booking: updated,
+      refundAmount: usdOf(plan.refundMinor),
+      refundRate: plan.refundRate,
+      reason: plan.reason,
+      refundIssued: false,
+    });
   } catch (error) {
     console.error("Failed to cancel booking:", error);
     res.status(500).json({ error: "Failed to cancel booking" });

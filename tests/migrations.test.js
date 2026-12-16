@@ -21,6 +21,7 @@ import {
 } from "../lib/migrations.js";
 import { applyLegacyBootSchema, applyLegacyPropertyTables } from "./fixtures/legacyBootSchema.js";
 import { addDays } from "../lib/dates.js";
+import { DEFAULT_CANCELLATION_POLICY } from "../lib/cancellation.js";
 
 let env;
 before(async () => {
@@ -647,9 +648,13 @@ test("003: stale pending bookings are cancelled, recent ones get the hold they w
     assert.equal(byId[confirmed].booking_status, "confirmed");
     assert.equal(byId[confirmed].hold_expires_at, null);
     // Nothing else about any row changed, and nothing was deleted (007 adds
-    // hold_extended, false for every existing row).
+    // hold_extended, false for every existing row; 014 cancellation_policy and
+    // 015 first_night_amount, null for every existing row).
     const untouched = (row) => ({ ...row, booking_status: null, updated_at: null, hold_expires_at: null });
-    assert.deepEqual(after.map(untouched), before.map((row) => untouched({ ...row, hold_expires_at: null, hold_extended: false })));
+    assert.deepEqual(
+      after.map(untouched),
+      before.map((row) => untouched({ ...row, hold_expires_at: null, hold_extended: false, cancellation_policy: null, first_night_amount: null })),
+    );
 
     await assert.rejects(
       pool.query(`INSERT INTO bookings (booking_number, villa_id, guest_id, check_in_date, check_out_date, booking_status)
@@ -1076,6 +1081,145 @@ test("013: a new table of seasons; nothing else changes, impossible seasons are 
   });
 });
 
+// ── 014_cancellation_policy (PLAN P3-1) ──
+
+// The default 014 gave villas: half back from 7 days. 015 replaces it (P3-6).
+const P3_1_DEFAULT_POLICY = { tiers: [{ daysBefore: 14, refundRate: 1 }, { daysBefore: 7, refundRate: 0.5 }] };
+
+test("014: villas get the D3 policy, existing bookings keep none; no other value changes", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("013"), ...quiet });
+    const guestId = (await pool.query(`INSERT INTO users (email, name, role) VALUES ('g@example.test', 'G', 'guest') RETURNING id`)).rows[0].id;
+    await pool.query("INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('kept', 'Kept', 180, 4)");
+    const booking = await pool.query(
+      `INSERT INTO bookings (booking_number, villa_id, guest_id, check_in_date, check_out_date, nights,
+         price_per_night, total_amount, payment_status, booking_status)
+       VALUES ('BK-OLD-1', 'kept', $1, '2031-07-08', '2031-07-10', 2, 180, 453.20, 'paid', 'confirmed') RETURNING id`,
+      [guestId],
+    );
+    await pool.query(
+      `INSERT INTO payments (booking_id, provider, provider_reference, amount, amount_minor, currency, status)
+       VALUES ($1, 'paypal', 'ORDER-1', 453.20, 45320, 'USD', 'succeeded')`,
+      [booking.rows[0].id],
+    );
+    const before = await snapshot(pool);
+
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("014"), ...quiet })).applied, ["014_cancellation_policy.sql"]);
+    const after = await snapshot(pool);
+    for (const table of Object.keys(before)) {
+      assert.deepEqual(sameColumnsAs(after[table], before[table]), before[table], `${table}: no earlier value changes`);
+    }
+    assert.deepEqual(after.properties[0].cancellation_policy, P3_1_DEFAULT_POLICY, "the P3-1 default");
+    assert.equal(after.bookings[0].cancellation_policy, null, "a booking from before keeps none (the server applies the legacy tiers)");
+
+    // A new villa gets the default; a stored policy has a list of tiers.
+    await pool.query("INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('new', 'New', 200, 4)");
+    assert.deepEqual(
+      (await pool.query("SELECT cancellation_policy FROM properties WHERE villa_id = 'new'")).rows[0].cancellation_policy,
+      P3_1_DEFAULT_POLICY,
+    );
+    for (const [table, where] of [["properties", "villa_id = 'kept'"], ["bookings", `id = ${Number(booking.rows[0].id)}`]]) {
+      for (const value of ['{"tiers": 14}', '{}', '[]']) {
+        await assert.rejects(
+          pool.query(`UPDATE ${table} SET cancellation_policy = $1::jsonb WHERE ${where}`, [value]),
+          (error) => error.code === "23514",
+          `${table}: ${value}`,
+        );
+      }
+    }
+    await assert.rejects(
+      pool.query("UPDATE properties SET cancellation_policy = NULL WHERE villa_id = 'kept'"),
+      (error) => error.code === "23502",
+      "a villa always has a policy",
+    );
+  });
+});
+
+// ── 015_first_night_cancellation (PLAN P3-6) ──
+
+test("015: villas on the P3-1 default move to D3, a villa's own policy stays; bookings keep theirs and get no first night", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("014"), ...quiet });
+    const guestId = (await pool.query(`INSERT INTO users (email, name, role) VALUES ('g@example.test', 'G', 'guest') RETURNING id`)).rows[0].id;
+    const own = { tiers: [{ daysBefore: 30, refundRate: 1 }, { daysBefore: 7, refundRate: 0.5 }] };
+    await pool.query("INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('on-default', 'On default', 180, 4)");
+    await pool.query(
+      "INSERT INTO properties (villa_id, title, price_per_night, capacity, cancellation_policy) VALUES ('own', 'Own', 180, 4, $1::jsonb)",
+      [JSON.stringify(own)],
+    );
+    // One booking made under the P3-1 default, one from before P3-1.
+    const booking = (number, policy) =>
+      pool.query(
+        `INSERT INTO bookings (booking_number, villa_id, guest_id, check_in_date, check_out_date, nights,
+           price_per_night, total_amount, payment_status, booking_status, cancellation_policy)
+         VALUES ($1, 'on-default', $2, $3, $4, 2, 180, 453.20, 'paid', 'confirmed', $5::jsonb) RETURNING id`,
+        [number, guestId, number === "BK-P31" ? "2031-07-08" : "2031-08-08", number === "BK-P31" ? "2031-07-10" : "2031-08-10", policy && JSON.stringify(policy)],
+      );
+    const madeUnderP31 = (await booking("BK-P31", P3_1_DEFAULT_POLICY)).rows[0].id;
+    await booking("BK-OLD", null);
+    const before = await snapshot(pool);
+
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("015"), ...quiet })).applied, ["015_first_night_cancellation.sql"]);
+    const after = await snapshot(pool);
+    const withoutPolicy = (rows) =>
+      rows.map((row) => Object.fromEntries(Object.entries(row).filter(([column]) => column !== "cancellation_policy")));
+    assert.deepEqual(withoutPolicy(after.properties), withoutPolicy(before.properties), "properties: only the policy changes");
+    const policies = Object.fromEntries(after.properties.map((row) => [row.villa_id, row.cancellation_policy]));
+    assert.deepEqual(policies, { "on-default": DEFAULT_CANCELLATION_POLICY, own }, "the database's D3 is lib/cancellation.js's");
+    for (const table of Object.keys(before).filter((table) => table !== "properties")) {
+      assert.deepEqual(sameColumnsAs(after[table], before[table]), before[table], `${table}: no earlier value changes`);
+    }
+    assert.deepEqual(after.bookings.map((row) => row.first_night_amount), [null, null]);
+
+    // A new villa gets D3; a first night is never more than the booking's total.
+    await pool.query("INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('new', 'New', 200, 4)");
+    assert.deepEqual(
+      (await pool.query("SELECT cancellation_policy FROM properties WHERE villa_id = 'new'")).rows[0].cancellation_policy,
+      DEFAULT_CANCELLATION_POLICY,
+    );
+    await pool.query("UPDATE bookings SET first_night_amount = 453.20 WHERE id = $1", [madeUnderP31]);
+    for (const value of ["453.21", "-0.01"]) {
+      await assert.rejects(
+        pool.query("UPDATE bookings SET first_night_amount = $2 WHERE id = $1", [madeUnderP31, value]),
+        (error) => error.code === "23514",
+        value,
+      );
+    }
+  });
+});
+
+test("016: a booking whose policy keeps the first night must keep its charge; a P3-1 server's hold after 015 is refused, and one already made stops the migration", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("015"), ...quiet });
+    const guestId = (await pool.query(`INSERT INTO users (email, name, role) VALUES ('g@example.test', 'G', 'guest') RETURNING id`)).rows[0].id;
+    await pool.query("INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('v', 'V', 180, 4)");
+    let night = 0;
+    // A booking as a server writes it: P3-1 code knows no first_night_amount.
+    const booking = (policy, firstNight) => {
+      night += 3;
+      return pool.query(
+        `INSERT INTO bookings (booking_number, villa_id, guest_id, check_in_date, check_out_date, nights,
+           price_per_night, total_amount, payment_status, booking_status, cancellation_policy, first_night_amount)
+         VALUES ($1, 'v', $2, '2031-07-01'::date + $3::int, '2031-07-03'::date + $3::int, 2, 180, 453.20, 'paid', 'confirmed', $4::jsonb, $5)
+         RETURNING id`,
+        [`BK-${night}`, guestId, night, policy && JSON.stringify(policy), firstNight],
+      );
+    };
+    // A P3-1 server ran after 015: its hold copied D3 without the first night.
+    const unknown = (await booking(DEFAULT_CANCELLATION_POLICY, null)).rows[0].id;
+    await assert.rejects(runMigrations(pool, { dir: await migrationsUpTo("016"), ...quiet }), /016_first_night_known\.sql failed and was rolled back/);
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM schema_migrations WHERE version = '016'")).rows[0].n, 0);
+
+    // Once the owner fixes that booking (the query in the file finds it), 016 applies.
+    await pool.query("UPDATE bookings SET first_night_amount = 226.60 WHERE id = $1", [unknown]);
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("016"), ...quiet })).applied, ["016_first_night_known.sql"]);
+    await assert.rejects(booking(DEFAULT_CANCELLATION_POLICY, null), (error) => error.code === "23514", "the P3-1 server's hold fails loudly");
+    await booking(DEFAULT_CANCELLATION_POLICY, "226.60");
+    await booking(P3_1_DEFAULT_POLICY, null);
+    await booking(null, null);
+  });
+});
+
 // Checksums of migrations that may already be applied somewhere. Editing one of
 // these files (even a comment) makes the production server refuse to boot, so it
 // must fail here, before deploying. Add each new file; change an existing value
@@ -1094,6 +1238,9 @@ const PINNED_CHECKSUMS = {
   "011_competitor_listings.sql": "bf1bf34d4ed2b5308caa348d97a3f6fa4701c886a133b5aafe52dee80a66a146",
   "012_price_rule_constraints.sql": "55efbd46ac7000f269d0e768e217c10cf5188831aca8d8c4cee8fbd0ad28a188",
   "013_price_seasons.sql": "38bc13d15181747b94e22e635995688ab33e5a5ae56bbbf263448d8cfd8ee000",
+  "014_cancellation_policy.sql": "d3dea9da47c778c189d3fb34d1cceaf7a3b96f4f8f8744cd1cec19fde149da78",
+  "015_first_night_cancellation.sql": "bc412b38c7ce59e8e7987801a0bbecb3aef5dd2e0eeda31b80dd9a7b833b3c71",
+  "016_first_night_known.sql": "3af050d6c0e14a20471f198837890fe525b3dc61a6933bcbe22dcb383b752d73",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {
