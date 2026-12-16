@@ -96,6 +96,8 @@ export const villaPricingOf = (property) => ({
   weekendPrice: property.weekend_price === null || property.weekend_price === undefined ? null : Number(property.weekend_price),
   weeklyDiscount: Number(property.weekly_discount ?? 0),
   monthlyDiscount: Number(property.monthly_discount ?? 0),
+  // PLAN P3-6: { tiers: [{ daysBefore, refundRate, keepFirstNight? }] }, as stored.
+  cancellationPolicy: property.cancellation_policy ?? null,
 });
 
 // The nightly prices of a quote, grouped for display: [{ price, nights }] in
@@ -138,11 +140,16 @@ export const formatVillaDate = (date) => {
   return `${MONTH_ABBREVIATIONS[month - 1]} ${day}, ${year}`;
 };
 
-// A quote's cancellation policy (P3-1), as lines a guest reads. The dates and
-// refunds come from the server; this only words them.
+// A quote's cancellation policy (P3-1), as lines a guest reads. The dates,
+// refunds and first night's charge (P3-6) come from the server; this only
+// words them.
 export const cancellationPolicyLines = (policy) => {
-  const refund = (rate) => (rate === 1 ? "Full refund" : `${taxPercent(rate)}% refund`);
-  const lines = policy.tiers.map((tier) => `${refund(tier.refundRate)} if cancelled by ${formatVillaDate(tier.cancelBy)}`);
+  const refund = ({ refundRate, keepFirstNight }) => {
+    if (!keepFirstNight) return refundRate === 1 ? "Full refund" : `${taxPercent(refundRate)}% refund`;
+    const firstNight = `the first night (${formatUsd(policy.firstNightAmount)})`;
+    return refundRate === 1 ? `Full refund except ${firstNight}` : `${taxPercent(refundRate)}% refund after ${firstNight}`;
+  };
+  const lines = policy.tiers.map((tier) => `${refund(tier)} if cancelled by ${formatVillaDate(tier.cancelBy)}`);
   lines.push(lines.length > 0 ? "No refund after that" : "No refund if cancelled");
   return lines;
 };

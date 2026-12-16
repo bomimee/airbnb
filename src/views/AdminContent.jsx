@@ -1,6 +1,7 @@
 import React, { useContext, useState, useEffect, useRef, useCallback } from "react";
 import { AppContext } from "../context/AppContextStore";
 import VillaPricingForm from "../components/VillaPricingForm";
+import CancellationPolicyForm from "../components/CancellationPolicyForm";
 import CompetitorListings from "../components/CompetitorListings";
 import HostPriceCalendar from "../components/HostPriceCalendar";
 import {
@@ -481,6 +482,12 @@ export default function AdminContent() {
                 are saved on their own, not with the rest of this form. */}
             <VillaPricingForm
               key={`${activeVilla}|${villaProperties[activeVilla] ? "loaded" : "loading"}`}
+              villaId={activeVilla}
+            />
+
+            {/* The villa's cancellation policy (PLAN P3-6), saved on its own too. */}
+            <CancellationPolicyForm
+              key={`policy|${activeVilla}|${villaProperties[activeVilla] ? "loaded" : "loading"}`}
               villaId={activeVilla}
             />
 

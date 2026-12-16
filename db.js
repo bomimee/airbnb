@@ -654,7 +654,7 @@ const CAPTURE_IN_PROGRESS =
 
 const BOOKING_COLUMNS =
   "id, booking_number, villa_id, guest_id, check_in_date, check_out_date, guests, nights, " +
-  "price_per_night, total_amount, payment_status, booking_status, hold_expires_at, hold_extended, created_at, " +
+  "price_per_night, total_amount, first_night_amount, payment_status, booking_status, hold_expires_at, hold_extended, created_at, " +
   "EXTRACT(EPOCH FROM hold_expires_at - clock_timestamp())::float8 AS hold_seconds_left";
 
 // Makes a payment hold: a pending booking that keeps [checkInDate, checkOutDate)
@@ -679,11 +679,23 @@ const BOOKING_COLUMNS =
 //      so a failed request leaves the guest's existing hold alone;
 //   7. insert. The exclusion constraint is the last line: 23P01 is a 409 too.
 // Amounts come from the server's quote (invariant 4) and are stored with the
-// booking, with the villa's cancellation policy (invariant 5, P3-1). A hold
-// is reused only for the same amount and policy, except that a hold PayPal is
-// capturing comes back under the policy it was made with: the guest is paying
-// for it as it is.
-export const createBookingHold = ({ villaId, guestId, checkInDate, checkOutDate, guests, nights, pricePerNight, totalAmount, cancellationPolicy }) =>
+// booking, with the villa's cancellation policy and the first night's charge
+// a tier may keep (invariant 5, P3-1, P3-6). A hold is reused only for the
+// same amount, policy and first night, except that a hold PayPal is capturing
+// comes back under the terms it was made with: the guest is paying for it as
+// it is.
+export const createBookingHold = ({
+  villaId,
+  guestId,
+  checkInDate,
+  checkOutDate,
+  guests,
+  nights,
+  pricePerNight,
+  totalAmount,
+  firstNightAmount,
+  cancellationPolicy,
+}) =>
   withLocks([guestLock(guestId), villaLock(villaId)], async (client) => {
     await cancelHoldsThatLapsed(client, villaId);
 
@@ -691,12 +703,12 @@ export const createBookingHold = ({ villaId, guestId, checkInDate, checkOutDate,
       `SELECT ${BOOKING_COLUMNS} FROM bookings
         WHERE guest_id = $1 AND villa_id = $2 AND check_in_date = $3 AND check_out_date = $4
           AND guests = $5 AND total_amount = $6
-          AND (cancellation_policy = $8::jsonb OR ${CAPTURE_IN_PROGRESS})
+          AND ((cancellation_policy = $8::jsonb AND first_night_amount = $9) OR ${CAPTURE_IN_PROGRESS})
           AND booking_status = 'pending' AND hold_expires_at > NOW()
           AND (hold_expires_at > clock_timestamp() + make_interval(mins => $7) OR ${CAPTURE_IN_PROGRESS})
         ORDER BY created_at DESC, id DESC
         LIMIT 1`,
-      [guestId, villaId, checkInDate, checkOutDate, guests, totalAmount, MIN_MINUTES_LEFT_TO_PAY, JSON.stringify(cancellationPolicy)],
+      [guestId, villaId, checkInDate, checkOutDate, guests, totalAmount, MIN_MINUTES_LEFT_TO_PAY, JSON.stringify(cancellationPolicy), firstNightAmount],
     );
     if (existing.rowCount > 0) return { booking: existing.rows[0], reused: true };
 
@@ -793,9 +805,9 @@ export const createBookingHold = ({ villaId, guestId, checkInDate, checkOutDate,
         `INSERT INTO bookings (
            booking_number, villa_id, guest_id, check_in_date, check_out_date, guests, nights,
            price_per_night, total_amount, payment_status, booking_status, hold_expires_at, hold_extended,
-           cancellation_policy
+           cancellation_policy, first_night_amount
          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending', 'pending',
-                   COALESCE($10::timestamptz, NOW() + make_interval(mins => $11)), $12, $13::jsonb)
+                   COALESCE($10::timestamptz, NOW() + make_interval(mins => $11)), $12, $13::jsonb, $14)
          RETURNING ${BOOKING_COLUMNS}`,
         [
           bookingNumber,
@@ -811,6 +823,7 @@ export const createBookingHold = ({ villaId, guestId, checkInDate, checkOutDate,
           terms.minutes ?? 0,
           terms.extended,
           JSON.stringify(cancellationPolicy),
+          firstNightAmount,
         ],
       );
       return { booking: result.rows[0], reused: false };
@@ -1253,7 +1266,10 @@ const PRICING_COLUMNS = {
   weekendPrice: "weekend_price",
   weeklyDiscount: "weekly_discount",
   monthlyDiscount: "monthly_discount",
+  // PLAN P3-6: JSONB, already checked and normalized (lib/cancellation.js).
+  cancellationPolicy: "cancellation_policy",
 };
+const JSON_PRICING_FIELDS = new Set(["cancellationPolicy"]);
 const PRICING_RETURNING = `villa_id, currency, ${Object.values(PRICING_COLUMNS).join(", ")}`;
 
 // Sets the given fields (already validated) of a villa's prices and stay
@@ -1268,8 +1284,9 @@ export const updatePropertyPricing = async (villaId, fields, { today } = {}) => 
   const sets = [];
   for (const [field, column] of Object.entries(PRICING_COLUMNS)) {
     if (fields[field] === undefined) continue;
-    values.push(fields[field]);
-    sets.push(`${column} = $${values.length}`);
+    const json = JSON_PRICING_FIELDS.has(field);
+    values.push(json ? JSON.stringify(fields[field]) : fields[field]);
+    sets.push(`${column} = $${values.length}${json ? "::jsonb" : ""}`);
   }
   const update = async (db) =>
     (

@@ -443,8 +443,10 @@ test("a PayPal-paid booking is not marked refunded when no refund was made (#8)"
     checkInDate: booking.check_in_date,
     today: todayInVillaTz(),
     amountMinor: Math.round(owed * 100),
+    firstNightMinor: Math.round(Number(booking.first_night_amount) * 100),
     policy: DEFAULT_CANCELLATION_POLICY,
   });
+  assert.equal(asked.firstNightKeptMinor, undefined, "far enough ahead for a full refund");
   const policyRefundShown = { refundRate: asked.refundRate, refundAmount: asked.refundMinor / 100, reason: asked.reason };
   assert.deepEqual((await preview(guest)).json, {
     canCancel: false,

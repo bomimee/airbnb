@@ -39,10 +39,18 @@ export default function HostDashboard() {
       return;
     }
     const { refundAmount, policyRefund } = preview.data;
+    // "100%", or "첫날 요금 $X 제외" / "첫날 요금 $X 제외 후 50%" when the
+    // booking's policy keeps the first night (P3-6).
+    const policyBasis = (refund) => {
+      const percent = `${Math.round(refund.refundRate * 100)}%`;
+      if (refund.firstNightKept === undefined) return percent;
+      const kept = `첫날 요금 ${formatUsd(refund.firstNightKept)} 제외`;
+      return refund.refundRate === 1 ? kept : `${kept} 후 ${percent}`;
+    };
     const policyText = !policyRefund
       ? ""
       : policyRefund.refundAmount > 0
-        ? `- 게스트가 취소를 요청했다면: 예약 당시 취소 정책에 따라 ${formatUsd(policyRefund.refundAmount)}(${Math.round(policyRefund.refundRate * 100)}%)\n`
+        ? `- 게스트가 취소를 요청했다면: 예약 당시 취소 정책에 따라 ${formatUsd(policyRefund.refundAmount)}(${policyBasis(policyRefund)})\n`
         : "- 게스트가 취소를 요청했다면: 예약 당시 취소 정책상 환불 없음\n";
     const refundText =
       refundAmount > 0

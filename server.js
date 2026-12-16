@@ -88,7 +88,7 @@ import { MAX_SIGNUPS_PER_IP_PER_HOUR } from "./lib/holds.js";
 import { describeSchemaProblems } from "./lib/migrations.js";
 import { consecutiveRuns, eachNight, todayInVillaTz } from "./lib/dates.js";
 import { calendarDays } from "./lib/availability.js";
-import { nightlyRateDetail, stayQuote, villaFees, weekendPriceOf } from "./lib/pricing.js";
+import { firstNightCharge, nightlyRateDetail, stayQuote, villaFees, weekendPriceOf } from "./lib/pricing.js";
 import { cancellationOutcome, cancellationPolicyFor, policyRefund, readCancellationPolicy } from "./lib/cancellation.js";
 import { formatMinorUnits, toMinorUnits } from "./lib/payments/money.js";
 import { bookingWindowEnd, stayRuleError, stayRulesOf, stayRulesOn } from "./lib/stayRules.js";
@@ -370,7 +370,13 @@ const quoteStay = async ({ villaId, checkInDate, checkOutDate, guests }) => {
   if (!(Math.round(quote.nightlyTotal * 100) - Math.round((quote.discount?.amount ?? 0) * 100) >= 100)) {
     throw Object.assign(new Error("This villa is not open for booking yet"), { status: 409 });
   }
-  return { quote, cancellationPolicy: readCancellationPolicy(cancellationPolicy) };
+  return {
+    quote,
+    cancellationPolicy: readCancellationPolicy(cancellationPolicy),
+    // What a tier that keeps the first night keeps (P3-6): shown with the
+    // quote and stored with the hold, from the same quote.
+    firstNightAmount: firstNightCharge(quote),
+  };
 };
 
 const PAID_CANCEL_CONTACT_HOST = "Paid bookings cannot be cancelled online yet. Please contact the host to cancel.";
@@ -413,33 +419,40 @@ const planCancellation = async (booking, user) => {
     checkOutDate: booking.check_out_date,
     today: todayInVillaTz(),
     amountMinor: paid ? toMinorUnits(booking.total_amount, "USD") : 0,
+    // Kept with the booking (P3-6); null for bookings made before, whose
+    // policies never keep it.
+    firstNightMinor: booking.first_night_amount == null ? null : toMinorUnits(booking.first_night_amount, "USD"),
     policy: readCancellationPolicy(booking.cancellation_policy, { legacy: true }),
   };
   const outcome = cancellationOutcome({ ...stay, by });
   if (!outcome.allowed) return { refused: { status: 409, error: outcome.reason, code: outcome.code } };
-  const { refundRate, refundMinor, reason } = outcome;
+  const { refundRate, refundMinor, firstNightKeptMinor, reason } = outcome;
+  const kept = firstNightKeptMinor === undefined ? {} : { firstNightKeptMinor };
   if (!paid) return { action: "cancel", refundRate: 0, refundMinor: 0, reason: "Nothing was paid for this booking." };
   const guestAsked = policyRefund(stay);
   if (await hasSucceededPayment(booking.id)) {
     if (by === "guest") {
       return { refused: { status: 409, error: PAID_CANCEL_CONTACT_HOST, code: "CONTACT_HOST" }, policyRefund: guestAsked };
     }
-    return { action: "paid_host", refundRate, refundMinor, reason, policyRefund: guestAsked };
+    return { action: "paid_host", refundRate, refundMinor, ...kept, reason, policyRefund: guestAsked };
   }
-  return { action: "paid_legacy", refundRate, refundMinor, reason, ...(by === "host" ? { policyRefund: guestAsked } : {}) };
+  return { action: "paid_legacy", refundRate, refundMinor, ...kept, reason, ...(by === "host" ? { policyRefund: guestAsked } : {}) };
 };
 
 const usdOf = (minor) => Number(formatMinorUnits(minor, "USD"));
 
 // The cancellation preview's body for a plan; also sent with a 409
 // REFUND_CHANGED. `refundIssued` is false: no refund is sent from here yet
-// (P3-2).
+// (P3-2). `firstNightKept`: the first night's charge a tier kept (P3-6).
+const firstNightKeptOf = ({ firstNightKeptMinor }) =>
+  firstNightKeptMinor === undefined ? {} : { firstNightKept: usdOf(firstNightKeptMinor) };
 const cancellationPreviewOf = (plan) => {
   const guestAsked = plan.policyRefund
     ? {
         policyRefund: {
           refundRate: plan.policyRefund.refundRate,
           refundAmount: usdOf(plan.policyRefund.refundMinor),
+          ...firstNightKeptOf(plan.policyRefund),
           reason: plan.policyRefund.reason,
         },
       }
@@ -449,6 +462,7 @@ const cancellationPreviewOf = (plan) => {
     canCancel: true,
     refundRate: plan.refundRate,
     refundAmount: usdOf(plan.refundMinor),
+    ...firstNightKeptOf(plan),
     currency: "USD",
     reason: plan.reason,
     refundIssued: false,
@@ -1597,7 +1611,7 @@ app.post("/api/quotes", async (req, res) => {
   if (!input) return;
   const { villaId, checkInDate, checkOutDate, guests } = input;
   try {
-    const { quote, cancellationPolicy } = await quoteStay(input);
+    const { quote, cancellationPolicy, firstNightAmount } = await quoteStay(input);
     res.json({
       quote: {
         villaId,
@@ -1605,7 +1619,7 @@ app.post("/api/quotes", async (req, res) => {
         checkOutDate,
         guests,
         ...quote,
-        cancellationPolicy: cancellationPolicyFor(checkInDate, todayInVillaTz(), cancellationPolicy),
+        cancellationPolicy: cancellationPolicyFor(checkInDate, todayInVillaTz(), cancellationPolicy, firstNightAmount),
       },
     });
   } catch (error) {
@@ -1623,7 +1637,7 @@ app.post("/api/bookings", authenticate, async (req, res) => {
   const { villaId, checkInDate, checkOutDate, guests } = input;
 
   try {
-    const { quote: total, cancellationPolicy } = await quoteStay({ villaId, checkInDate, checkOutDate, guests });
+    const { quote: total, cancellationPolicy, firstNightAmount } = await quoteStay({ villaId, checkInDate, checkOutDate, guests });
 
     // A payment hold (P1-4): booked, held or blocked nights are a 409, checked
     // and inserted under the villa lock with the database constraint behind it.
@@ -1637,6 +1651,7 @@ app.post("/api/bookings", authenticate, async (req, res) => {
       nights: total.nights,
       pricePerNight: Math.round(total.nightlyTotal / total.nights),
       totalAmount: total.totalAmount,
+      firstNightAmount,
       cancellationPolicy,
     });
 
