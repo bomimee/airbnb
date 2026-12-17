@@ -19,7 +19,6 @@ import {
   cancelBookingForHost,
   cancelPendingBooking,
   getBookingById,
-  markBookingRefunded,
   completePastBookings,
   getAllBlockedDates,
   getTakenRanges,
@@ -54,7 +53,12 @@ import {
   deleteVillaReview,
   getSchemaStatus,
   getBookingForPayment,
-  hasSucceededPayment,
+  getPayingPayment,
+  getPaymentAttention,
+  getRefundById,
+  lockBookingRow,
+  queueCancellationRefund,
+  withTransaction,
   ensureIcalExportToken,
   getIcalExportToken,
   replaceIcalExportToken,
@@ -95,7 +99,15 @@ import { bookingWindowEnd, stayRuleError, stayRulesOf, stayRulesOn } from "./lib
 import { minNightsOn, seasonDatesText } from "./lib/seasons.js";
 import { hostCalendarDays } from "./lib/hostCalendar.js";
 import { paypalAdapterFromEnv, PaymentProviderError } from "./lib/payments/paypal.js";
-import { captureOrderForBooking, createOrderForBooking, handleWebhookEvent, retryUnsentRefunds } from "./lib/payments/checkout.js";
+import {
+  captureOrderForBooking,
+  createOrderForBooking,
+  handleWebhookEvent,
+  REFUNDABLE_PROVIDERS,
+  retryRefund,
+  retryUnsentRefunds,
+  sendRefunds,
+} from "./lib/payments/checkout.js";
 import { buildCalendar, exportUid, icalTimestamp } from "./lib/ical.js";
 import { checkFeedUrl, FeedError } from "./lib/icalFetch.js";
 import { EMPTY_FEED_HELD, startCalendarSyncSchedule, SYNC_INTERVAL_MINUTES, syncExternalCalendar } from "./lib/channelSync.js";
@@ -108,6 +120,7 @@ import {
   calendarQuerySchema,
   calendarSyncSchema,
   cancelRequestSchema,
+  refundRetrySchema,
   checkInput,
   competitorListingSchema,
   competitorParamSchema,
@@ -379,28 +392,78 @@ const quoteStay = async ({ villaId, checkInDate, checkOutDate, guests }) => {
   };
 };
 
-const PAID_CANCEL_CONTACT_HOST = "Paid bookings cannot be cancelled online yet. Please contact the host to cancel.";
+const isHost = (user) => ["host", "admin"].includes(user.role);
 
-// What cancelling `booking` as `user` does (PLAN P3-1). The preview shows it
-// and the cancel does it, so the two never disagree. Either
+// `part` of `total`, as the same part of `amount`, half a minor unit down
+// (the guest's way, #35). BigInt: the product may pass 2^53.
+const shareOf = (part, amount, total) =>
+  total > 0 ? Number((2n * BigInt(part) * BigInt(amount) + BigInt(total) - 1n) / (2n * BigInt(total))) : 0;
+
+// What a payment charged, in its own currency (invariant 8): { currency,
+// amountMinor }, or null when it cannot be read (an old row's currency).
+const chargedBy = (payment) => {
+  const currency = String(payment.currency ?? "").toUpperCase();
+  try {
+    const amountMinor = payment.amount_minor != null ? Number(payment.amount_minor) : toMinorUnits(payment.amount, currency);
+    return amountMinor > 0 ? { currency, amountMinor } : null;
+  } catch {
+    return null;
+  }
+};
+
+// What the guest paid for the booking, and the first night's part of it, in
+// the currency it was charged in, with what was refunded of it already
+// (refundedMinor: refunds that succeeded or are under way, PLAN P3-2). The
+// first night is kept with the booking in USD (P3-6) and becomes the same
+// share of the charge: exactly itself for PayPal, which charges USD as is. A
+// booking without a payment row (or with one that cannot be read) was charged
+// its USD total.
+const chargeOf = (booking, payment) => {
+  const totalMinor = toMinorUnits(booking.total_amount, "USD");
+  const firstNightMinor = booking.first_night_amount == null ? null : toMinorUnits(booking.first_night_amount, "USD");
+  const refundedMinor = payment?.refunded_minor ?? 0;
+  const charged = payment ? chargedBy(payment) : null;
+  if (!charged) return { currency: "USD", amountMinor: totalMinor, firstNightMinor, refundedMinor };
+  return {
+    ...charged,
+    firstNightMinor: firstNightMinor == null ? null : shareOf(firstNightMinor, charged.amountMinor, totalMinor),
+    refundedMinor,
+  };
+};
+
+// "$274.00" for USD, "4000000 IDR" otherwise.
+const moneyText = (minor, currency) =>
+  currency === "USD" ? `$${formatMinorUnits(minor, currency)}` : `${formatMinorUnits(minor, currency)} ${currency}`;
+
+// A refund less what was refunded of the payment already.
+const netOf = ({ refundRate, refundMinor, firstNightKeptMinor, reason }, { refundedMinor, currency }) => ({
+  refundRate,
+  refundMinor: Math.max(0, refundMinor - refundedMinor),
+  ...(firstNightKeptMinor === undefined ? {} : { firstNightKeptMinor }),
+  reason: refundedMinor > 0 ? `${reason} ${moneyText(refundedMinor, currency)} of the payment was refunded separately.` : reason,
+});
+
+// What cancelling `booking` as `user` does (PLAN P3-1, P3-2). The preview
+// shows it and the cancel does it, so the two never disagree. Either
 //   { refused: { status, error, code } }, or
-//   { action, refundRate, refundMinor, reason }, action being
+//   { action, refundRate, refundMinor, currency, reason }, action being
 //     "release"      a payment hold: no payment was completed;
-//     "cancel"       a confirmed booking that was not paid;
-//     "paid_legacy"  paid without a payment provider (seeded or old rows),
-//                    still marked refunded with no money moving (#8, P3-2);
-//     "paid_host"    paid through PayPal and cancelled by the host: the nights
-//                    are freed and the host refunds in PayPal (#45, until P3-2).
-// The refund follows the policy the booking was made under (invariant 5) and
-// is computed from its total in USD cents, which PayPal charged as is
-// (invariant 8). A guest on a PayPal-paid booking is still sent to the host
-// (#45). Nothing here sends money yet.
-//
-// The host always refunds everything, but a guest who asks the host to cancel
-// is owed only what the policy gives. So for a paid booking the host, and the
-// guest sent to the host, also get `policyRefund`: the policy's refund for a
-// guest asking today (P3-1 review).
-const planCancellation = async (booking, user) => {
+//     "cancel"       a confirmed booking with nothing to refund: not paid, or
+//                    its payment refunded already;
+//     "refund"       paid through a payment provider: `payment` gives back
+//                    refundMinor, in the currency it charged (invariant 8);
+//     "paid_legacy"  marked paid with no payment row (seeded or old rows):
+//                    nothing to send a refund through, so the host arranges
+//                    it and the booking stays paid (#8).
+// The refund follows the policy the booking was made under (invariant 5), of
+// what the guest paid, less what was refunded of it already
+// (alreadyRefundedMinor: e.g. in PayPal's dashboard; while such a refund is
+// still pending at PayPal, the cancel waits for it). A guest cancels online
+// and gets the policy's refund. The host refunds everything, or with
+// `refundChoice` "policy" what the policy gives a guest who asked the host to
+// cancel; the host's plan of a paid booking shows that as `policyRefund`.
+// `db`: the transaction the cancel decides in.
+const planCancellation = async (booking, user, { db, refundChoice } = {}) => {
   if (booking.booking_status === "cancelled") {
     return { refused: { status: 400, error: "Booking is already cancelled", code: "ALREADY_CANCELLED" } };
   }
@@ -410,65 +473,106 @@ const planCancellation = async (booking, user) => {
   if (booking.booking_status === "pending") {
     // PayPal may be capturing it right now; a capture that lands after the
     // release is refunded by the webhook (#50).
-    return { action: "release", refundRate: 0, refundMinor: 0, reason: "No payment has been completed for this booking." };
+    return { action: "release", refundRate: 0, refundMinor: 0, currency: "USD", reason: "No payment has been completed for this booking." };
   }
-  const by = ["host", "admin"].includes(user.role) ? "host" : "guest";
-  const paid = booking.payment_status === "paid";
+  const by = isHost(user) ? "host" : "guest";
+  const paid = ["paid", "partially_refunded"].includes(booking.payment_status);
+  const payment = paid ? await getPayingPayment(booking.id, db) : null;
+  const charge = chargeOf(booking, payment);
   const stay = {
     checkInDate: booking.check_in_date,
     checkOutDate: booking.check_out_date,
     today: todayInVillaTz(),
-    amountMinor: paid ? toMinorUnits(booking.total_amount, "USD") : 0,
+    amountMinor: paid ? charge.amountMinor : 0,
     // Kept with the booking (P3-6); null for bookings made before, whose
     // policies never keep it.
-    firstNightMinor: booking.first_night_amount == null ? null : toMinorUnits(booking.first_night_amount, "USD"),
+    firstNightMinor: charge.firstNightMinor,
     policy: readCancellationPolicy(booking.cancellation_policy, { legacy: true }),
+    currency: charge.currency,
   };
   const outcome = cancellationOutcome({ ...stay, by });
   if (!outcome.allowed) return { refused: { status: 409, error: outcome.reason, code: outcome.code } };
-  const { refundRate, refundMinor, firstNightKeptMinor, reason } = outcome;
-  const kept = firstNightKeptMinor === undefined ? {} : { firstNightKeptMinor };
-  if (!paid) return { action: "cancel", refundRate: 0, refundMinor: 0, reason: "Nothing was paid for this booking." };
-  const guestAsked = policyRefund(stay);
-  if (await hasSucceededPayment(booking.id)) {
-    if (by === "guest") {
-      return { refused: { status: 409, error: PAID_CANCEL_CONTACT_HOST, code: "CONTACT_HOST" }, policyRefund: guestAsked };
-    }
-    return { action: "paid_host", refundRate, refundMinor, ...kept, reason, policyRefund: guestAsked };
+  // A refund PayPal has not finished (one made in its dashboard) may still
+  // give back money or fail: what is owed is decided once it has (P3-2 review).
+  if (payment?.pending_refund_minor > 0) {
+    return {
+      refused: {
+        status: 409,
+        error: "PayPal is still processing a refund for this booking. Please try again once it has finished, or contact the host.",
+        code: "REFUND_IN_PROGRESS",
+      },
+    };
   }
-  return { action: "paid_legacy", refundRate, refundMinor, ...kept, reason, ...(by === "host" ? { policyRefund: guestAsked } : {}) };
+  if (!paid) {
+    const reason = booking.payment_status === "refunded" ? "The payment for this booking was refunded already." : "Nothing was paid for this booking.";
+    return { action: "cancel", refundRate: 0, refundMinor: 0, currency: "USD", reason };
+  }
+  const guestAsked = policyRefund(stay);
+  return {
+    action: payment ? "refund" : "paid_legacy",
+    ...netOf(by === "host" && refundChoice === "policy" ? guestAsked : outcome, charge),
+    currency: charge.currency,
+    payment,
+    ...(charge.refundedMinor > 0 ? { alreadyRefundedMinor: charge.refundedMinor } : {}),
+    ...(by === "host" ? { policyRefund: netOf(guestAsked, charge) } : {}),
+  };
 };
 
-const usdOf = (minor) => Number(formatMinorUnits(minor, "USD"));
+const amountOf = (minor, currency) => Number(formatMinorUnits(minor, currency));
 
 // The cancellation preview's body for a plan; also sent with a 409
-// REFUND_CHANGED. `refundIssued` is false: no refund is sent from here yet
-// (P3-2). `firstNightKept`: the first night's charge a tier kept (P3-6).
-const firstNightKeptOf = ({ firstNightKeptMinor }) =>
-  firstNightKeptMinor === undefined ? {} : { firstNightKept: usdOf(firstNightKeptMinor) };
+// REFUND_CHANGED. `refundIssued` is false: a preview sends nothing.
+// `firstNightKept`: the first night's charge a tier kept (P3-6).
+const firstNightKeptOf = ({ firstNightKeptMinor }, currency) =>
+  firstNightKeptMinor === undefined ? {} : { firstNightKept: amountOf(firstNightKeptMinor, currency) };
 const cancellationPreviewOf = (plan) => {
-  const guestAsked = plan.policyRefund
-    ? {
-        policyRefund: {
-          refundRate: plan.policyRefund.refundRate,
-          refundAmount: usdOf(plan.policyRefund.refundMinor),
-          ...firstNightKeptOf(plan.policyRefund),
-          reason: plan.policyRefund.reason,
-        },
-      }
-    : {};
-  if (plan.refused) return { canCancel: false, code: plan.refused.code, reason: plan.refused.error, ...guestAsked };
+  if (plan.refused) return { canCancel: false, code: plan.refused.code, reason: plan.refused.error };
+  const { currency } = plan;
   return {
     canCancel: true,
     refundRate: plan.refundRate,
-    refundAmount: usdOf(plan.refundMinor),
-    ...firstNightKeptOf(plan),
-    currency: "USD",
+    refundAmount: amountOf(plan.refundMinor, currency),
+    ...firstNightKeptOf(plan, currency),
+    ...(plan.alreadyRefundedMinor ? { alreadyRefunded: amountOf(plan.alreadyRefundedMinor, currency) } : {}),
+    currency,
     reason: plan.reason,
     refundIssued: false,
-    ...guestAsked,
+    ...(plan.policyRefund
+      ? {
+          policyRefund: {
+            refundRate: plan.policyRefund.refundRate,
+            refundAmount: amountOf(plan.policyRefund.refundMinor, currency),
+            ...firstNightKeptOf(plan.policyRefund, currency),
+            reason: plan.policyRefund.reason,
+          },
+        }
+      : {}),
   };
 };
+
+// What the guest is told about their money after a cancel (English, shown to
+// the guest; the host's screen shows its own words). Null when nothing is
+// owed. Only what is true: the host sees refunds that did not go through in
+// the dashboard's list (no email until P4-3), and nothing for a booking with
+// no payment row.
+const refundMessageOf = (plan, refund) => {
+  if (plan.refundMinor === 0) return null;
+  const amount = moneyText(plan.refundMinor, plan.currency);
+  if (!refund) {
+    return plan.action === "paid_legacy" ? `Your refund of ${amount} could not be sent online. Please contact the host about it.` : null;
+  }
+  if (refund.status === "succeeded") return `Your refund of ${amount} has been sent to the account you paid with. It may take a few days to show.`;
+  if (refund.status === "failed") return `Your refund of ${amount} could not be sent automatically. It is listed for the host, who will arrange it.`;
+  if (refund.provider_refund_id) return `Your refund of ${amount} is being processed by PayPal. It may take a few days to show.`;
+  return `Your refund of ${amount} is not confirmed yet. It is listed for the host, who will make sure it is sent.`;
+};
+
+const refundView = (refund) => ({
+  id: refund.id,
+  status: refund.status,
+  amount: amountOf(Number(refund.amount_minor), refund.currency),
+  currency: refund.currency,
+});
 
 // The booking a guest may see and cancel: their own, or any for the host.
 // Answers 400/404/403 itself and returns null then.
@@ -1817,66 +1921,192 @@ app.get("/api/bookings/:id/cancellation-preview", authenticate, async (req, res)
   }
 });
 
-// Cancels the booking as planCancellation says. `refundAmount` is what the
-// booking's policy gives back; `refundIssued` says whether this sent it, which
-// it does not yet (P3-2): a PayPal-paid booking is refunded by the host in
-// PayPal (#45). A client that sends the `expectedRefundAmount` it showed gets
-// a 409 REFUND_CHANGED with the new preview, and nothing cancelled, when the
-// refund is no longer that (the day turned over in Bali, or the booking
-// changed).
+// Cancels the booking as planCancellation says, and refunds what it gives
+// back (PLAN P3-2):
+//   1. the plan is made as the preview makes it, and the cancel goes ahead
+//      only for the refund the client showed (`expectedRefundAmount`, else a
+//      409 REFUND_CHANGED with the new preview);
+//   2. in one transaction under the booking's row lock it is planned again,
+//      and if anything changed meanwhile (another cancel, a payment, a refund
+//      made in PayPal) nothing is done: 409, or 400 when it is cancelled;
+//      otherwise the booking is cancelled and the refund queued, pending;
+//   3. after commit the refund is sent (issueRefund), and recorded succeeded
+//      only when PayPal says it is done.
+// Two cancels of one booking therefore make one refund, sent once (#27). A
+// refund that failed or got no answer stays for the host's retry; one through
+// a provider the server has no adapter for is recorded failed for the host
+// and never sent elsewhere. The host's `refund` choice: see cancelRequestSchema.
 app.post("/api/bookings/:id/cancel", authenticate, async (req, res) => {
   const input = validInput(res, cancelRequestSchema, req.body ?? {});
   if (!input) return;
   try {
     const booking = await cancellableBookingFor(req, res);
     if (!booking) return;
-    const plan = await planCancellation(booking, req.user);
-    if (plan.refused) {
-      const { status, error, code } = plan.refused;
+    if (input.refund !== undefined && !isHost(req.user)) {
+      return res.status(400).json({ error: "Only the host chooses the refund" });
+    }
+    const options = { refundChoice: input.refund };
+    const shown = await planCancellation(booking, req.user, options);
+    if (shown.refused) {
+      const { status, error, code } = shown.refused;
       return res.status(status).json({ error, ...(code ? { code } : {}) });
     }
-    if (input.expectedRefundAmount !== undefined && toMinorUnits(input.expectedRefundAmount, "USD") !== plan.refundMinor) {
+    if (input.expectedRefundAmount !== undefined && toMinorUnits(input.expectedRefundAmount, shown.currency) !== shown.refundMinor) {
       return res.status(409).json({
         error: "The refund for this cancellation has changed. Please check it and try again.",
         code: "REFUND_CHANGED",
-        preview: cancellationPreviewOf(plan),
+        preview: cancellationPreviewOf(shown),
       });
     }
 
-    if (plan.action === "release") {
-      if (!(await cancelPendingBooking(booking.id))) {
-        // It stopped being pending meanwhile (a payment confirmed it).
-        return res.status(409).json({ error: "This booking has just changed. Please reload it and try again." });
-      }
-    } else {
-      // Only a booking still confirmed is cancelled: a second cancel of it
-      // racing this one gets the 409.
-      if (!(await cancelBookingForHost(booking.id))) {
-        return res.status(409).json({ error: "This booking has just changed. Please reload it and try again." });
-      }
-      if (plan.action === "paid_legacy") {
-        // No payment provider took this money, so none is refunded; recording
-        // "refunded" anyway is defect #8, fixed by P3-2.
-        await markBookingRefunded(booking.id);
-      }
-      if (plan.action === "paid_host") {
-        console.warn(
-          `[payments] booking ${booking.id} was cancelled by the host; refund ${formatMinorUnits(plan.refundMinor, "USD")} USD in PayPal`,
-        );
-      }
+    const done = await withTransaction(async (client) => {
+      const locked = await lockBookingRow(client, booking.id);
+      const plan = await planCancellation(locked, req.user, { ...options, db: client });
+      if (plan.refused) return { refused: plan.refused };
+      if (plan.action !== shown.action || plan.refundMinor !== shown.refundMinor || plan.currency !== shown.currency) return { changed: true };
+      const cancelled = plan.action === "release" ? await cancelPendingBooking(booking.id, client) : await cancelBookingForHost(booking.id, client);
+      if (!cancelled) return { changed: true };
+      if (plan.action !== "refund" || plan.refundMinor === 0) return { plan, refundId: null };
+      const { payment } = plan;
+      const refundable = REFUNDABLE_PROVIDERS.includes(payment.provider);
+      const refundId = await queueCancellationRefund(client, {
+        bookingId: booking.id,
+        paymentId: payment.id,
+        provider: payment.provider,
+        amountMinor: plan.refundMinor,
+        currency: plan.currency,
+        ...(refundable ? {} : { status: "failed", error: `The server cannot refund ${payment.provider} payments: refund it in ${payment.provider}` }),
+      });
+      return { plan, refundId };
+    });
+    if (done.refused) {
+      const { status, error, code } = done.refused;
+      return res.status(status).json({ error, ...(code ? { code } : {}) });
+    }
+    if (done.changed) {
+      return res.status(409).json({ error: "This booking has just changed. Please reload it and try again." });
     }
 
-    const updated = await getBookingById(booking.id);
+    const { plan, refundId } = done;
+    if (refundId && paymentAdapter) await sendRefunds(paymentAdapter, [refundId]);
+    const refund = refundId ? await getRefundById(refundId) : null;
+    if (refund && refund.status !== "succeeded") {
+      console.warn(`[payments] booking ${booking.id} was cancelled; refund ${refund.id} is ${refund.status}: the host should check it`);
+    }
+    if (plan.action === "paid_legacy" && plan.refundMinor > 0) {
+      console.warn(`[payments] booking ${booking.id} was cancelled with no payment row; the host refunds ${moneyText(plan.refundMinor, plan.currency)}`);
+    }
     res.json({
-      booking: updated,
-      refundAmount: usdOf(plan.refundMinor),
+      booking: await getBookingById(booking.id),
+      refundAmount: amountOf(plan.refundMinor, plan.currency),
       refundRate: plan.refundRate,
+      currency: plan.currency,
       reason: plan.reason,
-      refundIssued: false,
+      refundIssued: refund?.status === "succeeded",
+      refund: refund ? refundView(refund) : null,
+      refundMessage: refundMessageOf(plan, refund),
     });
   } catch (error) {
+    // 503 when the booking stayed locked too long (a slow capture): nothing changed.
+    if (error.status) return res.status(error.status).json({ error: error.message });
     console.error("Failed to cancel booking:", error);
     res.status(500).json({ error: "Failed to cancel booking" });
+  }
+});
+
+// What needs the host (PLAN P3-2, #46): refunds still pending or failed, with
+// whether the retry below can send them, and payment events filed for a
+// person in the last 90 days. Booking numbers only, no guest details.
+app.get("/api/payments/attention", authenticate, requireRole("host", "admin"), async (req, res) => {
+  try {
+    const { refunds, events } = await getPaymentAttention();
+    res.json({
+      refunds: refunds.map((refund) => ({
+        id: refund.id,
+        bookingId: refund.booking_id,
+        bookingNumber: refund.booking_number,
+        villaId: refund.villa_id,
+        kind: refund.kind,
+        provider: refund.provider,
+        // What a retry sends: a failed refund less what was refunded at
+        // PayPal since (retryRefund).
+        amount: amountOf(Number(refund.still_owed_minor), refund.currency),
+        currency: refund.currency,
+        status: refund.status,
+        attempt: refund.attempt,
+        providerRefundId: refund.provider_refund_id,
+        lastError: refund.last_error,
+        // PayPal is still processing a refund of this payment made in its
+        // dashboard: a retry waits for it (it may yet fail).
+        externalPending: refund.status === "failed" && Number(refund.external_pending_minor) > 0,
+        // PayPal is still processing one it has: its webhook finishes it.
+        canRetry:
+          paymentAdapter?.provider === refund.provider &&
+          !(refund.status === "pending" && refund.provider_refund_id) &&
+          !(refund.status === "failed" && Number(refund.external_pending_minor) > 0),
+        createdAt: refund.created_at,
+        updatedAt: refund.updated_at,
+      })),
+      events: events.map((event) => ({
+        id: event.id,
+        type: event.event_type,
+        outcome: event.outcome,
+        bookingId: event.booking_id,
+        bookingNumber: event.booking_number,
+        receivedAt: event.received_at,
+      })),
+    });
+  } catch (error) {
+    console.error("Failed to list payments needing attention:", error);
+    res.status(500).json({ error: "Failed to list payments needing attention" });
+  }
+});
+
+const REFUND_RETRY_REFUSED = {
+  already_refunded: "This refund has already gone through.",
+  external: "This refund was made in PayPal, not by this site.",
+  processing: "PayPal is still processing this refund. It finishes on its own.",
+  external_pending:
+    "PayPal is still processing a refund of this payment made in PayPal. Try again once it has finished, so the right amount is sent.",
+  refunded_elsewhere: "This refund has since been made in PayPal, so nothing is left to send.",
+};
+
+// The host sends a refund again (PLAN P3-2): one that failed, with a new
+// request id, for what is still owed; or one that got no answer, with the
+// same (retryRefund). `expectedAmount`: the amount the host was shown; if it
+// is no longer that, nothing is sent (409 AMOUNT_CHANGED with the new one).
+app.post("/api/refunds/:id/retry", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const refundId = /^\d{1,15}$/.test(req.params.id) ? Number(req.params.id) : 0;
+  if (!refundId) return res.status(400).json({ error: "Invalid refund id" });
+  const input = validInput(res, refundRetrySchema, req.body ?? {});
+  if (!input) return;
+  try {
+    const current = input.expectedAmount === undefined ? null : await getRefundById(refundId);
+    const expectedAmountMinor = current ? toMinorUnits(input.expectedAmount, current.currency) : undefined;
+    const result = await retryRefund(paymentAdapter, refundId, { expectedAmountMinor });
+    if (result.outcome === "not_found") return res.status(404).json({ error: "Refund not found" });
+    if (result.outcome === "no_adapter") {
+      const { provider } = result.refund;
+      const error = paymentAdapter
+        ? `Refunds of ${provider} payments cannot be sent from this site. Refund it in ${provider}.`
+        : "Online payments are off, so the refund cannot be sent now. It is sent when the server starts with PayPal.";
+      return res.status(409).json({ error, code: "NO_ADAPTER" });
+    }
+    if (result.outcome === "amount_changed") {
+      return res.status(409).json({
+        error: "What is left to refund has changed. Please check it and try again.",
+        code: "AMOUNT_CHANGED",
+        amount: amountOf(result.amountMinor, result.refund.currency),
+      });
+    }
+    if (result.outcome !== "sent") {
+      return res.status(409).json({ error: REFUND_RETRY_REFUSED[result.outcome], code: result.outcome.toUpperCase() });
+    }
+    res.json({ refund: refundView(result.refund) });
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error("Failed to retry a refund:", error);
+    res.status(500).json({ error: "Failed to retry the refund" });
   }
 });
 

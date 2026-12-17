@@ -3,7 +3,7 @@
 발리에서 실제 운영 중인 빌라의 직접 예약 사이트. 게스트의 돈과 숙박 일정이 걸려 있으므로 **중복 예약 0건, 청구·환불 금액 정확**이 다른 모든 것보다 우선한다.
 
 - 프론트: React 19 + Vite ([src/](src/)), 상태는 [src/context/AppContext.jsx](src/context/AppContext.jsx)
-- API: Express 단일 파일 [server.js](server.js), 쿼리는 [db.js](db.js), PostgreSQL(Neon). 결제는 **PayPal을 먼저 붙이고(PLAN P3-3) Xendit을 나중에 추가**한다(P3-5). Stripe는 쓰지 않기로 해 코드를 제거했다(P0-5). P3-3(2026-12-11)부터 PayPal 결제로 예약이 확정된다. 결제된 예약의 취소 환불은 P3-2 전까지 막혀 있다
+- API: Express 단일 파일 [server.js](server.js), 쿼리는 [db.js](db.js), PostgreSQL(Neon). 결제는 **PayPal을 먼저 붙이고(PLAN P3-3) Xendit을 나중에 추가**한다(P3-5). Stripe는 쓰지 않기로 해 코드를 제거했다(P0-5). P3-3(2026-12-11)부터 PayPal 결제로 예약이 확정되고, P3-2(2026-12-18)부터 결제된 예약을 취소하면 PayPal로 환불한다
 - 작업 목록과 현재 결함: **[docs/PLAN.md](docs/PLAN.md)** ← 먼저 읽는다
 
 ## 작업 루프

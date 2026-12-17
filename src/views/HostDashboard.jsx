@@ -1,7 +1,9 @@
 import React, { useContext, useState } from "react";
+import { createPortal } from "react-dom";
 import { AppContext } from "../context/AppContextStore";
 import AdminContent from "./AdminContent";
 import ChannelCalendars, { ChannelConflictBanner } from "../components/ChannelCalendars";
+import PaymentAttention from "../components/PaymentAttention";
 import {
   TrendingUp,
   DollarSign,
@@ -28,37 +30,70 @@ export default function HostDashboard() {
     apiRequest,
   } = useContext(AppContext);
 
-  // Before cancelling, the refund (P3-1): for a paid booking, everything if the
-  // host cancels, but only what the booking's policy gives if the guest asked
-  // (P3-1 review). Nothing is refunded from this site yet, so the host refunds
-  // in PayPal (#45, until P3-2). The cancel goes ahead only for the amount shown.
-  const confirmHostCancel = async (booking) => {
+  // Cancelling a booking (P3-1, P3-2): the refund is shown first, and the
+  // cancel goes ahead only for the amount shown. For a paid booking the host
+  // chooses: everything back (the host's own reason), or what the booking's
+  // policy gives a guest who asked the host to cancel (D3). The site sends the
+  // refund to PayPal right away; one it could not send stays in
+  // PaymentAttention for a retry.
+  const [hostCancel, setHostCancel] = useState(null); // { booking, preview, changed }
+  const [cancelNotice, setCancelNotice] = useState(null); // { kind: "ok" | "error", text }
+  const [attentionReload, setAttentionReload] = useState(0);
+
+  const cancellationPreview = async (booking) => {
     const preview = await apiRequest(`/api/bookings/${booking.id}/cancellation-preview`);
-    if (!preview.ok || !preview.data.canCancel) {
-      window.alert(`취소할 수 없습니다: ${preview.data.reason || preview.data.error || "예약을 확인하지 못했습니다."}`);
+    if (preview.ok && preview.data.canCancel) return preview.data;
+    setCancelNotice({ kind: "error", text: `취소할 수 없습니다: ${preview.data.reason || preview.data.error || "예약을 확인하지 못했습니다."}` });
+    return null;
+  };
+
+  const confirmHostCancel = async (booking) => {
+    setCancelNotice(null);
+    const preview = await cancellationPreview(booking);
+    if (preview) setHostCancel({ booking, preview });
+  };
+
+  // What happened to the money, for the host.
+  const cancelledNotice = (booking, done) => {
+    const name = `예약 ${booking.bookingNumber}을(를) 취소했습니다.`;
+    const amount = formatUsd(done.refundAmount);
+    if (!done.refund) {
+      return done.refundAmount > 0
+        ? { kind: "error", text: `${name} 결제 기록이 없는 예약이라 이 사이트에서 환불을 보내지 않았습니다. ${amount}을(를) 직접 환불해 주세요.` }
+        : { kind: "ok", text: `${name} 돌려줄 금액은 없습니다.` };
+    }
+    if (done.refund.status === "succeeded") return { kind: "ok", text: `${name} PayPal로 ${amount} 환불을 보냈습니다.` };
+    if (done.refund.status === "failed") {
+      return { kind: "error", text: `${name} 그러나 환불 ${amount}을(를) 보내지 못했습니다. '끝나지 않은 환불'에서 다시 보내거나 결제사에서 직접 환불해 주세요.` };
+    }
+    return { kind: "error", text: `${name} 환불 ${amount}은(는) 아직 끝나지 않았습니다. '끝나지 않은 환불'에서 확인해 주세요.` };
+  };
+
+  const doHostCancel = async (choice) => {
+    const { booking, preview } = hostCancel;
+    const amount = choice === "policy" ? preview.policyRefund.refundAmount : preview.refundAmount;
+    setHostCancel(null);
+    const done = await cancelBooking(booking.id, amount, preview.policyRefund ? choice : undefined);
+    if (!done.ok) {
+      if (done.code === "REFUND_CHANGED") {
+        const fresh = await cancellationPreview(booking);
+        if (fresh) setHostCancel({ booking, preview: fresh, changed: true });
+        return;
+      }
+      setCancelNotice({ kind: "error", text: `취소하지 못했습니다: ${done.error}` });
       return;
     }
-    const { refundAmount, policyRefund } = preview.data;
-    // "100%", or "첫날 요금 $X 제외" / "첫날 요금 $X 제외 후 50%" when the
-    // booking's policy keeps the first night (P3-6).
-    const policyBasis = (refund) => {
-      const percent = `${Math.round(refund.refundRate * 100)}%`;
-      if (refund.firstNightKept === undefined) return percent;
-      const kept = `첫날 요금 ${formatUsd(refund.firstNightKept)} 제외`;
-      return refund.refundRate === 1 ? kept : `${kept} 후 ${percent}`;
-    };
-    const policyText = !policyRefund
-      ? ""
-      : policyRefund.refundAmount > 0
-        ? `- 게스트가 취소를 요청했다면: 예약 당시 취소 정책에 따라 ${formatUsd(policyRefund.refundAmount)}(${policyBasis(policyRefund)})\n`
-        : "- 게스트가 취소를 요청했다면: 예약 당시 취소 정책상 환불 없음\n";
-    const refundText =
-      refundAmount > 0
-        ? `돌려줄 금액:\n${policyText}- 호스트 사정으로 취소한다면: 전액 ${formatUsd(refundAmount)}\n\n이 사이트는 아직 환불을 보내지 않으니 PayPal에서 직접 환불해 주세요.`
-        : "결제된 금액이 없어 환불할 것이 없습니다.";
-    if (!window.confirm(`예약 ${booking.bookingNumber}을(를) 취소할까요?\n\n${refundText}`)) return;
-    const done = await cancelBooking(booking.id, refundAmount);
-    if (!done.ok) window.alert(`취소하지 못했습니다: ${done.error}`);
+    setCancelNotice(cancelledNotice(booking, done));
+    setAttentionReload((n) => n + 1);
+  };
+
+  // "100%", or "첫날 요금 $X 제외" / "첫날 요금 $X 제외 후 50%" when the
+  // booking's policy keeps the first night (P3-6).
+  const policyBasis = (refund) => {
+    const percent = `${Math.round(refund.refundRate * 100)}%`;
+    if (refund.firstNightKept === undefined) return percent;
+    const kept = `첫날 요금 ${formatUsd(refund.firstNightKept)} 제외`;
+    return refund.refundRate === 1 ? kept : `${kept} 후 ${percent}`;
   };
 
   const [activeTab, setActiveTab] = useState("dashboard");
@@ -246,6 +281,23 @@ export default function HostDashboard() {
       ) : (
         <>
           <ChannelConflictBanner villaNames={villaNames} />
+          {cancelNotice && (
+            <div
+              role="status"
+              style={{
+                padding: "12px 14px",
+                borderRadius: "12px",
+                fontSize: "13px",
+                marginBottom: "12px",
+                ...(cancelNotice.kind === "ok"
+                  ? { backgroundColor: "rgba(19, 46, 39, 0.08)", color: "var(--primary)", border: "1px solid rgba(19, 46, 39, 0.15)" }
+                  : { backgroundColor: "rgba(231, 111, 81, 0.12)", color: "var(--accent)", border: "1px solid rgba(231, 111, 81, 0.25)" }),
+              }}
+            >
+              {cancelNotice.text}
+            </div>
+          )}
+          <PaymentAttention reloadKey={attentionReload} />
 
           {/* Analytics Grid */}
           <div
@@ -848,6 +900,95 @@ export default function HostDashboard() {
 
           <ChannelCalendars villaId={activeVillaTab} villaName={villaNames[activeVillaTab] || activeVillaTab} />
         </>
+      )}
+
+      {/* The host's cancel. On document.body: the page's fade-in animation
+          would otherwise hold position: fixed inside the page. */}
+      {hostCancel && createPortal(
+        <div
+          style={{
+            position: "fixed",
+            top: 0,
+            left: 0,
+            width: "100%",
+            height: "100%",
+            backgroundColor: "rgba(19, 46, 39, 0.4)",
+            backdropFilter: "blur(4px)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            zIndex: 1100,
+            padding: "20px",
+          }}
+        >
+          <div className="card" role="dialog" aria-modal="true" style={{ width: "100%", maxWidth: "460px", padding: "28px" }}>
+            <h4 style={{ fontSize: "19px", color: "var(--primary)", marginBottom: "12px" }}>
+              예약 {hostCancel.booking.bookingNumber} 취소
+            </h4>
+            <div style={{ color: "var(--gray-700)", fontSize: "14px", lineHeight: 1.6, marginBottom: "20px" }}>
+              {hostCancel.changed && (
+                <p style={{ marginBottom: "8px", color: "var(--accent)", fontWeight: 600 }}>
+                  그사이 환불액이 바뀌었습니다. 다시 확인해 주세요.
+                </p>
+              )}
+              {hostCancel.preview.alreadyRefunded > 0 && (
+                <p style={{ marginBottom: "8px" }}>
+                  이 결제에서 이미 {formatUsd(hostCancel.preview.alreadyRefunded)}이(가) 따로 환불되어, 아래 금액은 그만큼 뺀 것입니다.
+                </p>
+              )}
+              {hostCancel.preview.policyRefund ? (
+                <>
+                  <p>
+                    돌려줄 금액을 골라 주세요. PayPal로 결제된 예약은 고른 금액을 바로 PayPal로 환불합니다. 결제 기록이 없거나 다른
+                    결제사로 결제된 예약은 보내지 않으니 직접 환불해 주세요(취소 뒤 안내).
+                  </p>
+                  <ul style={{ margin: "8px 0 0", paddingLeft: "20px" }}>
+                    <li>
+                      게스트가 취소를 요청했다면: 예약 당시 취소 정책대로{" "}
+                      {hostCancel.preview.policyRefund.refundAmount > 0 ? (
+                        <strong>
+                          {formatUsd(hostCancel.preview.policyRefund.refundAmount)}({policyBasis(hostCancel.preview.policyRefund)})
+                        </strong>
+                      ) : (
+                        <strong>환불 없음</strong>
+                      )}
+                    </li>
+                    <li>
+                      호스트 사정으로 취소한다면: 전액 <strong>{formatUsd(hostCancel.preview.refundAmount)}</strong>
+                    </li>
+                  </ul>
+                </>
+              ) : (
+                <p>결제된 금액이 없어 환불할 것이 없습니다.</p>
+              )}
+              <p style={{ marginTop: "8px", color: "var(--gray-500)" }}>취소하면 되돌릴 수 없습니다.</p>
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+              {hostCancel.preview.policyRefund ? (
+                <>
+                  {hostCancel.preview.policyRefund.refundAmount !== hostCancel.preview.refundAmount && (
+                    <button className="btn btn-danger" onClick={() => doHostCancel("policy")}>
+                      {hostCancel.preview.policyRefund.refundAmount > 0
+                        ? `정책대로 ${formatUsd(hostCancel.preview.policyRefund.refundAmount)} 환불하고 취소`
+                        : "정책대로 환불 없이 취소"}
+                    </button>
+                  )}
+                  <button className="btn btn-danger" onClick={() => doHostCancel("full")}>
+                    전액 {formatUsd(hostCancel.preview.refundAmount)} 환불하고 취소
+                  </button>
+                </>
+              ) : (
+                <button className="btn btn-danger" onClick={() => doHostCancel("full")}>
+                  예약 취소
+                </button>
+              )}
+              <button className="btn btn-secondary" onClick={() => setHostCancel(null)}>
+                닫기
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body,
       )}
     </div>
   );

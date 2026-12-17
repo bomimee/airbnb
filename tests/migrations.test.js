@@ -1220,6 +1220,105 @@ test("016: a booking whose policy keeps the first night must keep its charge; a 
   });
 });
 
+test("017: payment_status may be partially_refunded; refunds get a kind check, retry attempts and one cancellation refund per booking; no value changes", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("016"), ...quiet });
+    const guestId = (await pool.query(`INSERT INTO users (email, name, role) VALUES ('g@example.test', 'G', 'guest') RETURNING id`)).rows[0].id;
+    await pool.query("INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('v', 'V', 180, 4)");
+    const booking = async (number, night, paymentStatus) =>
+      (
+        await pool.query(
+          `INSERT INTO bookings (booking_number, villa_id, guest_id, check_in_date, check_out_date, nights,
+             price_per_night, total_amount, payment_status, booking_status)
+           VALUES ($1, 'v', $2, '2031-07-01'::date + $3::int, '2031-07-03'::date + $3::int, 2, 180, 453.20, $4, 'cancelled')
+           RETURNING id`,
+          [number, guestId, night, paymentStatus],
+        )
+      ).rows[0].id;
+    const paid = await booking("BK-1", 0, "refunded");
+    const paymentId = (
+      await pool.query(
+        `INSERT INTO payments (booking_id, provider, provider_reference, provider_capture_id, amount, amount_minor, currency, status)
+         VALUES ($1, 'paypal', 'ORDER-1', 'CAPTURE-1', 453.20, 45320, 'USD', 'refunded') RETURNING id`,
+        [paid],
+      )
+    ).rows[0].id;
+    await pool.query(
+      `INSERT INTO refunds (booking_id, payment_id, provider, kind, amount_minor, currency, status, provider_refund_id)
+       VALUES ($1, $2, 'paypal', 'unconfirmed_payment', 45320, 'USD', 'succeeded', 'REFUND-1')`,
+      [paid, paymentId],
+    );
+    const before = await snapshot(pool);
+
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("017"), ...quiet })).applied, ["017_cancellation_refunds.sql"]);
+    const after = await snapshot(pool);
+    for (const table of Object.keys(before)) {
+      assert.deepEqual(sameColumnsAs(after[table], before[table]), before[table], `${table}: no earlier value changes`);
+    }
+    assert.deepEqual(after.refunds.map((row) => row.attempt), [0]);
+
+    // One payment_status check, which knows partially_refunded.
+    const checks = await pool.query(
+      `SELECT conname FROM pg_constraint
+        WHERE conrelid = 'bookings'::regclass AND contype = 'c' AND pg_get_constraintdef(oid) LIKE '%payment_status%'`,
+    );
+    assert.equal(checks.rowCount, 1);
+    await pool.query("UPDATE bookings SET payment_status = 'partially_refunded' WHERE id = $1", [paid]);
+    await assert.rejects(pool.query("UPDATE bookings SET payment_status = 'half' WHERE id = $1", [paid]), (error) => error.code === "23514");
+
+    const refund = (kind, bookingId = paid) =>
+      pool.query(
+        "INSERT INTO refunds (booking_id, payment_id, provider, kind, amount_minor, currency) VALUES ($1, $2, 'paypal', $3, 100, 'USD')",
+        [bookingId, paymentId, kind],
+      );
+    await refund("cancellation");
+    await assert.rejects(refund("cancellation"), (error) => error.code === "23505", "one cancellation refund per booking");
+    await refund("external");
+    await refund("external");
+    await assert.rejects(refund("goodwill"), (error) => error.code === "23514", "a kind the code does not know");
+    await assert.rejects(pool.query("UPDATE refunds SET attempt = -1"), (error) => error.code === "23514");
+  });
+});
+
+test("018: refunds remember what a retry took off for refunds made at the provider, 0 for existing rows; no value changes", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("017"), ...quiet });
+    const guestId = (await pool.query(`INSERT INTO users (email, name, role) VALUES ('g@example.test', 'G', 'guest') RETURNING id`)).rows[0].id;
+    await pool.query("INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('v', 'V', 180, 4)");
+    const bookingId = (
+      await pool.query(
+        `INSERT INTO bookings (booking_number, villa_id, guest_id, check_in_date, check_out_date, nights,
+           price_per_night, total_amount, payment_status, booking_status)
+         VALUES ('BK-1', 'v', $1, '2031-07-01', '2031-07-03', 2, 180, 453.20, 'paid', 'cancelled')
+         RETURNING id`,
+        [guestId],
+      )
+    ).rows[0].id;
+    const paymentId = (
+      await pool.query(
+        `INSERT INTO payments (booking_id, provider, provider_reference, provider_capture_id, amount, amount_minor, currency, status)
+         VALUES ($1, 'paypal', 'ORDER-1', 'CAPTURE-1', 453.20, 45320, 'USD', 'succeeded') RETURNING id`,
+        [bookingId],
+      )
+    ).rows[0].id;
+    await pool.query(
+      `INSERT INTO refunds (booking_id, payment_id, provider, kind, amount_minor, currency, status, attempt)
+       VALUES ($1, $2, 'paypal', 'cancellation', 22660, 'USD', 'failed', 1)`,
+      [bookingId, paymentId],
+    );
+    const before = await snapshot(pool);
+
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("018"), ...quiet })).applied, ["018_refund_deducted_external.sql"]);
+    const after = await snapshot(pool);
+    for (const table of Object.keys(before)) {
+      assert.deepEqual(sameColumnsAs(after[table], before[table]), before[table], `${table}: no earlier value changes`);
+    }
+    assert.deepEqual(after.refunds.map((row) => Number(row.deducted_external_minor)), [0]);
+    await assert.rejects(pool.query("UPDATE refunds SET deducted_external_minor = -1"), (error) => error.code === "23514");
+    await assert.rejects(pool.query("UPDATE refunds SET deducted_external_minor = NULL"), (error) => error.code === "23502");
+  });
+});
+
 // Checksums of migrations that may already be applied somewhere. Editing one of
 // these files (even a comment) makes the production server refuse to boot, so it
 // must fail here, before deploying. Add each new file; change an existing value
@@ -1241,6 +1340,8 @@ const PINNED_CHECKSUMS = {
   "014_cancellation_policy.sql": "d3dea9da47c778c189d3fb34d1cceaf7a3b96f4f8f8744cd1cec19fde149da78",
   "015_first_night_cancellation.sql": "bc412b38c7ce59e8e7987801a0bbecb3aef5dd2e0eeda31b80dd9a7b833b3c71",
   "016_first_night_known.sql": "3af050d6c0e14a20471f198837890fe525b3dc61a6933bcbe22dcb383b752d73",
+  "017_cancellation_refunds.sql": "2518f94dd44b72de2438e1c2a4ccbb10dcced6b94e474e25360650a1fac6d36e",
+  "018_refund_deducted_external.sql": "b745c71a2f91d622365d26c430727bee3b41da2d426e78c99459e0f5ef635a74",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {

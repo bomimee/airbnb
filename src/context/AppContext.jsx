@@ -909,9 +909,11 @@ export const AppProvider = ({ children }) => {
 
   // Cancels for the refund the cancellation preview showed, `expectedRefundAmount`
   // (P3-1): if the refund has changed since, nothing is cancelled and the new
-  // preview comes back. Returns { ok: true, refundAmount, refundIssued } or
+  // preview comes back. `refundChoice`: the host's "full" or "policy" (P3-2).
+  // Returns { ok: true, refundAmount, refundIssued, refund, refundMessage }
+  // (the refund sent, and what to tell the guest about it) or
   // { ok: false, error, code, preview } with the server's reason.
-  const cancelBooking = async (bookingId, expectedRefundAmount) => {
+  const cancelBooking = async (bookingId, expectedRefundAmount, refundChoice) => {
     if (!authToken || !currentUser) return { ok: false, error: "Please sign in again." };
 
     try {
@@ -923,7 +925,10 @@ export const AppProvider = ({ children }) => {
             Authorization: `Bearer ${authToken}`,
             "Content-Type": "application/json",
           },
-          body: JSON.stringify(expectedRefundAmount === undefined ? {} : { expectedRefundAmount }),
+          body: JSON.stringify({
+            ...(expectedRefundAmount === undefined ? {} : { expectedRefundAmount }),
+            ...(refundChoice === undefined ? {} : { refund: refundChoice }),
+          }),
         },
       );
       const payload = await response.json();
@@ -945,8 +950,14 @@ export const AppProvider = ({ children }) => {
       });
       setBookings(updatedBookings);
       await fetchBookings(currentUser, authToken, currentUser.email);
-      // What the booking's policy gives back, and whether it was sent (P3-1).
-      return { ok: true, refundAmount: payload.refundAmount, refundIssued: payload.refundIssued };
+      // What the booking's policy gives back (P3-1), and how sending it went (P3-2).
+      return {
+        ok: true,
+        refundAmount: payload.refundAmount,
+        refundIssued: payload.refundIssued,
+        refund: payload.refund ?? null,
+        refundMessage: payload.refundMessage ?? null,
+      };
     } catch (error) {
       console.error("Failed to cancel booking:", error);
       return { ok: false, error: "The booking could not be cancelled. Please try again." };

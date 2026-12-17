@@ -81,8 +81,7 @@ export default function GuestDashboard() {
 
   // Cancels for the refund shown. If it has changed meanwhile (the day turned
   // over in Bali), the new one is shown to confirm again (P3-1). Otherwise
-  // shows what the server answered: a paid booking may have to be cancelled
-  // by the host (P3-3).
+  // shows what the server answered, with what happened to the refund (P3-2).
   const confirmCancel = async () => {
     const current = cancelling;
     setCancelling(null);
@@ -93,11 +92,11 @@ export default function GuestDashboard() {
     }
     const message = !result?.ok
       ? result?.error || "The booking could not be cancelled."
-      : result.refundAmount > 0
-        ? `Your reservation has been cancelled. Refund due: ${formatUsd(result.refundAmount)}.`
+      : result.refundMessage
+        ? `Your reservation has been cancelled. ${result.refundMessage}`
         : "Your reservation has been successfully cancelled.";
     setSuccessMsg(message);
-    setTimeout(() => setSuccessMsg(""), result?.ok ? 6000 : 8000);
+    setTimeout(() => setSuccessMsg(""), result?.ok ? 10000 : 8000);
   };
 
   return (
@@ -537,23 +536,7 @@ export default function GuestDashboard() {
                   </p>
                 </>
               ) : (
-                <>
-                  <p>{cancelling.preview.reason}</p>
-                  {/* A paid booking the host cancels for now (#45): what the
-                      booking's policy gives back if the guest asks today. */}
-                  {cancelling.preview.policyRefund && (
-                    <p style={{ marginTop: "8px", color: "var(--primary)" }}>
-                      {cancelling.preview.policyRefund.refundAmount > 0 ? (
-                        <>
-                          If cancelled today, your booking&apos;s cancellation policy refunds{" "}
-                          <strong>{formatUsd(cancelling.preview.policyRefund.refundAmount)}</strong>.
-                        </>
-                      ) : (
-                        "If cancelled today, your booking's cancellation policy gives no refund."
-                      )}
-                    </p>
-                  )}
-                </>
+                <p>{cancelling.preview.reason}</p>
               )}
             </div>
             <div className="flex gap-2" style={{ width: "100%" }}>

@@ -885,10 +885,38 @@ export const hasCaptureInProgress = async (bookingId, exceptPaymentId = null, db
   return result.rowCount > 0;
 };
 
-// Whether money was taken for the booking through a payment provider.
-export const hasSucceededPayment = async (bookingId) => {
-  const result = await pool.query("SELECT 1 FROM payments WHERE booking_id = $1 AND status = 'succeeded' LIMIT 1", [bookingId]);
-  return result.rowCount > 0;
+// The payment that paid the booking (PLAN P3-2): taken through a payment
+// provider and not given back in full for confirming nothing (an
+// unconfirmed_payment refund). With `refunded_minor`: what its refunds gave
+// back (succeeded, of any kind), and `pending_refund_minor`: what refunds
+// PayPal has not finished may still give back. Null when the booking was
+// marked paid without one (seeded or old rows).
+export const getPayingPayment = async (bookingId, db = pool) => {
+  const result = await db.query(
+    `SELECT p.*,
+            (SELECT COALESCE(SUM(r.amount_minor), 0) FROM refunds r
+              WHERE r.payment_id = p.id AND r.status = 'succeeded')::bigint AS refunded_minor,
+            (SELECT COALESCE(SUM(r.amount_minor), 0) FROM refunds r
+              WHERE r.payment_id = p.id AND r.status = 'pending')::bigint AS pending_refund_minor
+       FROM payments p
+      WHERE p.booking_id = $1 AND p.status IN ('succeeded', 'refunded')
+        AND NOT EXISTS (SELECT 1 FROM refunds r WHERE r.payment_id = p.id AND r.kind = 'unconfirmed_payment')
+      ORDER BY p.id
+      LIMIT 1`,
+    [bookingId],
+  );
+  const payment = result.rows[0];
+  return payment
+    ? { ...payment, refunded_minor: Number(payment.refunded_minor), pending_refund_minor: Number(payment.pending_refund_minor) }
+    : null;
+};
+
+// The booking row, locked for the caller's transaction: a cancel decides and
+// writes under it, so two cancels of one booking, or a cancel and a capture
+// (withBookingLocked locks the row too), take turns.
+export const lockBookingRow = async (client, bookingId) => {
+  const result = await client.query("SELECT * FROM bookings WHERE id = $1 FOR UPDATE", [bookingId]);
+  return result.rows[0] || null;
 };
 
 // The next capture of a payment uses a new PayPal-Request-Id after PayPal gave
@@ -1057,9 +1085,120 @@ export const findRefundByProviderId = async (client, provider, providerRefundId)
   return result.rows[0] || null;
 };
 
+// The refund a cancellation gives back (PLAN P3-2), queued in the cancel's
+// transaction. One per booking (unique index, 017). `status` is "failed" when
+// no adapter can send it (a provider the server does not refund through), with
+// the reason in `error`.
+export const queueCancellationRefund = async (client, { bookingId, paymentId, provider, amountMinor, currency, status = "pending", error = null }) => {
+  const result = await client.query(
+    `INSERT INTO refunds (booking_id, payment_id, provider, kind, amount_minor, currency, status, last_error)
+     VALUES ($1, $2, $3, 'cancellation', $4, $5, $6, $7)
+     RETURNING id`,
+    [bookingId, paymentId, provider, amountMinor, currency, status, error],
+  );
+  return result.rows[0].id;
+};
+
+// A refund someone made at the provider (PayPal's dashboard), told by its
+// webhook: recorded against the payment it gave back, so a later cancel does
+// not give it again. The caller locked the booking row.
+export const insertExternalRefund = async (client, { bookingId, paymentId, provider, providerRefundId, amountMinor, currency, status }) => {
+  const result = await client.query(
+    `INSERT INTO refunds (booking_id, payment_id, provider, kind, amount_minor, currency, status, provider_refund_id)
+     VALUES ($1, $2, $3, 'external', $4, $5, $6, $7)
+     RETURNING *`,
+    [bookingId, paymentId, provider, amountMinor, currency, status, providerRefundId],
+  );
+  const refund = result.rows[0];
+  if (status === "succeeded") await applySucceededRefund(client, refund);
+  return refund;
+};
+
+// A failed refund sent again (the host's retry): pending, for `amountMinor`
+// (what is still owed: less what was refunded at the provider since it was
+// queued), with `deductedExternalMinor` the refunds made at the provider
+// taken off so far (018), and a new attempt number so the provider gets a new
+// request id instead of its stored refusal. What the provider called the
+// failed one stays in last_error.
+export const reopenFailedRefund = async (client, refundId, amountMinor, deductedExternalMinor) => {
+  await client.query(
+    `UPDATE refunds
+        SET status = 'pending',
+            amount_minor = $2,
+            deducted_external_minor = $3,
+            attempt = attempt + 1,
+            last_error = CASE WHEN provider_refund_id IS NULL THEN last_error
+                              ELSE CONCAT_WS(' ', last_error, '(earlier refund ' || provider_refund_id || ')') END,
+            provider_refund_id = NULL,
+            updated_at = NOW()
+      WHERE id = $1 AND status = 'failed'`,
+    [refundId, amountMinor, deductedExternalMinor],
+  );
+};
+
+// Refunds made at the provider (PayPal's dashboard, 'external' rows) of the
+// refund `r`'s payment after `r` was queued, in `status`: a failed refund the
+// host then made by hand is not sent again (P3-2 review). While `r` waits for
+// PayPal's answer none is recorded (the webhook waits, hasUnrecordedRefundForCapture),
+// so all of them came after a failure.
+const EXTERNAL_SINCE = (status) =>
+  `(SELECT COALESCE(SUM(e.amount_minor), 0) FROM refunds e
+     WHERE e.payment_id = r.payment_id AND e.kind = 'external' AND e.id > r.id
+       AND e.status = '${status}')::bigint`;
+// For a retry of a failed refund: what came back at the provider since it was
+// queued (`succeededMinor`, of which `r.deducted_external_minor` an earlier
+// retry already took off) and what PayPal is still processing (`pendingMinor`).
+export const externalRefundsSince = async (client, refundId) => {
+  const result = await client.query(
+    `SELECT ${EXTERNAL_SINCE("succeeded")} AS succeeded, ${EXTERNAL_SINCE("pending")} AS pending FROM refunds r WHERE r.id = $1`,
+    [refundId],
+  );
+  const row = result.rows[0];
+  return { succeededMinor: Number(row?.succeeded ?? 0), pendingMinor: Number(row?.pending ?? 0) };
+};
+
+export const getRefundById = async (refundId, db = pool) => {
+  const result = await db.query("SELECT * FROM refunds WHERE id = $1", [refundId]);
+  return result.rows[0] || null;
+};
+
+// Money came back (invariant 7: only after the provider said so). A payment
+// that confirmed nothing was given back whole. Otherwise the payment is
+// refunded once its refunds that succeeded cover it, and the booking it paid
+// says refunded or partially_refunded. The booking row is locked first, as a
+// capture and a cancel lock it before the payment.
+const applySucceededRefund = async (client, refund) => {
+  await client.query("SELECT 1 FROM bookings WHERE id = $1 FOR UPDATE", [refund.booking_id]);
+  if (refund.kind === "unconfirmed_payment") {
+    await client.query("UPDATE payments SET status = 'refunded', updated_at = NOW() WHERE id = $1", [refund.payment_id]);
+    await client.query(
+      `UPDATE bookings SET payment_status = 'refunded', updated_at = NOW()
+        WHERE id = $1 AND payment_status NOT IN ('paid', 'partially_refunded')`,
+      [refund.booking_id],
+    );
+    return;
+  }
+  const totals = await client.query(
+    `SELECT p.amount_minor,
+            (SELECT COALESCE(SUM(r.amount_minor), 0) FROM refunds r WHERE r.payment_id = p.id AND r.status = 'succeeded') AS refunded,
+            EXISTS (SELECT 1 FROM refunds r WHERE r.payment_id = p.id AND r.kind = 'unconfirmed_payment') AS unconfirmed
+       FROM payments p WHERE p.id = $1`,
+    [refund.payment_id],
+  );
+  const { amount_minor: amount, refunded, unconfirmed } = totals.rows[0];
+  const whole = amount !== null && Number(refunded) >= Number(amount);
+  if (whole) await client.query("UPDATE payments SET status = 'refunded', updated_at = NOW() WHERE id = $1", [refund.payment_id]);
+  if (unconfirmed) return;
+  await client.query(
+    `UPDATE bookings SET payment_status = $2, updated_at = NOW()
+      WHERE id = $1 AND payment_status IN ('paid', 'partially_refunded')`,
+    [refund.booking_id, whole ? "refunded" : "partially_refunded"],
+  );
+};
+
 // Records PayPal's answer to a refund. `succeeded` only after PayPal reports
-// it done (invariant 7); then the payment is refunded, and so is the booking
-// unless another payment of it is what paid it.
+// it done (invariant 7); then the payment and booking say what came back
+// (applySucceededRefund).
 export const recordRefundResult = async (client, refundId, { status, providerRefundId = null, error = null }) => {
   const result = await client.query(
     `UPDATE refunds
@@ -1072,15 +1211,54 @@ export const recordRefundResult = async (client, refundId, { status, providerRef
     [refundId, status, providerRefundId, error],
   );
   const refund = result.rows[0];
-  if (refund && status === "succeeded") {
-    await client.query("UPDATE payments SET status = 'refunded', updated_at = NOW() WHERE id = $1", [refund.payment_id]);
-    await client.query(
-      `UPDATE bookings SET payment_status = 'refunded', updated_at = NOW()
-        WHERE id = $1 AND payment_status <> 'paid'`,
-      [refund.booking_id],
-    );
-  }
+  if (refund && status === "succeeded") await applySucceededRefund(client, refund);
   return refund;
+};
+
+// The payment of a capture.
+export const findPaymentByCapture = async (client, provider, captureId) => {
+  const result = await client.query("SELECT * FROM payments WHERE provider = $1 AND provider_capture_id = $2", [provider, captureId]);
+  return result.rows[0] || null;
+};
+
+// What the host must look at (PLAN P3-2, #46): refunds the server could not
+// finish, and webhook events it filed for a person, from the last 90 days. No
+// guest details: booking numbers only.
+export const ATTENTION_EVENT_OUTCOMES = [
+  "refund_not_ours",
+  "refund_failed",
+  "needs_host_attention",
+  "booking_mismatch",
+  "payment_not_found",
+  "capture_status_unexpected",
+  "capture_amount_unreadable",
+];
+export const getPaymentAttention = async () => {
+  const refunds = await pool.query(
+    `SELECT * FROM (
+       SELECT r.id, r.booking_id, b.booking_number, b.villa_id, r.kind, r.provider, r.amount_minor, r.currency,
+              r.status, r.attempt, r.last_error, r.provider_refund_id, r.created_at, r.updated_at,
+              -- What a retry of a failed one sends (retryRefund).
+              CASE WHEN r.status = 'failed'
+                   THEN r.amount_minor - (${EXTERNAL_SINCE("succeeded")} - r.deducted_external_minor)
+                   ELSE r.amount_minor END AS still_owed_minor,
+              ${EXTERNAL_SINCE("pending")} AS external_pending_minor
+         FROM refunds r JOIN bookings b ON b.id = r.booking_id
+        WHERE r.status IN ('pending', 'failed') AND r.kind <> 'external'
+     ) open
+      -- A failed refund made at the provider since is done.
+      WHERE still_owed_minor > 0
+      ORDER BY created_at DESC, id DESC`,
+  );
+  const events = await pool.query(
+    `SELECT w.id, w.event_type, w.outcome, w.booking_id, b.booking_number, w.received_at
+       FROM webhook_events w LEFT JOIN bookings b ON b.id = w.booking_id
+      WHERE w.outcome = ANY($1::text[]) AND w.received_at > NOW() - INTERVAL '90 days'
+      ORDER BY w.received_at DESC, w.id DESC
+      LIMIT 100`,
+    [ATTENTION_EVENT_OUTCOMES],
+  );
+  return { refunds: refunds.rows, events: events.rows };
 };
 
 // Stores a webhook event once. Returns the new row's id, or null when this
@@ -1113,8 +1291,8 @@ export const cancelBooking = async (bookingId, guestId) => {
   return result.rows[0] || null;
 };
 
-export const cancelBookingForHost = async (bookingId) => {
-  const result = await pool.query(
+export const cancelBookingForHost = async (bookingId, db = pool) => {
+  const result = await db.query(
     `UPDATE bookings
      SET booking_status = 'cancelled',
          updated_at = NOW()
@@ -1125,21 +1303,13 @@ export const cancelBookingForHost = async (bookingId) => {
   return result.rows[0] || null;
 };
 
-export const cancelPendingBooking = async (bookingId) => {
-  const result = await pool.query(
+export const cancelPendingBooking = async (bookingId, db = pool) => {
+  const result = await db.query(
     `UPDATE bookings
      SET booking_status = 'cancelled',
          updated_at = NOW()
      WHERE id = $1 AND booking_status = 'pending'
      RETURNING id, booking_number, villa_id, guest_id, check_in_date, check_out_date, guests, nights, price_per_night, total_amount, payment_status, booking_status, created_at`,
-    [bookingId],
-  );
-  return result.rows[0] || null;
-};
-
-export const markBookingRefunded = async (bookingId) => {
-  const result = await pool.query(
-    `UPDATE bookings SET payment_status = 'refunded', updated_at = NOW() WHERE id = $1 RETURNING *`,
     [bookingId],
   );
   return result.rows[0] || null;
