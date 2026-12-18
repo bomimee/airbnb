@@ -226,7 +226,7 @@ export default function Footer() {
                 }}
               />
               <span>
-                Seminyak, Bali, Indonesia
+                Jl. Beraban No.69, Kerobokan Kelod, Kec. Kuta Utara, Kabupaten Badung, Bali 80361, Indonesia
               </span>
             </li>
             <li style={{ display: "flex", alignItems: "center", gap: "8px" }}>
