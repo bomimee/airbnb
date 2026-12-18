@@ -110,6 +110,7 @@ const hasUniqueIndexOnVillaId = async (pool) =>
 
 const APP_TABLES = [
   "availability_blocks",
+  "booking_access_links",
   "booking_events",
   "bookings",
   "competitor_listings",
@@ -649,12 +650,21 @@ test("003: stale pending bookings are cancelled, recent ones get the hold they w
     assert.equal(byId[confirmed].booking_status, "confirmed");
     assert.equal(byId[confirmed].hold_expires_at, null);
     // Nothing else about any row changed, and nothing was deleted (007 adds
-    // hold_extended, false for every existing row; 014 cancellation_policy and
-    // 015 first_night_amount, null for every existing row).
+    // hold_extended, false for every existing row; 014 cancellation_policy,
+    // 015 first_night_amount and 021 price_breakdown, null for every existing row).
     const untouched = (row) => ({ ...row, booking_status: null, updated_at: null, hold_expires_at: null });
     assert.deepEqual(
       after.map(untouched),
-      before.map((row) => untouched({ ...row, hold_expires_at: null, hold_extended: false, cancellation_policy: null, first_night_amount: null })),
+      before.map((row) =>
+        untouched({
+          ...row,
+          hold_expires_at: null,
+          hold_extended: false,
+          cancellation_policy: null,
+          first_night_amount: null,
+          price_breakdown: null,
+        }),
+      ),
     );
 
     await assert.rejects(
@@ -1423,6 +1433,7 @@ const PINNED_CHECKSUMS = {
   "018_refund_deducted_external.sql": "b745c71a2f91d622365d26c430727bee3b41da2d426e78c99459e0f5ef635a74",
   "019_booking_events.sql": "df973cef74479502a028d810f8cb8fab81c2edb1f7d21ad26197e061ed85ca3b",
   "020_payment_fees.sql": "2c28e483c2ad1c0e33fc77c9d44304a2f66f8b118da97e90b278dd141085e9c6",
+  "021_booking_details.sql": "aabff58eca425576cc28a0b0e4bdf0505f7c10338757d6a0181cc0160134a408",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {

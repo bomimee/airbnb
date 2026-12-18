@@ -24,3 +24,12 @@ export const bookingCalendarPath = (villaId, stay) => {
 export const checkoutPath = (bookingId) => `/checkout/${encodeURIComponent(bookingId)}`;
 
 export const bookingPath = (bookingNumber) => `/bookings/${encodeURIComponent(bookingNumber)}`;
+
+// Finding a booking without signing in (PLAN P4-2), with its number filled in
+// when known.
+export const findBookingPath = (bookingNumber) =>
+  `/bookings/find${bookingNumber ? `?${new URLSearchParams({ number: bookingNumber })}` : ""}`;
+
+// Where an emailed booking link opens (the server writes the same address,
+// with the link's token after "#").
+export const bookingAccessPath = "/bookings/access";

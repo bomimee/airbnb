@@ -1,5 +1,5 @@
 import path from "node:path";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import express from "express";
 import cors from "cors";
@@ -19,6 +19,13 @@ import {
   cancelBookingForHost,
   cancelPendingBooking,
   getBookingById,
+  getBookingByNumber,
+  getBookingForPage,
+  getBookingMoney,
+  findBookingByNumberAndEmail,
+  createBookingAccessLink,
+  findBookingAccessLink,
+  useBookingAccessLink,
   getAllBlockedDates,
   getTakenRanges,
   createBlockUnlessBooked,
@@ -86,6 +93,9 @@ import {
 } from "./lib/marketComparison.js";
 import { PRICE_ADVICE_PER_HOUR, priceAdviceRequest, readPriceAdvice } from "./lib/priceAdvice.js";
 import { claudePriceAdvisorFromEnv, PriceAdvisorError } from "./lib/priceAdvisor/claude.js";
+import { mailSettings } from "./lib/mailer/config.js";
+import { mailerFromEnv } from "./lib/mailer/resend.js";
+import { bookingAccessEmail } from "./lib/mailer/templates.js";
 import { requireJwtSecret } from "./lib/secrets.js";
 import { limitSubjectOf, trustProxySetting } from "./lib/clientAddress.js";
 import { MAX_SIGNUPS_PER_IP_PER_HOUR } from "./lib/holds.js";
@@ -117,6 +127,9 @@ import { actorOf } from "./lib/bookingStatus.js";
 import {
   availabilityQuerySchema,
   blockRequestSchema,
+  bookingAccessSchema,
+  bookingLookupSchema,
+  bookingNumberParamSchema,
   bookingParamSchema,
   bookingRequestSchema,
   calendarParamSchema,
@@ -184,6 +197,32 @@ let priceAdvisor = claudePriceAdvisorFromEnv(process.env);
 export const setPriceAdvisor = (advisor) => {
   priceAdvisor = advisor;
 };
+
+// Email (PLAN P4-2): Resend when RESEND_API_KEY and MAIL_FROM are set
+// (lib/mailer/config.js), otherwise none and nothing that needs an email is
+// offered. `npm run dev:local` prints emails to its console instead.
+let mailer = mailerFromEnv(process.env);
+
+// Tests swap in lib/mailer/fake.js (or null: email off); nothing else calls this.
+export const setMailer = (next) => {
+  mailer = next;
+};
+
+// Work done after the request is answered (making and emailing a booking
+// link), so a guest's request takes as long whether or not it finds anything:
+// the booking lookup says nothing about whether it found a booking, not even
+// by its timing. A failure is logged; the guest asks again.
+const mailsInFlight = new Set();
+const afterAnswering = (label, work) => {
+  const running = Promise.resolve()
+    .then(work)
+    .catch((error) => console.error(`[mail] ${label} failed:`, error.message))
+    .finally(() => mailsInFlight.delete(running));
+  mailsInFlight.add(running);
+};
+
+// Resolves once all such work started so far has finished. For tests.
+export const mailSettled = () => Promise.all([...mailsInFlight]);
 
 app.use(cors({ origin: ORIGIN }));
 
@@ -1749,7 +1788,7 @@ app.post("/api/bookings", authenticate, async (req, res) => {
     // A payment hold (P1-4): booked, held or blocked nights are a 409, checked
     // and inserted under the villa lock with the database constraint behind it.
     // Asking again for the same stay returns the same hold (200).
-    const { booking, reused } = await createBookingHold({
+    const { booking: held, reused } = await createBookingHold({
       villaId,
       guestId: req.user.id,
       checkInDate,
@@ -1760,10 +1799,22 @@ app.post("/api/bookings", authenticate, async (req, res) => {
       totalAmount: total.totalAmount,
       firstNightAmount,
       cancellationPolicy,
+      priceBreakdown: total,
       actor: actorOf(req.user),
     });
 
-    res.status(reused ? 200 : 201).json({ booking, priceBreakdown: total });
+    // A hold asked for again comes with the breakdown it was made from (the
+    // same total: the hold is reused only then), and every hold with the
+    // cancellation policy it keeps (#71).
+    const booking = { ...held };
+    delete booking.price_breakdown;
+    delete booking.cancellation_policy;
+    res.status(reused ? 200 : 201).json({
+      booking,
+      priceBreakdown: (reused && held.price_breakdown) || total,
+      cancellationPolicy: keptPolicyOf(held),
+      cancellationTerms: keptTermsOf(held),
+    });
   } catch (error) {
     // 409 HOLD_ENDED and 429 TOO_MANY_HOLDS say when to try again (P1-8).
     if (error.retryAfterSeconds) res.set("Retry-After", String(error.retryAfterSeconds));
@@ -1785,7 +1836,31 @@ app.get("/api/payments/config", (req, res) => {
   res.json({ paypal: paymentAdapter ? paymentAdapter.publicConfig() : null });
 });
 
-// The fields of a booking its guest (or the host) is shown while paying.
+// The cancellation policy a booking keeps (invariant 5), dated from today on,
+// as a quote shows a villa's (cancellationPolicyFor). Null, and logged, when
+// the stored policy cannot be read.
+const keptPolicyOf = (booking) => {
+  try {
+    const policy = readCancellationPolicy(booking.cancellation_policy, { legacy: true });
+    const firstNightAmount = booking.first_night_amount == null ? undefined : Number(booking.first_night_amount);
+    return cancellationPolicyFor(booking.check_in_date, todayInVillaTz(), policy, firstNightAmount);
+  } catch (error) {
+    console.error(`[booking] the cancellation policy of booking ${booking.id} cannot be read:`, error.message);
+    return null;
+  }
+};
+
+// The cancellation terms a booking keeps, as stored: its policy and its first
+// night's charge. Two holds with equal terms are cancelled alike; the payment
+// page compares them (#71). Not dated, so they do not change overnight.
+const keptTermsOf = (booking) => ({
+  policy: booking.cancellation_policy ?? null,
+  firstNightAmount: booking.first_night_amount == null ? null : Number(booking.first_night_amount),
+});
+
+// The fields of a booking its guest (or the host) is shown while paying, with
+// the quote and the cancellation policy it keeps (P4-2, #71): the payment page
+// shows the hold's own terms, not the villa's current ones.
 const bookingForGuest = (booking) => ({
   id: booking.id,
   booking_number: booking.booking_number,
@@ -1799,6 +1874,9 @@ const bookingForGuest = (booking) => ({
   booking_status: booking.booking_status,
   hold_expires_at: booking.hold_expires_at,
   hold_seconds_left: booking.booking_status === "pending" ? Math.max(0, Math.floor(booking.hold_seconds_left ?? 0)) : null,
+  price_breakdown: booking.price_breakdown ?? null,
+  cancellation_policy: keptPolicyOf(booking),
+  cancellation_terms: keptTermsOf(booking),
 });
 
 // The booking `id` from the path, after checking the caller may see it (its
@@ -1825,6 +1903,223 @@ app.get("/api/bookings/:id", authenticate, async (req, res) => {
     if (booking) res.json({ booking: bookingForGuest(booking) });
   } catch (error) {
     console.error("Failed to fetch booking:", error);
+    res.status(500).json({ error: "Failed to fetch booking" });
+  }
+});
+
+// ───────────── The booking page (PLAN P4-2) ─────────────
+
+// Check-in and check-out times, as the footer gives them. The villa's own
+// arrival guide (door, Wi-Fi, directions) is P4-4.
+const STAY_TIMES = { checkInFrom: "3:00 PM", checkOutBy: "11:00 AM" };
+
+// An emailed booking link works once, for this long.
+const ACCESS_LINK_MINUTES = 30;
+// What opening it gives: the booking's page, for this long, on that browser.
+const VIEW_TOKEN_LIFETIME = "1h";
+const VIEW_TOKEN_SCOPE = "booking-view";
+// Lookups ask for an email to be sent: a few an hour from one address, and
+// for one booking number from anywhere.
+const LOOKUPS_PER_ADDRESS_PER_HOUR = 5;
+const LOOKUPS_PER_BOOKING_PER_HOUR = 3;
+// View tokens have their own key, derived from JWT_SECRET: a sign-in token is
+// never taken for a view token, nor a view token for a sign-in.
+const VIEW_TOKEN_KEY = createHmac("sha256", JWT_SECRET).update("sentilow booking-view token").digest();
+
+const tokenHashOf = (token) => createHash("sha256").update(token, "utf8").digest("hex");
+
+// A payment on the booking page: what it took, in the currency it charged.
+const paymentView = (payment) => {
+  const charged = chargedBy(payment);
+  return {
+    id: payment.id,
+    provider: payment.provider,
+    status: payment.status,
+    amount: charged ? amountOf(charged.amountMinor, charged.currency) : Number(payment.amount),
+    currency: charged ? charged.currency : String(payment.currency ?? "").toUpperCase(),
+    createdAt: payment.created_at,
+  };
+};
+
+// The policy the booking keeps, from today on, and what cancelling it today
+// would give the guest back (the guest's own cancel; the host may give more).
+// Null, and logged, if the booking's stored terms cannot be read: the rest of
+// the page still shows.
+// refundOnline: false when the booking was marked paid with no payment row
+// (#8): its refund cannot be sent online and the host arranges it.
+const cancellationTermsOf = async (booking) => {
+  const cancellationPolicy = keptPolicyOf(booking);
+  try {
+    const plan = await planCancellation(booking, { role: "guest" });
+    const cancellation = cancellationPreviewOf(plan);
+    return {
+      cancellationPolicy,
+      cancellation: plan.refused ? cancellation : { ...cancellation, refundOnline: plan.action !== "paid_legacy" },
+    };
+  } catch (error) {
+    console.error(`[booking-page] what cancelling booking ${booking.id} would refund:`, error.message);
+    return { cancellationPolicy, cancellation: null };
+  }
+};
+
+// What the booking page shows: the stay, what it cost (the quote the hold
+// kept; null for bookings from before #62), its cancellation terms, its
+// payments and refunds, and the check-in times. No guest contact details and
+// no payment provider ids.
+const bookingPageOf = async (booking) => {
+  const [config, money, terms] = await Promise.all([
+    getVillaConfig(booking.villa_id),
+    getBookingMoney(booking.id),
+    cancellationTermsOf(booking),
+  ]);
+  return {
+    id: booking.id,
+    bookingNumber: booking.booking_number,
+    villaId: booking.villa_id,
+    villaName: typeof config?.name === "string" && config.name ? config.name : booking.villa_id,
+    villaLocation: typeof config?.location === "string" && config.location ? config.location : null,
+    checkInDate: booking.check_in_date,
+    checkOutDate: booking.check_out_date,
+    nights: booking.nights,
+    guests: booking.guests,
+    bookingStatus: booking.booking_status,
+    paymentStatus: booking.payment_status,
+    holdSecondsLeft: booking.booking_status === "pending" ? Math.max(0, Math.floor(booking.hold_seconds_left ?? 0)) : null,
+    totalAmount: Number(booking.total_amount),
+    currency: "USD",
+    priceBreakdown: booking.price_breakdown ?? null,
+    ...terms,
+    payments: money.payments.map(paymentView),
+    refunds: money.refunds.map((refund) => ({ ...refundView(refund), kind: refund.kind, createdAt: refund.created_at })),
+    stay: STAY_TIMES,
+  };
+};
+
+// A signed-in guest's own booking, or any booking for the host. Anyone else
+// is told there is no such booking, as for a number that does not exist.
+// `yours`: the signed-in user is its guest (only they pay for it).
+app.get("/api/bookings/by-number/:bookingNumber", authenticate, async (req, res) => {
+  const params = validInput(res, bookingNumberParamSchema, req.params);
+  if (!params) return;
+  try {
+    const booking = await getBookingByNumber(params.bookingNumber);
+    const yours = booking?.guest_id === req.user.id;
+    if (!booking || (!yours && !isHost(req.user))) {
+      return res.status(404).json({ error: "Booking not found" });
+    }
+    res.json({ booking: await bookingPageOf(booking), yours });
+  } catch (error) {
+    console.error("Failed to fetch booking page:", error);
+    res.status(500).json({ error: "Failed to fetch booking" });
+  }
+});
+
+const LOOKUP_ANSWER = {
+  message: `If that booking number belongs to that email address, we have sent it a link to the booking. The link works once, for ${ACCESS_LINK_MINUTES} minutes.`,
+};
+const TOO_MANY_LOOKUPS = "Too many booking lookups. Please try again later, or sign in to see your bookings.";
+
+// Finding a booking without signing in: its number and the guest's email.
+// When both match, a link to the booking is emailed to the guest; the answer
+// is the same either way, so this never tells whether a booking or an address
+// exists. Without email (no provider set) it is off for everyone: 503.
+app.post("/api/booking-lookup", async (req, res) => {
+  const input = validInput(res, bookingLookupSchema, req.body);
+  if (!input) return;
+  if (!mailer) {
+    return res.status(503).json({
+      error: "Finding a booking by email is not available right now. Please sign in to see your bookings.",
+      code: "MAIL_OFF",
+    });
+  }
+  try {
+    const byAddress = await takeRateLimitSlot({
+      bucket: "booking-lookup-ip",
+      subject: limitSubjectOf(req.ip),
+      limit: LOOKUPS_PER_ADDRESS_PER_HOUR,
+      windowMinutes: 60,
+    });
+    if (!byAddress.allowed) return sendTooMany(res, byAddress.retryAfterSeconds, { error: TOO_MANY_LOOKUPS, code: "TOO_MANY_LOOKUPS" });
+    // Per booking number and email together, so someone who knows a number
+    // cannot use up its guest's lookups with other addresses.
+    const byNumber = await takeRateLimitSlot({
+      bucket: "booking-lookup-number",
+      subject: `${input.bookingNumber.toUpperCase()}:${tokenHashOf(input.email.toLowerCase()).slice(0, 32)}`,
+      limit: LOOKUPS_PER_BOOKING_PER_HOUR,
+      windowMinutes: 60,
+    });
+    if (!byNumber.allowed) return sendTooMany(res, byNumber.retryAfterSeconds, { error: TOO_MANY_LOOKUPS, code: "TOO_MANY_LOOKUPS" });
+
+    const found = await findBookingByNumberAndEmail(input.bookingNumber, input.email);
+    if (found) {
+      const send = mailer;
+      afterAnswering("a booking link", async () => {
+        // 256 random bits; the link carries it after "#", so it never reaches
+        // a server log or another site's Referer.
+        const token = randomBytes(32).toString("base64url");
+        await createBookingAccessLink({ bookingId: found.id, tokenHash: tokenHashOf(token), minutes: ACCESS_LINK_MINUTES });
+        const link = `${FRONTEND_ORIGIN}/bookings/access#${token}`;
+        await send.send({ to: found.email, ...bookingAccessEmail({ bookingNumber: found.booking_number, link, minutes: ACCESS_LINK_MINUTES }) });
+      });
+    }
+    res.status(202).json(LOOKUP_ANSWER);
+  } catch (error) {
+    console.error("Booking lookup failed:", error);
+    res.status(500).json({ error: "Could not look up the booking. Please try again." });
+  }
+});
+
+const viewTokenFor = (bookingId) =>
+  jwt.sign({ scope: VIEW_TOKEN_SCOPE, bookingId }, VIEW_TOKEN_KEY, { algorithm: "HS256", expiresIn: VIEW_TOKEN_LIFETIME });
+
+// The booking id a view token gives, or null.
+const bookingIdOfViewToken = (req) => {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith("Bearer ")) return null;
+  try {
+    const payload = jwt.verify(header.slice("Bearer ".length), VIEW_TOKEN_KEY, { algorithms: ["HS256"] });
+    return payload.scope === VIEW_TOKEN_SCOPE && Number.isSafeInteger(payload.bookingId) && payload.bookingId > 0 ? payload.bookingId : null;
+  } catch {
+    return null;
+  }
+};
+
+// Opens an emailed link: once, before it expires. Gives the booking's page
+// and a view token that shows it again for an hour (GET /api/booking-view);
+// it does not sign in, so paying or cancelling still needs the guest's account.
+app.post("/api/booking-access", async (req, res) => {
+  const input = validInput(res, bookingAccessSchema, req.body);
+  if (!input) return;
+  const gone = () =>
+    res.status(410).json({ error: "This link has expired or has been used. Please ask for a new one.", code: "LINK_GONE" });
+  try {
+    // The page is made before the link is used, so a failure on the way does
+    // not spend it. Using it is one statement: of two requests with the same
+    // link, one gets the page.
+    const tokenHash = tokenHashOf(input.token);
+    const bookingId = await findBookingAccessLink(tokenHash);
+    const booking = bookingId ? await getBookingForPage(bookingId) : null;
+    if (!booking) return gone();
+    const page = await bookingPageOf(booking);
+    if ((await useBookingAccessLink(tokenHash)) !== booking.id) return gone();
+    res.json({ booking: page, viewToken: viewTokenFor(booking.id) });
+  } catch (error) {
+    console.error("Opening a booking link failed:", error);
+    res.status(500).json({ error: "Could not open the booking. Please try again." });
+  }
+});
+
+app.get("/api/booking-view", async (req, res) => {
+  const bookingId = bookingIdOfViewToken(req);
+  if (!bookingId) {
+    return res.status(401).json({ error: "This page has expired. Please ask for a new link to your booking.", code: "VIEW_EXPIRED" });
+  }
+  try {
+    const booking = await getBookingForPage(bookingId);
+    if (!booking) return res.status(404).json({ error: "Booking not found" });
+    res.json({ booking: await bookingPageOf(booking) });
+  } catch (error) {
+    console.error("Failed to fetch booking page:", error);
     res.status(500).json({ error: "Failed to fetch booking" });
   }
 });
@@ -2339,6 +2634,7 @@ export const startServer = async (port = PORT) => {
     : "off";
   console.log(`[payments] ${payments}`);
   console.log(`[price-advice] ${priceAdvisor ? `on (${priceAdvisor.model})` : "off: ANTHROPIC_API_KEY is not set"}`);
+  console.log(`[mail] ${mailer ? mailer.provider : `off: ${mailSettings(process.env).problem}; guests cannot find a booking by email`}`);
   const server = app.listen(port, () => {
     console.log(`Server listening on http://localhost:${server.address().port}`);
   });

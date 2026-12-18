@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { createPortal } from "react-dom";
 import { Link, useNavigate } from "react-router";
-import { useAuth, useBookings } from "../context/contexts";
+import { useAuth, useBookings, useVillas } from "../context/contexts";
 import { formatUsd } from "../utils/villaHelpers";
 import { bookingPath, checkoutPath, villaPath } from "../utils/paths";
 import { User, Mail, Ban, Star, CreditCard } from "lucide-react";
@@ -9,6 +9,7 @@ import { User, Mail, Ban, Star, CreditCard } from "lucide-react";
 export default function GuestDashboard() {
   const { currentUser, apiRequest } = useAuth();
   const { bookings, bookingsStatus, cancelBooking } = useBookings();
+  const { villaConfigs } = useVillas();
   const navigate = useNavigate();
   // The booking being cancelled: { id, bookingNumber, preview }, preview being
   // the server's answer to "what would cancelling do" (P3-1), null meanwhile.
@@ -348,16 +349,19 @@ export default function GuestDashboard() {
                           >
                             {booking.villaName}
                           </strong>
-                          <span
-                            style={{
-                              fontSize: "12.5px",
-                              color: "var(--gray-500)",
-                              display: "block",
-                              marginTop: "2px",
-                            }}
-                          >
-                            Uluwatu, Bali
-                          </span>
+                          {/* The villa's own location (its content settings, #84). */}
+                          {villaConfigs[booking.villaId]?.location && (
+                            <span
+                              style={{
+                                fontSize: "12.5px",
+                                color: "var(--gray-500)",
+                                display: "block",
+                                marginTop: "2px",
+                              }}
+                            >
+                              {villaConfigs[booking.villaId].location}
+                            </span>
+                          )}
                         </div>
 
                         <div>

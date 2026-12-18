@@ -3,7 +3,7 @@ import { Link, useLocation, useNavigate, useParams } from "react-router";
 import { useAuth, useBookings, useVillas } from "../context/contexts";
 import { errorOf } from "../api/client";
 import { bookingCalendarPath, bookingPath, checkoutPath } from "../utils/paths";
-import { discountLabel, taxPercent } from "../utils/villaHelpers";
+import { cancellationPolicyLines, discountLabel, taxPercent } from "../utils/villaHelpers";
 import { MIN_MINUTES_LEFT_TO_PAY } from "../../lib/holds.js";
 import { CheckCircle, ChevronLeft, Clock, CreditCard, Info } from "lucide-react";
 
@@ -12,7 +12,8 @@ import { CheckCircle, ChevronLeft, Clock, CreditCard, Info } from "lucide-react"
 //      reads the hold back (GET /api/bookings/:id), so a reload or the back
 //      button opens it again. The total is the hold's, which is what PayPal
 //      charges; the breakdown is the hold's quote, shown only when it adds up
-//      to that total.
+//      to that total. The cancellation policy is the one the hold keeps (P4-2,
+//      #71), not the villa's current one.
 //   2. The PayPal buttons: createOrder asks for the stay again (the same hold,
 //      or a fresh one when it is about to end) and has the server make the
 //      order; the guest approves it in the PayPal window.
@@ -21,6 +22,14 @@ import { CheckCircle, ChevronLeft, Clock, CreditCard, Info } from "lucide-react"
 // Card details are entered at PayPal, never here.
 
 const SDK_SCRIPT_ID = "paypal-js-sdk";
+
+// A hold's stored cancellation terms (P4-2), as compared when the stay is
+// held again: the first night's charge counts only under a policy that keeps it.
+const termsKey = (terms) =>
+  JSON.stringify({
+    policy: terms?.policy ?? null,
+    firstNightAmount: terms?.policy?.tiers?.some((tier) => tier.keepFirstNight) ? terms.firstNightAmount : null,
+  });
 
 // Loads the PayPal JS SDK once for this client id.
 const loadPayPal = (clientId, currency) =>
@@ -157,12 +166,18 @@ export default function PaymentGateway() {
       setPhase("unavailable");
       return null;
     }
-    showHold(res.data.booking, res.data.priceBreakdown);
-    setMadeHere(String(res.data.booking.id));
-    if (String(res.data.booking.id) !== String(current.id)) {
-      navigateRef.current(checkoutPath(res.data.booking.id), { replace: true });
+    // In the shape GET /api/bookings/:id gives: with the policy it keeps.
+    const held = {
+      ...res.data.booking,
+      cancellation_policy: res.data.cancellationPolicy ?? null,
+      cancellation_terms: res.data.cancellationTerms ?? null,
+    };
+    showHold(held, res.data.priceBreakdown);
+    setMadeHere(String(held.id));
+    if (String(held.id) !== String(current.id)) {
+      navigateRef.current(checkoutPath(held.id), { replace: true });
     }
-    return res.data.booking;
+    return held;
   }, [apiRequest, showHold]);
 
   // The booking in the address, then the payment settings and the breakdown.
@@ -200,9 +215,10 @@ export default function PaymentGateway() {
         setPhase("off");
         return;
       }
-      // The breakdown is shown only when it adds up to the hold's total.
+      // The breakdown is shown only when it adds up to the hold's total: the
+      // one the hold kept (P4-2), else one priced again for holds from before.
       const fits = (breakdown) => breakdown && Number(breakdown.totalAmount) === Number(found.total_amount);
-      let breakdown = fits(givenBreakdown) ? givenBreakdown : null;
+      let breakdown = [found.price_breakdown, givenBreakdown].find(fits) ?? null;
       if (!breakdown) {
         const priced = await fetchStayQuote({
           villaId: found.villa_id,
@@ -355,6 +371,16 @@ export default function PaymentGateway() {
                 setError(
                   `The price of this stay is now ${money(held.total_amount)} (it was ${money(shown.total_amount)}). ` +
                     "Please check the summary, then press the PayPal button again to pay the new price.",
+                );
+                return null;
+              }
+              // A new hold keeps the villa's policy of now, which the host may
+              // have changed (#71): shown before paying under it. Compared as
+              // stored, not as dated for display (a date passing is no change).
+              if (held && shown && termsKey(held.cancellation_terms) !== termsKey(shown.cancellation_terms)) {
+                setError(
+                  "The cancellation policy of this stay has changed. " +
+                    "Please check it in the summary, then press the PayPal button again.",
                 );
                 return null;
               }
@@ -691,6 +717,18 @@ export default function PaymentGateway() {
               <span>Total (USD)</span>
               <span>{money(booking.total_amount)}</span>
             </div>
+
+            {/* The policy this hold keeps: the one the booking is cancelled under. */}
+            {booking.cancellation_policy && (
+              <div style={{ borderTop: "1px solid var(--gray-200)", paddingTop: "14px", fontSize: "13.5px", color: "var(--gray-600)" }}>
+                <strong style={{ display: "block", marginBottom: "6px", color: "var(--gray-800)" }}>Cancellation policy</strong>
+                <ul style={{ paddingLeft: "18px", margin: 0, lineHeight: 1.7 }}>
+                  {cancellationPolicyLines(booking.cancellation_policy).map((line) => (
+                    <li key={line}>{line}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
           </div>
         </div>
       </div>

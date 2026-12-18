@@ -171,6 +171,25 @@ export default function Footer() {
                 </button>
               </li>
             ))}
+            <li>
+              <button
+                onClick={() => navigate("/bookings/find")}
+                style={{
+                  color: "var(--gray-300)",
+                  textDecoration: "none",
+                  transition: "color 0.2s",
+                  background: "none",
+                  border: "none",
+                  cursor: "pointer",
+                  textAlign: "left",
+                  padding: "0",
+                }}
+                onMouseOver={(e) => (e.target.style.color = "var(--secondary)")}
+                onMouseOut={(e) => (e.target.style.color = "var(--gray-300)")}
+              >
+                Find a booking
+              </button>
+            </li>
           </ul>
         </div>
 
@@ -245,7 +264,8 @@ export default function Footer() {
           >
             <li>Check-in: 3:00 PM</li>
             <li>Check-out: 11:00 AM</li>
-            <li>Cancellation: Free up to 14 days before arrival</li>
+            {/* Each villa has its own policy, which the host edits (#75): shown with every quote and booking. */}
+            <li>Cancellation: see the policy shown with your booking</li>
             <li>No smoking inside villas</li>
           </ul>
         </div>

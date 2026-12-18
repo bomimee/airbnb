@@ -1,102 +1,131 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Link, useParams } from "react-router";
-import { useAuth, useBookings } from "../context/contexts";
-import { formatUsd } from "../utils/villaHelpers";
-import { checkoutPath } from "../utils/paths";
+import { useAuth } from "../context/contexts";
+import { errorOf } from "../api/client";
+import BookingDetails from "../components/BookingDetails";
+import { bookingCalendarPath, checkoutPath, findBookingPath } from "../utils/paths";
 
-// One booking by its number (/bookings/:bookingNumber, PLAN P4-1), from the
-// signed-in user's own list: a guest sees only their bookings (invariant 10).
-// The fuller booking page (refunds, contact, changes) is P4-2.
+// One booking by its number (/bookings/:bookingNumber, PLAN P4-1, P4-2): its
+// guest or the host sees its page (the server answers no one else, invariant
+// 10). Signed out, the guest signs in or has a link emailed to them.
 
 const pageNote = { padding: "80px 24px", textAlign: "center" };
-const row = { display: "flex", justifyContent: "space-between", gap: "16px", padding: "10px 0", borderBottom: "1px solid var(--gray-200)" };
 
-export default function BookingView() {
+export default function BookingView({ onOpenAuth }) {
   const { bookingNumber } = useParams();
-  const { currentUser } = useAuth();
-  const { bookings, bookingsStatus, reloadBookings } = useBookings();
-  const booking = bookings.find((b) => b.bookingNumber === bookingNumber);
+  const { authStatus, apiRequest } = useAuth();
+  // { phase: "loading" | "ready" | "missing" | "error", booking, yours, error }
+  const [page, setPage] = useState({ phase: "loading", for: null });
 
-  // A booking made a moment ago may not be in the list yet: the list is
-  // loaded again once before the page says there is no such booking.
-  const [reloadedFor, setReloadedFor] = useState(null);
-  const askAgain = !booking && bookingsStatus === "ready" && reloadedFor !== bookingNumber;
+  const load = useCallback(
+    () =>
+      apiRequest(`/api/bookings/by-number/${encodeURIComponent(bookingNumber)}`).then((res) => {
+        if (res.ok) return { phase: "ready", booking: res.data.booking, yours: res.data.yours };
+        if (res.status === 404 || res.status === 400) return { phase: "missing" };
+        return { phase: "error", error: errorOf(res, "Your booking could not be loaded.") };
+      }),
+    [apiRequest, bookingNumber],
+  );
+
+  const signedIn = authStatus === "signed-in";
   useEffect(() => {
-    if (!askAgain) return;
+    if (!signedIn) return undefined;
+    let current = true;
     Promise.resolve()
-      .then(reloadBookings)
-      .then(() => setReloadedFor(bookingNumber));
-  }, [askAgain, reloadBookings, bookingNumber]);
+      .then(load)
+      .then((next) => {
+        if (current) setPage({ ...next, for: bookingNumber });
+      });
+    return () => {
+      current = false;
+    };
+  }, [signedIn, load, bookingNumber]);
 
-  if (!booking) {
-    const loading = bookingsStatus === "loading" || bookingsStatus === "idle" || askAgain;
+  const retry = () => {
+    setPage({ phase: "loading", for: bookingNumber });
+    load().then((next) => setPage({ ...next, for: bookingNumber }));
+  };
+
+  if (authStatus === "checking") {
     return (
       <div className="container" style={pageNote}>
-        {loading ? (
-          <p>Loading your booking…</p>
+        <p>Checking your sign-in…</p>
+      </div>
+    );
+  }
+  if (authStatus === "signed-out") {
+    return (
+      <div className="container" style={pageNote}>
+        <h2 style={{ marginBottom: "12px" }}>Booking {bookingNumber}</h2>
+        <p style={{ color: "var(--gray-500)", marginBottom: "24px" }}>Sign in to see this booking.</p>
+        <button className="btn btn-primary" onClick={onOpenAuth}>
+          Sign In
+        </button>
+        <p style={{ marginTop: "20px", fontSize: "14px" }}>
+          Can&apos;t sign in? <Link to={findBookingPath(bookingNumber)}>Get a link to it by email</Link>
+        </p>
+      </div>
+    );
+  }
+
+  // The page of another booking number is not shown while this one loads.
+  const { phase, booking, yours, error } = page.for === bookingNumber ? page : { phase: "loading" };
+  if (phase === "loading") {
+    return (
+      <div className="container" style={pageNote}>
+        <p>Loading your booking…</p>
+      </div>
+    );
+  }
+  if (phase !== "ready") {
+    return (
+      <div className="container" style={pageNote}>
+        <h2 style={{ marginBottom: "12px" }}>{phase === "missing" ? "Booking not found" : "Something went wrong"}</h2>
+        <p style={{ color: "var(--gray-500)", marginBottom: "24px" }}>
+          {phase === "missing" ? `There is no booking ${bookingNumber} on this account.` : error}
+        </p>
+        {phase === "error" ? (
+          <button className="btn btn-primary" onClick={retry}>
+            Try again
+          </button>
         ) : (
-          <>
-            <h2 style={{ marginBottom: "12px" }}>Booking not found</h2>
-            <p style={{ color: "var(--gray-500)", marginBottom: "24px" }}>
-              {bookingsStatus === "error"
-                ? "Your bookings could not be loaded. Please check your connection."
-                : `There is no booking ${bookingNumber} on this account.`}
-            </p>
-            {bookingsStatus === "error" ? (
-              <button className="btn btn-primary" onClick={() => void reloadBookings()}>
-                Try again
-              </button>
-            ) : (
-              <Link className="btn btn-primary" to="/account">
-                Go to my bookings
-              </Link>
-            )}
-          </>
+          <Link className="btn btn-primary" to="/account">
+            Go to my bookings
+          </Link>
         )}
       </div>
     );
   }
 
+  const pending = yours && booking.bookingStatus === "pending";
+  const payable = pending && booking.holdSecondsLeft > 0;
+  // Not while PayPal is still taking a payment for it (#86): a new hold would
+  // replace it, and that money would only be refunded.
+  const paymentUnderway = booking.payments.some((payment) => payment.status === "pending");
+  const stay = { checkIn: booking.checkInDate, checkOut: booking.checkOutDate, guests: booking.guests };
   return (
     <div className="container animate-fade-in" style={{ padding: "40px 24px 100px" }}>
       <Link to="/account" style={{ color: "var(--primary)", fontWeight: "600", fontSize: "15px" }}>
         ← My bookings
       </Link>
-      <div className="card" style={{ maxWidth: "560px", margin: "30px auto 0", padding: "32px" }}>
-        <h2 style={{ fontSize: "24px", marginBottom: "4px" }}>{booking.villaName}</h2>
-        <p style={{ color: "var(--gray-500)", fontSize: "14px", marginBottom: "20px" }}>Booking {booking.bookingNumber}</p>
-        <div style={{ fontSize: "14.5px", color: "var(--gray-800)" }}>
-          <div style={row}>
-            <span>Status</span>
-            <strong>{booking.status}</strong>
-          </div>
-          <div style={row}>
-            <span>Dates</span>
-            <strong>
-              {booking.checkIn} → {booking.checkOut}
-            </strong>
-          </div>
-          <div style={row}>
-            <span>Guests</span>
-            <strong>{booking.guests}</strong>
-          </div>
-          <div style={{ ...row, borderBottom: "none" }}>
-            <span>Total (USD)</span>
-            <strong>{formatUsd(booking.totalPrice)}</strong>
-          </div>
-        </div>
+      <BookingDetails booking={booking} forGuest={yours}>
         {/* Only its guest pays for a hold (a host sees everyone's bookings). */}
-        {booking.status === "Pending" && booking.userEmail === currentUser?.email && (
-          <Link className="btn btn-primary" style={{ marginTop: "20px", width: "100%" }} to={checkoutPath(booking.id)}>
+        {payable && (
+          <Link className="btn btn-primary" style={{ marginTop: "8px", width: "100%" }} to={checkoutPath(booking.id)}>
             Continue to payment
           </Link>
         )}
-        {booking.status === "Confirmed" && (
-          <p style={{ marginTop: "20px", fontSize: "13px", color: "var(--gray-500)" }}>
+        {pending && !payable && !paymentUnderway && (
+          <Link className="btn btn-primary" style={{ marginTop: "8px", width: "100%" }} to={bookingCalendarPath(booking.villaId, stay)}>
+            Choose dates again
+          </Link>
+        )}
+        {yours && booking.bookingStatus === "confirmed" && booking.cancellation?.canCancel && (
+          <p style={{ marginTop: "8px", fontSize: "13px", color: "var(--gray-500)" }}>
             To cancel this booking, go to <Link to="/account">My bookings</Link>.
           </p>
         )}
-      </div>
+      </BookingDetails>
     </div>
   );
 }

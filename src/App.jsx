@@ -14,6 +14,8 @@ import PaymentGateway from "./views/PaymentGateway";
 import GuestDashboard from "./views/GuestDashboard";
 import HostDashboard from "./views/HostDashboard";
 import BookingView from "./views/BookingView";
+import FindBooking from "./views/FindBooking";
+import BookingAccess from "./views/BookingAccess";
 
 // The site's pages (PLAN P4-1). Each has its own address, so a reload, the
 // back button and a shared link open the same page:
@@ -21,7 +23,9 @@ import BookingView from "./views/BookingView";
 //   /villas/:villaId         a villa
 //   /villas/:villaId/book    its booking calendar (?checkIn=&checkOut=&guests=)
 //   /checkout/:bookingId     paying for a held stay
-//   /bookings/:bookingNumber one of the guest's bookings
+//   /bookings/:bookingNumber a booking's page, for its guest or the host
+//   /bookings/find           finding a booking without signing in (P4-2)
+//   /bookings/access#<token> a booking opened from the emailed link
 //   /account                 the guest's bookings
 //   /host, /host/content     the host's dashboard and content editor
 // The hosting must answer every path with index.html (Vite's dev server and
@@ -100,6 +104,13 @@ function VillaPage({ children }) {
   return <div key={villaId}>{children}</div>;
 }
 
+// The emailed-link page starts afresh for each link: a link opened in a tab
+// already on this page changes only the address's #, which loads nothing.
+function BookingAccessPage(props) {
+  const { hash } = useLocation();
+  return <BookingAccess key={hash} {...props} />;
+}
+
 // A new page starts at the top, or at the section its address names (#...).
 // A page that only rewrites its own address (replace) stays where it is.
 function ScrollManager() {
@@ -159,7 +170,9 @@ function Layout() {
             }
           />
           <Route path="/checkout/:bookingId" element={signedIn(<PaymentGateway />)} />
-          <Route path="/bookings/:bookingNumber" element={signedIn(<BookingView />)} />
+          <Route path="/bookings/find" element={<FindBooking />} />
+          <Route path="/bookings/access" element={<BookingAccessPage onOpenAuth={openAuth} />} />
+          <Route path="/bookings/:bookingNumber" element={<BookingView onOpenAuth={openAuth} />} />
           <Route path="/account" element={signedIn(<GuestDashboard />)} />
           <Route path="/host/*" element={signedIn(<HostDashboard />, { host: true })} />
           <Route path="*" element={<NotFound />} />

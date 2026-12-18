@@ -13,6 +13,7 @@ import {
 } from "./lib/holds.js";
 import { checkInput, villaCapacitySchema, villaPriceSchema } from "./lib/validation.js";
 import { PAYPAL_ACTOR, STATUS_REASONS, SYSTEM_ACTOR } from "./lib/bookingStatus.js";
+import { newBookingNumber } from "./lib/bookingNumber.js";
 
 dotenv.config();
 
@@ -708,7 +709,7 @@ const CAPTURE_IN_PROGRESS =
 
 const BOOKING_COLUMNS =
   "id, booking_number, villa_id, guest_id, check_in_date, check_out_date, guests, nights, " +
-  "price_per_night, total_amount, first_night_amount, payment_status, booking_status, hold_expires_at, hold_extended, created_at, " +
+  "price_per_night, total_amount, first_night_amount, cancellation_policy, price_breakdown, payment_status, booking_status, hold_expires_at, hold_extended, created_at, " +
   "EXTRACT(EPOCH FROM hold_expires_at - clock_timestamp())::float8 AS hold_seconds_left";
 
 // Makes a payment hold: a pending booking that keeps [checkInDate, checkOutDate)
@@ -749,6 +750,8 @@ export const createBookingHold = ({
   totalAmount,
   firstNightAmount,
   cancellationPolicy,
+  // The quote the hold is made from, kept for the booking page (P4-2, #62).
+  priceBreakdown,
   // Who asks (PLAN P3-4, booking_events), e.g. "guest:12"; a host's own hold
   // says "host:3", as the host's cancel does.
   actor = `guest:${guestId}`,
@@ -857,17 +860,18 @@ export const createBookingHold = ({
       throw conflict("Selected dates are no longer available");
     }
 
-    // Timestamp-based prefix + random suffix: practically collision-free
-    const bookingNumber = `BK-${Date.now().toString(36).toUpperCase()}${Math.floor(100 + Math.random() * 900)}`;
+    // Random, so it cannot be guessed (P4-2). 60 bits: two holds meeting on one
+    // number is a unique-key error, never a shared booking.
+    const bookingNumber = newBookingNumber();
     await actAs(client, actor, STATUS_REASONS.holdCreated);
     try {
       const result = await client.query(
         `INSERT INTO bookings (
            booking_number, villa_id, guest_id, check_in_date, check_out_date, guests, nights,
            price_per_night, total_amount, payment_status, booking_status, hold_expires_at, hold_extended,
-           cancellation_policy, first_night_amount
+           cancellation_policy, first_night_amount, price_breakdown
          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending', 'pending',
-                   COALESCE($10::timestamptz, NOW() + make_interval(mins => $11)), $12, $13::jsonb, $14)
+                   COALESCE($10::timestamptz, NOW() + make_interval(mins => $11)), $12, $13::jsonb, $14, $15::jsonb)
          RETURNING ${BOOKING_COLUMNS}`,
         [
           bookingNumber,
@@ -884,6 +888,7 @@ export const createBookingHold = ({
           terms.extended,
           JSON.stringify(cancellationPolicy),
           firstNightAmount,
+          priceBreakdown ? JSON.stringify(priceBreakdown) : null,
         ],
       );
       return { booking: result.rows[0], reused: false };
@@ -1440,6 +1445,99 @@ export const getBookingById = async (bookingId) => {
     [bookingId],
   );
   return result.rows[0] || null;
+};
+
+// ───────────── The booking page (PLAN P4-2) ─────────────
+
+// The booking row with its hold's seconds left, as the booking page reads it.
+const BOOKING_PAGE_SELECT = `SELECT b.*, EXTRACT(EPOCH FROM b.hold_expires_at - clock_timestamp())::float8 AS hold_seconds_left
+   FROM bookings b`;
+
+// The booking with this number, in any letter case (guests type it), or null.
+// An exact match comes first.
+export const getBookingByNumber = async (bookingNumber) => {
+  const result = await pool.query(
+    `${BOOKING_PAGE_SELECT}
+      WHERE lower(b.booking_number) = lower($1)
+      ORDER BY (b.booking_number = $1) DESC, b.id
+      LIMIT 1`,
+    [bookingNumber],
+  );
+  return result.rows[0] || null;
+};
+
+export const getBookingForPage = async (bookingId) => {
+  const result = await pool.query(`${BOOKING_PAGE_SELECT} WHERE b.id = $1`, [bookingId]);
+  return result.rows[0] || null;
+};
+
+// The booking with this number whose guest signs in with `email` (any letter
+// case), as { id, booking_number, email } with the address the guest signed
+// up with, or null.
+export const findBookingByNumberAndEmail = async (bookingNumber, email) => {
+  const result = await pool.query(
+    `SELECT b.id, b.booking_number, u.email
+       FROM bookings b JOIN users u ON u.id = b.guest_id
+      WHERE lower(b.booking_number) = lower($1) AND lower(u.email) = lower($2)
+      ORDER BY (b.booking_number = $1) DESC, b.id
+      LIMIT 1`,
+    [bookingNumber, email],
+  );
+  return result.rows[0] || null;
+};
+
+// The money of a booking, for its page: payments that took money (or are
+// taking it: a capture PayPal is still processing), and every refund, oldest
+// first. Orders the guest never paid are left out.
+export const getBookingMoney = async (bookingId) => {
+  const payments = await pool.query(
+    `SELECT id, provider, status, amount, amount_minor, currency, created_at
+       FROM payments
+      WHERE booking_id = $1 AND (status IN ('succeeded', 'refunded') OR provider_capture_id IS NOT NULL)
+      ORDER BY id`,
+    [bookingId],
+  );
+  const refunds = await pool.query(
+    `SELECT id, kind, status, amount_minor, currency, created_at, updated_at
+       FROM refunds
+      WHERE booking_id = $1
+      ORDER BY id`,
+    [bookingId],
+  );
+  return { payments: payments.rows, refunds: refunds.rows };
+};
+
+// A link that opens the booking once (booking_access_links). Only the token's
+// hash is stored.
+export const createBookingAccessLink = async ({ bookingId, tokenHash, minutes }) => {
+  await pool.query(
+    `INSERT INTO booking_access_links (booking_id, token_hash, expires_at)
+     VALUES ($1, $2, NOW() + make_interval(mins => $3))`,
+    [bookingId, tokenHash, minutes],
+  );
+};
+
+// The booking id of a link that still works (unused and unexpired), or null.
+// Reading it does not use it.
+export const findBookingAccessLink = async (tokenHash) => {
+  const result = await pool.query(
+    "SELECT booking_id FROM booking_access_links WHERE token_hash = $1 AND used_at IS NULL AND expires_at > NOW()",
+    [tokenHash],
+  );
+  return result.rows[0] ? Number(result.rows[0].booking_id) : null;
+};
+
+// Uses the link whose token hashes to `tokenHash`: its booking id, or null when
+// there is no such link, or it has expired or been used. One statement, so two
+// requests with one link cannot both use it.
+export const useBookingAccessLink = async (tokenHash) => {
+  const result = await pool.query(
+    `UPDATE booking_access_links SET used_at = NOW()
+      WHERE token_hash = $1 AND used_at IS NULL AND expires_at > NOW()
+      RETURNING booking_id`,
+    [tokenHash],
+  );
+  return result.rows[0] ? Number(result.rows[0].booking_id) : null;
 };
 
 // The stay-completion job (PLAN P3-4): confirmed stays whose checkout day has
