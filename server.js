@@ -95,6 +95,13 @@ import {
   STALE_AFTER_DAYS,
 } from "./lib/marketComparison.js";
 import { PRICE_ADVICE_PER_HOUR, priceAdviceRequest, readPriceAdvice } from "./lib/priceAdvice.js";
+import {
+  LISTING_EXTRACTS_PER_HOUR,
+  LISTING_TEXT_MAX,
+  listingExtractRequest,
+  listingTextSchema,
+  readListingExtract,
+} from "./lib/listingExtract.js";
 import { claudePriceAdvisorFromEnv, PriceAdvisorError } from "./lib/priceAdvisor/claude.js";
 import { mailSettings } from "./lib/mailer/config.js";
 import { mailerFromEnv } from "./lib/mailer/resend.js";
@@ -1478,6 +1485,7 @@ const loadCompetitorReport = async (villaId) => {
       maxListings: MAX_COMPETITORS_PER_VILLA,
       staleAfterDays: STALE_AFTER_DAYS,
       priceAdvice: { available: priceAdvisor !== null, perHour: PRICE_ADVICE_PER_HOUR },
+      listingExtract: { available: priceAdvisor !== null, perHour: LISTING_EXTRACTS_PER_HOUR, maxLength: LISTING_TEXT_MAX },
     },
     villa: { maxGuests: property.capacity, baths: config?.baths ?? property.baths },
   };
@@ -1603,6 +1611,65 @@ app.post("/api/properties/:villaId/competitors/advice", authenticate, requireRol
     res.status(500).json({ error: "Failed to write the price summary" });
   } finally {
     adviceRunning.delete(villaId);
+  }
+});
+
+// The add form's fields read by Claude from the text of a listing page the
+// host pasted (PLAN P2-10). The server opens no page (D13) and saves nothing:
+// the host checks the values and saves them with the add form. Only the pasted
+// text is sent (lib/listingExtract.js). Each is a paid call, so one at a time
+// per villa and at most LISTING_EXTRACTS_PER_HOUR an hour. The pasted text is
+// not logged.
+//   503  ANTHROPIC_API_KEY not set     400  no text, or too short or long
+//   404  no such villa      409  one already running for the villa
+//   429  the hour's are used up        502  no usable answer from Claude
+const EXTRACT_OFF = { error: "Reading listings with Claude is off: ANTHROPIC_API_KEY is not set on the server" };
+const EXTRACT_FAILED = {
+  unavailable: "Claude could not be reached. Try again in a few minutes.",
+  rejected: "The Claude API refused the request. Check ANTHROPIC_API_KEY and the account's credit.",
+  refused: "Claude declined to read this text. Fill in the form by hand.",
+  incomplete: "The answer came back incomplete. Try again with less text.",
+  invalid: "The answer could not be read. Try again.",
+};
+const extractRunning = new Set(); // villa ids
+app.post("/api/properties/:villaId/competitors/extract", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const advisor = priceAdvisor;
+  if (!advisor) return res.status(503).json(EXTRACT_OFF);
+  const input = validInput(res, listingTextSchema, req.body);
+  if (!input) return;
+  const { villaId } = req.params;
+  if (extractRunning.has(villaId)) {
+    return res.status(409).json({ error: "Claude is already reading a listing for this villa. Wait for it to finish." });
+  }
+  extractRunning.add(villaId);
+  try {
+    if (!(await getPropertyByVillaId(villaId))) return res.status(404).json(PROPERTY_NOT_FOUND);
+    const slot = await takeRateLimitSlot({ bucket: "listing-extract", subject: villaId, limit: LISTING_EXTRACTS_PER_HOUR, windowMinutes: 60 });
+    if (!slot.allowed) {
+      return sendTooMany(res, slot.retryAfterSeconds, {
+        error: `At most ${LISTING_EXTRACTS_PER_HOUR} listings read per villa an hour. Try again later or fill in the form by hand.`,
+      });
+    }
+    let answer;
+    try {
+      answer = await advisor.advise(listingExtractRequest(input.text, { today: todayInVillaTz() }));
+    } catch (error) {
+      if (!(error instanceof PriceAdvisorError)) throw error;
+      console.error(`[listing-extract] ${villaId}: ${error.kind}${error.status ? ` (HTTP ${error.status})` : ""}: ${error.message}`);
+      return res.status(502).json({ error: EXTRACT_FAILED[error.kind] ?? EXTRACT_FAILED.unavailable });
+    }
+    const extracted = readListingExtract(answer.output);
+    if (!extracted) {
+      console.error(`[listing-extract] ${villaId}: the answer is not an object`);
+      return res.status(502).json({ error: EXTRACT_FAILED.invalid });
+    }
+    res.json({ ...extracted, model: answer.model });
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error("Reading a listing failed:", error.message);
+    res.status(500).json({ error: "Failed to read the listing" });
+  } finally {
+    extractRunning.delete(villaId);
   }
 });
 

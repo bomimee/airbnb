@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, ExternalLink, Pencil, Search, Sparkles, Trash2 } from "lucide-react";
+import { AlertTriangle, ClipboardPaste, ExternalLink, Pencil, Search, Sparkles, Trash2 } from "lucide-react";
 import { useAuth, useVillas } from "../context/contexts";
+import { extractNoticeOf, formWithExtract } from "../utils/listingPaste";
 import { formatUsd, taxPercent } from "../utils/villaHelpers";
 import { todayInVillaTz } from "../../lib/dates.js";
 
@@ -10,6 +11,9 @@ import { todayInVillaTz } from "../../lib/dates.js";
 // server (lib/marketComparison.js). Host only (AdminContent).
 // Below the comparison, a summary and suggestions from Claude on the host's
 // click (PLAN P2-7, lib/priceAdvice.js). They change no price.
+// Above the add form, the host may paste the text of a listing page they
+// opened; Claude fills the form from it for the host to check and save (PLAN
+// P2-10, lib/listingExtract.js). Still no page is opened by the site.
 
 const box = { padding: "12px 14px", borderRadius: "12px", fontSize: "13px", marginBottom: "16px" };
 const warningBox = {
@@ -170,6 +174,9 @@ export default function CompetitorListings({ villaId, villaName }) {
   // written for), and the state of asking for one, per villa.
   const [advice, setAdvice] = useState(null);
   const [adviceState, setAdviceState] = useState({ villaId: null, busy: false, error: null });
+  // The pasted page text and the state of reading it, per villa.
+  const [pasteText, setPasteText] = useState("");
+  const [pasteState, setPasteState] = useState({ villaId: null, busy: false, error: null, notice: null });
 
   // Reload when the villa's saved prices or bedroom count change elsewhere.
   const pricingKey = JSON.stringify(villaProperties[villaId] ?? null);
@@ -246,6 +253,26 @@ export default function CompetitorListings({ villaId, villaName }) {
   // The site has no style for disabled buttons; this one says why it is off.
   const adviceDisabled = !adviceAvailable || !comparison || comparison.similarCount === 0 || asking;
 
+  const extractAvailable = report?.listingExtract?.available === true;
+  const reading = pasteState.villaId === villaId && pasteState.busy;
+  const pasteError = pasteState.villaId === villaId ? pasteState.error : null;
+  const pasteNotice = pasteState.villaId === villaId ? pasteState.notice : null;
+  const readPastedListing = async () => {
+    setPasteState({ villaId, busy: true, error: null, notice: null });
+    const res = await apiRequest(`/api/properties/${encodeURIComponent(villaId)}/competitors/extract`, {
+      method: "POST",
+      body: { text: pasteText },
+    });
+    if (!res.ok) {
+      const wait = res.status === 429 && res.data.retryAfterSeconds ? ` (${Math.ceil(res.data.retryAfterSeconds / 60)}분 뒤 다시)` : "";
+      setPasteState({ villaId, busy: false, error: `${res.data.error || `HTTP ${res.status}`}${wait}`, notice: null });
+      return;
+    }
+    setForm((current) => formWithExtract(current, res.data.fields));
+    setMessage(null);
+    setPasteState({ villaId, busy: false, error: null, notice: extractNoticeOf(res.data, { linkMissing: form.url.trim() === "" }) });
+  };
+
   const askForAdvice = async () => {
     setAdviceState({ villaId, busy: true, error: null });
     const askedFor = comparisonKey;
@@ -279,7 +306,7 @@ export default function CompetitorListings({ villaId, villaName }) {
       <div style={infoBox}>
         Airbnb·Booking.com 등에서 비슷한 숙소를 찾아 링크와 가격을 적어 두면 우리 요금과 비교합니다. 사이트는 링크를
         열지 않습니다. 날짜와 인원을 넣고 검색했을 때 보이는 1박 요금(청소비·세금 제외)을 USD로 적고, 할인은 7박·28박을
-        넣어 보면 확인할 수 있습니다.
+        넣어 보면 확인할 수 있습니다. 숙소 페이지의 글을 복사해 아래에 붙여 넣으면 Claude가 칸을 채워 줍니다.
         {comparison && comparison.bedrooms !== null && <> 침실 {comparison.bedrooms}개인 숙소만 비교에 들어갑니다.</>}
       </div>
 
@@ -499,6 +526,54 @@ export default function CompetitorListings({ villaId, villaName }) {
             </p>
           ) : (
             <>
+              <div style={{ ...infoBox, marginBottom: "12px" }}>
+                <label
+                  htmlFor={`competitor-${villaId}-paste`}
+                  style={{ ...labelStyle, display: "flex", alignItems: "center", gap: "6px", fontWeight: 700 }}
+                >
+                  <ClipboardPaste size={14} /> 숙소 페이지 글을 붙여 넣으면 Claude가 아래 칸을 채웁니다
+                </label>
+                <textarea
+                  id={`competitor-${villaId}-paste`}
+                  className="form-control"
+                  rows={4}
+                  maxLength={report?.listingExtract?.maxLength}
+                  placeholder="Airbnb·Booking.com 등에서 날짜·인원을 넣고 연 숙소 페이지에서 Ctrl+A, Ctrl+C로 복사한 글을 여기에 붙여 넣으세요."
+                  value={pasteText}
+                  onChange={(e) => setPasteText(e.target.value)}
+                  style={{ margin: "6px 0 8px", fontSize: "12.5px", width: "100%", boxSizing: "border-box", resize: "vertical" }}
+                />
+                <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    style={smallButton}
+                    onClick={readPastedListing}
+                    disabled={!extractAvailable || reading || pasteText.trim().length < 20}
+                  >
+                    <Sparkles size={13} /> {reading ? "Claude가 읽는 중..." : "Claude로 칸 채우기"}
+                  </button>
+                  <span style={{ fontSize: "12px", color: "var(--gray-500)" }}>
+                    {extractAvailable
+                      ? `붙여 넣은 글만 Claude에 보냅니다. 저장은 하지 않으니 채운 값을 확인한 뒤 ${editingId ? "저장" : "추가"}을 누르세요. 한 번에 유료 호출 한 번, 빌라마다 한 시간에 ${report.listingExtract.perHour}번까지.`
+                      : "서버에 ANTHROPIC_API_KEY가 없어 꺼져 있습니다. 아래 칸에 직접 넣으세요."}
+                  </span>
+                </div>
+                {pasteError && (
+                  <p role="alert" style={{ margin: "8px 0 0", color: "var(--accent)", fontSize: "12.5px" }}>
+                    {pasteError}
+                  </p>
+                )}
+                {pasteNotice && (
+                  <div role="status" style={{ margin: "8px 0 0", fontSize: "12.5px", color: "var(--gray-700)" }}>
+                    {pasteNotice.map((line) => (
+                      <p key={line} style={{ margin: "2px 0" }}>
+                        {line}
+                      </p>
+                    ))}
+                  </div>
+                )}
+              </div>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px" }}>
                 {FIELDS.map(({ key, label, type, options, wide, ...attributes }) => (
                   <div key={key} className="form-group" style={{ marginBottom: 0, gridColumn: wide ? "1 / -1" : undefined }}>
