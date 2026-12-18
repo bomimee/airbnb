@@ -1320,6 +1320,48 @@ test("018: refunds remember what a retry took off for refunds made at the provid
   });
 });
 
+test("020: payments and refunds get PayPal's fee, unknown (NULL) for existing rows; no value changes", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("019"), ...quiet });
+    const guestId = (await pool.query(`INSERT INTO users (email, name, role) VALUES ('g@example.test', 'G', 'guest') RETURNING id`)).rows[0].id;
+    await pool.query("INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('v', 'V', 180, 4)");
+    const bookingId = (
+      await pool.query(
+        `INSERT INTO bookings (booking_number, villa_id, guest_id, check_in_date, check_out_date, nights,
+           price_per_night, total_amount, payment_status, booking_status)
+         VALUES ('BK-1', 'v', $1, '2031-07-01', '2031-07-03', 2, 180, 453.20, 'refunded', 'confirmed')
+         RETURNING id`,
+        [guestId],
+      )
+    ).rows[0].id;
+    const paymentId = (
+      await pool.query(
+        `INSERT INTO payments (booking_id, provider, provider_reference, provider_capture_id, amount, amount_minor, currency, status)
+         VALUES ($1, 'paypal', 'ORDER-1', 'CAPTURE-1', 453.20, 45320, 'USD', 'refunded') RETURNING id`,
+        [bookingId],
+      )
+    ).rows[0].id;
+    await pool.query(
+      `INSERT INTO refunds (booking_id, payment_id, provider, kind, amount_minor, currency, status)
+       VALUES ($1, $2, 'paypal', 'external', 45320, 'USD', 'succeeded')`,
+      [bookingId, paymentId],
+    );
+    const before = await snapshot(pool);
+
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("020"), ...quiet })).applied, ["020_payment_fees.sql"]);
+    const after = await snapshot(pool);
+    for (const table of Object.keys(before)) {
+      assert.deepEqual(sameColumnsAs(after[table], before[table]), before[table], `${table}: no earlier value changes`);
+    }
+    assert.deepEqual(after.payments.map((row) => row.provider_fee_minor), [null]);
+    assert.deepEqual(after.refunds.map((row) => row.provider_fee_returned_minor), [null]);
+    await assert.rejects(pool.query("UPDATE payments SET provider_fee_minor = -1"), (error) => error.code === "23514");
+    await assert.rejects(pool.query("UPDATE refunds SET provider_fee_returned_minor = -1"), (error) => error.code === "23514");
+    await pool.query("UPDATE payments SET provider_fee_minor = 1236");
+    await pool.query("UPDATE refunds SET provider_fee_returned_minor = 0");
+  });
+});
+
 test("019: booking status changes are checked and recorded from now on; existing bookings keep their values and get no history", async () => {
   await withDatabase(async (pool) => {
     await runMigrations(pool, { dir: await migrationsUpTo("018"), ...quiet });
@@ -1380,6 +1422,7 @@ const PINNED_CHECKSUMS = {
   "017_cancellation_refunds.sql": "2518f94dd44b72de2438e1c2a4ccbb10dcced6b94e474e25360650a1fac6d36e",
   "018_refund_deducted_external.sql": "b745c71a2f91d622365d26c430727bee3b41da2d426e78c99459e0f5ef635a74",
   "019_booking_events.sql": "df973cef74479502a028d810f8cb8fab81c2edb1f7d21ad26197e061ed85ca3b",
+  "020_payment_fees.sql": "2c28e483c2ad1c0e33fc77c9d44304a2f66f8b118da97e90b278dd141085e9c6",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {

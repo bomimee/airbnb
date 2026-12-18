@@ -4,6 +4,7 @@ import { AppContext } from "../context/AppContextStore";
 import AdminContent from "./AdminContent";
 import ChannelCalendars, { ChannelConflictBanner } from "../components/ChannelCalendars";
 import PaymentAttention from "../components/PaymentAttention";
+import RefundHistory from "../components/RefundHistory";
 import {
   TrendingUp,
   DollarSign,
@@ -298,6 +299,7 @@ export default function HostDashboard() {
             </div>
           )}
           <PaymentAttention reloadKey={attentionReload} />
+          <RefundHistory reloadKey={attentionReload} />
 
           {/* Analytics Grid */}
           <div

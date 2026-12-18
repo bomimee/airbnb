@@ -1053,15 +1053,32 @@ export const findPayPalPayment = async ({ orderId = null, captureId = null, invo
 
 // Writes what PayPal said about the capture onto the payment row. `status` is
 // the payment's new status, or null to leave it (a capture still pending).
+// PayPal's fee (P3-7) is kept from a COMPLETED capture in the payment's
+// currency (a PENDING one's breakdown may not be final); a later answer
+// without it leaves the one known.
 export const recordCapture = async (client, paymentId, capture, status) => {
   await client.query(
     `UPDATE payments
         SET provider_capture_id = $2,
             status = COALESCE($3, status),
             metadata = metadata || jsonb_build_object('capture_status', $4::text),
+            provider_fee_minor = CASE WHEN $4::text = 'COMPLETED' AND $6::text = currency
+                                      THEN COALESCE($5::bigint, provider_fee_minor) ELSE provider_fee_minor END,
             updated_at = NOW()
       WHERE id = $1`,
-    [paymentId, capture.id, status, capture.status],
+    [paymentId, capture.id, status, capture.status, capture.feeMinor ?? null, capture.currency ?? null],
+  );
+};
+
+// PayPal's fee on a capture already recorded, from a later answer (a webhook)
+// when the first did not say (P3-7). A known value is never changed. The
+// caller holds the booking's locks.
+export const noteCaptureFee = async (client, paymentId, capture) => {
+  if (capture.status !== "COMPLETED" || !Number.isSafeInteger(capture.feeMinor)) return;
+  await client.query(
+    `UPDATE payments SET provider_fee_minor = $2
+      WHERE id = $1 AND provider_capture_id = $3 AND currency = $4 AND provider_fee_minor IS NULL`,
+    [paymentId, capture.feeMinor, capture.id, capture.currency ?? null],
   );
 };
 
@@ -1162,13 +1179,18 @@ export const queueCancellationRefund = async (client, { bookingId, paymentId, pr
 
 // A refund someone made at the provider (PayPal's dashboard), told by its
 // webhook: recorded against the payment it gave back, so a later cancel does
-// not give it again. The caller locked the booking row.
-export const insertExternalRefund = async (client, { bookingId, paymentId, provider, providerRefundId, amountMinor, currency, status }) => {
+// not give it again. The caller locked the booking row. PayPal's fee given
+// back is kept only for a finished one (recordRefundResult).
+export const insertExternalRefund = async (
+  client,
+  { bookingId, paymentId, provider, providerRefundId, amountMinor, currency, status, feeReturnedMinor = null },
+) => {
   const result = await client.query(
-    `INSERT INTO refunds (booking_id, payment_id, provider, kind, amount_minor, currency, status, provider_refund_id)
-     VALUES ($1, $2, $3, 'external', $4, $5, $6, $7)
+    `INSERT INTO refunds (booking_id, payment_id, provider, kind, amount_minor, currency, status, provider_refund_id,
+       provider_fee_returned_minor)
+     VALUES ($1, $2, $3, 'external', $4, $5, $6, $7, $8)
      RETURNING *`,
-    [bookingId, paymentId, provider, amountMinor, currency, status, providerRefundId],
+    [bookingId, paymentId, provider, amountMinor, currency, status, providerRefundId, status === "succeeded" ? feeReturnedMinor : null],
   );
   const refund = result.rows[0];
   if (status === "succeeded") await applySucceededRefund(client, refund);
@@ -1180,7 +1202,7 @@ export const insertExternalRefund = async (client, { bookingId, paymentId, provi
 // queued), with `deductedExternalMinor` the refunds made at the provider
 // taken off so far (018), and a new attempt number so the provider gets a new
 // request id instead of its stored refusal. What the provider called the
-// failed one stays in last_error.
+// failed one stays in last_error; no fee from it is kept (P3-7).
 export const reopenFailedRefund = async (client, refundId, amountMinor, deductedExternalMinor) => {
   await client.query(
     `UPDATE refunds
@@ -1191,6 +1213,7 @@ export const reopenFailedRefund = async (client, refundId, amountMinor, deducted
             last_error = CASE WHEN provider_refund_id IS NULL THEN last_error
                               ELSE CONCAT_WS(' ', last_error, '(earlier refund ' || provider_refund_id || ')') END,
             provider_refund_id = NULL,
+            provider_fee_returned_minor = NULL,
             updated_at = NOW()
       WHERE id = $1 AND status = 'failed'`,
     [refundId, amountMinor, deductedExternalMinor],
@@ -1259,21 +1282,61 @@ const applySucceededRefund = async (client, refund) => {
 
 // Records PayPal's answer to a refund. `succeeded` only after PayPal reports
 // it done (invariant 7); then the payment and booking say what came back
-// (applySucceededRefund).
-export const recordRefundResult = async (client, refundId, { status, providerRefundId = null, error = null }) => {
+// (applySucceededRefund). `feeReturnedMinor`: the part of PayPal's fee it gave
+// back (P3-7), when it said. Kept only for a finished refund: what a failed or
+// unfinished answer says is not what a retry or a later answer gives back.
+export const recordRefundResult = async (client, refundId, { status, providerRefundId = null, error = null, feeReturnedMinor = null }) => {
   const result = await client.query(
     `UPDATE refunds
         SET status = $2,
             provider_refund_id = COALESCE($3, provider_refund_id),
             last_error = $4,
+            provider_fee_returned_minor = CASE WHEN $6::boolean THEN COALESCE($5::bigint, provider_fee_returned_minor) END,
             updated_at = NOW()
       WHERE id = $1
       RETURNING *`,
-    [refundId, status, providerRefundId, error],
+    [refundId, status, providerRefundId, error, feeReturnedMinor, status === "succeeded"],
   );
   const refund = result.rows[0];
   if (refund && status === "succeeded") await applySucceededRefund(client, refund);
   return refund;
+};
+
+// The part of PayPal's fee a refund gave back, from a later answer (a webhook)
+// when the first did not say (P3-7). A known value is never changed.
+export const noteRefundFeeReturned = async (client, refundId, feeReturnedMinor) => {
+  if (feeReturnedMinor === null || feeReturnedMinor === undefined) return;
+  await client.query(
+    "UPDATE refunds SET provider_fee_returned_minor = $2 WHERE id = $1 AND provider_fee_returned_minor IS NULL",
+    [refundId, feeReturnedMinor],
+  );
+};
+
+// The host's refund history (PLAN P3-7): payments with a refund that finished
+// in the last `days` days, newest first, at most `limit`, with all their
+// finished refunds and PayPal's fees. A refund in another currency than its
+// payment (a capture PayPal took in another currency, refunded as taken) is
+// left out: its amounts cannot be added to the payment's. Booking numbers
+// only, no guest details.
+export const getRefundHistory = async (days, limit) => {
+  const result = await pool.query(
+    `SELECT p.id AS payment_id, p.booking_id, b.booking_number, p.amount_minor, p.currency, p.provider_fee_minor,
+            json_agg(json_build_object(
+              'id', r.id, 'kind', r.kind, 'amount_minor', r.amount_minor,
+              'fee_returned_minor', r.provider_fee_returned_minor, 'refunded_at', r.updated_at
+            ) ORDER BY r.updated_at, r.id) AS refunds,
+            MAX(r.updated_at) AS last_refunded_at
+       FROM refunds r
+       JOIN payments p ON p.id = r.payment_id
+       JOIN bookings b ON b.id = p.booking_id
+      WHERE r.status = 'succeeded' AND r.currency = p.currency
+      GROUP BY p.id, b.booking_number
+     HAVING MAX(r.updated_at) >= NOW() - make_interval(days => $1)
+      ORDER BY MAX(r.updated_at) DESC, p.id DESC
+      LIMIT $2`,
+    [days, limit],
+  );
+  return result.rows;
 };
 
 // The payment of a capture.

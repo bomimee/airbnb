@@ -54,6 +54,7 @@ import {
   getBookingForPayment,
   getPayingPayment,
   getPaymentAttention,
+  getRefundHistory,
   getRefundById,
   lockBookingRow,
   queueCancellationRefund,
@@ -94,6 +95,7 @@ import { calendarDays } from "./lib/availability.js";
 import { firstNightCharge, nightlyRateDetail, stayQuote, villaFees, weekendPriceOf } from "./lib/pricing.js";
 import { cancellationOutcome, cancellationPolicyFor, policyRefund, readCancellationPolicy } from "./lib/cancellation.js";
 import { formatMinorUnits, toMinorUnits } from "./lib/payments/money.js";
+import { refundCosts } from "./lib/payments/fees.js";
 import { bookingWindowEnd, stayRuleError, stayRulesOf, stayRulesOn } from "./lib/stayRules.js";
 import { minNightsOn, seasonDatesText } from "./lib/seasons.js";
 import { hostCalendarDays } from "./lib/hostCalendar.js";
@@ -2063,6 +2065,78 @@ app.get("/api/payments/attention", authenticate, requireRole("host", "admin"), a
   } catch (error) {
     console.error("Failed to list payments needing attention:", error);
     res.status(500).json({ error: "Failed to list payments needing attention" });
+  }
+});
+
+// The host's refund history (PLAN P3-7): payments with a refund that finished
+// in the last `days` days (1–365, default 90). For each, what the guest got
+// back and what the host lost: PayPal's fee less what PayPal gave back with
+// the refunds. A fee PayPal did not report is null (unknown), never 0. The
+// newest REFUND_HISTORY_LIMIT payments only; `truncated` says there were more
+// (the totals then cover those shown).
+const REFUND_HISTORY_LIMIT = 200;
+app.get("/api/payments/refunds", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const { days: daysText = "90" } = req.query;
+  if (typeof daysText !== "string" || !/^\d{1,3}$/.test(daysText) || Number(daysText) < 1 || Number(daysText) > 365) {
+    return res.status(400).json({ error: "days must be a whole number from 1 to 365" });
+  }
+  const days = Number(daysText);
+  try {
+    const found = await getRefundHistory(days, REFUND_HISTORY_LIMIT + 1);
+    const truncated = found.length > REFUND_HISTORY_LIMIT;
+    const rows = found.slice(0, REFUND_HISTORY_LIMIT);
+    const orNull = (minor, currency) => (minor === null ? null : amountOf(minor, currency));
+    // Sums per currency, in minor units: what guests got back, and what the
+    // host lost (null while any payment's is unknown).
+    const sums = new Map();
+    const entries = rows.map((row) => {
+      const refunds = row.refunds.map((refund) => ({
+        id: Number(refund.id),
+        kind: refund.kind,
+        amountMinor: Number(refund.amount_minor),
+        feeReturnedMinor: refund.fee_returned_minor === null ? null : Number(refund.fee_returned_minor),
+        refundedAt: refund.refunded_at,
+      }));
+      const costs = refundCosts({ feeMinor: row.provider_fee_minor === null ? null : Number(row.provider_fee_minor), refunds });
+      const sum = sums.get(row.currency) ?? { refundedMinor: 0, feeKeptMinor: 0 };
+      sum.refundedMinor += costs.refundedMinor;
+      sum.feeKeptMinor = sum.feeKeptMinor === null || costs.feeKeptMinor === null ? null : sum.feeKeptMinor + costs.feeKeptMinor;
+      sums.set(row.currency, sum);
+      return { row, refunds, costs };
+    });
+    res.json({
+      days,
+      truncated,
+      totals: [...sums].map(([currency, sum]) => ({
+        currency,
+        refunded: amountOf(sum.refundedMinor, currency),
+        feeKept: orNull(sum.feeKeptMinor, currency),
+      })),
+      payments: entries.map(({ row, refunds, costs }) => {
+        const { currency } = row;
+        return {
+          paymentId: row.payment_id,
+          bookingId: row.booking_id,
+          bookingNumber: row.booking_number,
+          currency,
+          charged: amountOf(Number(row.amount_minor), currency),
+          fee: orNull(costs.feeMinor, currency),
+          refunded: amountOf(costs.refundedMinor, currency),
+          feeReturned: orNull(costs.feeReturnedMinor, currency),
+          feeKept: orNull(costs.feeKeptMinor, currency),
+          refunds: refunds.map((refund) => ({
+            id: refund.id,
+            kind: refund.kind,
+            amount: amountOf(refund.amountMinor, currency),
+            feeReturned: orNull(refund.feeReturnedMinor, currency),
+            refundedAt: refund.refundedAt,
+          })),
+        };
+      }),
+    });
+  } catch (error) {
+    console.error("Failed to list refund history:", error);
+    res.status(500).json({ error: "Failed to list refund history" });
   }
 });
 
