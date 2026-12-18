@@ -232,7 +232,7 @@ export default function Home() {
           >
             Escape to Sentilow—two Balinese twin villas in center of Seminyak
             area. Enjoy private pools, curated Balinese hospitality, and
-            breathtaking cliffside views.
+            Seminyak Beach just minutes away.
           </p>
 
           {/* Quick Search Widget */}

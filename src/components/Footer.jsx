@@ -226,7 +226,7 @@ export default function Footer() {
                 }}
               />
               <span>
-                Jalan Pantai Suluban, Uluwatu, Pecatu, Bali 80361, Indonesia
+                Seminyak, Bali, Indonesia
               </span>
             </li>
             <li style={{ display: "flex", alignItems: "center", gap: "8px" }}>
