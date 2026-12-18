@@ -141,6 +141,8 @@ export const AppProvider = ({ children }) => {
           guests: booking.guests,
           totalPrice: Number(booking.total_amount),
           userEmail: userEmail || booking.guest_email || "",
+          // A payment hold whose time is up is "Expired" until the server
+          // marks it cancelled (PLAN P3-4, #43).
           status:
             booking.booking_status === "confirmed"
               ? "Confirmed"
@@ -149,7 +151,9 @@ export const AppProvider = ({ children }) => {
                 : booking.booking_status === "cancelled"
                   ? "Cancelled"
                   : booking.booking_status === "pending"
-                    ? "Pending"
+                    ? booking.hold_lapsed
+                      ? "Expired"
+                      : "Pending"
                     : booking.booking_status,
           createdAt: booking.created_at,
         }));

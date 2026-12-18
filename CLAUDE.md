@@ -30,7 +30,7 @@
 | `npm run lint` | 전체 ESLint 출력(기존 오류 포함) |
 | `npm run migrate` | `.env`의 DB에 [sql/migrations/](sql/migrations/)를 적용(`-- --status`는 조회만). **소유자가 배포 때 실행한다.** 에이전트는 실행하지 않는다(가드가 막는다). 서버는 적용 안 된 마이그레이션이 있으면 부팅을 거부한다 |
 
-테스트는 [tests/helpers/testEnv.js](tests/helpers/testEnv.js)가 파일마다 임시 PostgreSQL을 띄우고 마이그레이션을 적용한 뒤 실제 Express 앱을 붙인다. 결제사 호출은 꺼져 있다. 시간대는 발리(`Asia/Makassar`)로 고정된다.
+테스트는 [tests/helpers/testEnv.js](tests/helpers/testEnv.js)가 파일마다 임시 PostgreSQL을 띄우고 마이그레이션을 적용한 뒤 실제 Express 앱을 붙인다. 결제사 호출은 꺼져 있다. 시간대는 발리(`Asia/Makassar`)로 고정된다. `db.js`를 쓰는 모듈(`server.js`, `db.js`, `lib/jobs.js`, `lib/channelSync.js`, `lib/payments/checkout.js`)은 테스트 파일 맨 위에서 import하지 않고 `startTestEnv()` 뒤에 `await import()`로 불러온다. 먼저 불러오면 `.env`의 DB로 연결이 만들어지므로 `db.js`가 시작을 거부한다(PLAN #79).
 
 ## 절대 규칙
 

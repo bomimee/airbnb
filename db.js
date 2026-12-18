@@ -12,8 +12,26 @@ import {
   REHOLD_WINDOW_MINUTES,
 } from "./lib/holds.js";
 import { checkInput, villaCapacitySchema, villaPriceSchema } from "./lib/validation.js";
+import { PAYPAL_ACTOR, STATUS_REASONS, SYSTEM_ACTOR } from "./lib/bookingStatus.js";
 
 dotenv.config();
+
+// Under `node --test`, refuse any database but a local one. A test that imports
+// db.js (even indirectly, e.g. through lib/jobs.js) before startTestEnv() sets
+// DATABASE_URL would otherwise build the pool from `.env`, and the test setup
+// would then migrate and write to that database (2026-12-18 incident).
+const isLoopbackDatabase = (url) => {
+  try {
+    return ["127.0.0.1", "localhost", "[::1]"].includes(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+};
+if (process.env.NODE_TEST_CONTEXT && !isLoopbackDatabase(process.env.DATABASE_URL)) {
+  throw new Error(
+    "Tests may only use a local database. Import db.js (and modules that import it) after startTestEnv().",
+  );
+}
 
 const { Pool, types } = pkg;
 
@@ -178,9 +196,16 @@ export const takeRateLimitSlot = ({ bucket, subject, limit, windowMinutes }) =>
     return { allowed: true };
   });
 
+// A payment hold whose time is up, before the hold-expiry job (or the next
+// write to the villa) marks it cancelled: lists show it as expired, not as a
+// booking in progress (PLAN P3-4, #43).
+const holdLapsed = (alias = "") =>
+  `(${alias}booking_status = 'pending' AND (${alias}hold_expires_at IS NULL OR ${alias}hold_expires_at <= NOW()))`;
+
 export const getBookingsByUserId = async (userId) => {
   const result = await pool.query(
-    `SELECT id, booking_number, villa_id, check_in_date, check_out_date, guests, nights, price_per_night, total_amount, payment_status, booking_status, created_at
+    `SELECT id, booking_number, villa_id, check_in_date, check_out_date, guests, nights, price_per_night, total_amount, payment_status, booking_status,
+            hold_expires_at, ${holdLapsed()} AS hold_lapsed, created_at
      FROM bookings
      WHERE guest_id = $1
      ORDER BY created_at DESC`,
@@ -191,7 +216,8 @@ export const getBookingsByUserId = async (userId) => {
 
 export const getAllBookings = async () => {
   const result = await pool.query(
-    `SELECT b.id, b.booking_number, b.villa_id, b.guest_id, u.email AS guest_email, b.check_in_date, b.check_out_date, b.guests, b.nights, b.price_per_night, b.total_amount, b.payment_status, b.booking_status, b.created_at
+    `SELECT b.id, b.booking_number, b.villa_id, b.guest_id, u.email AS guest_email, b.check_in_date, b.check_out_date, b.guests, b.nights, b.price_per_night, b.total_amount, b.payment_status, b.booking_status,
+            b.hold_expires_at, ${holdLapsed("b.")} AS hold_lapsed, b.created_at
      FROM bookings b
      LEFT JOIN users u ON u.id = b.guest_id
      ORDER BY b.created_at DESC`,
@@ -248,6 +274,13 @@ const withLocks = async (keys, work) => {
   }
 };
 
+// Names who changes a booking's status in this transaction, and why (PLAN
+// P3-4): the trigger from 019 records them with every change in
+// booking_events. Call it in the transaction, right before the statement
+// that changes a status (a later one in the same transaction may name another).
+const actAs = (client, actor, reason) =>
+  client.query("SELECT set_config('sentilow.actor', $1, true), set_config('sentilow.reason', $2, true)", [actor, reason]);
+
 const conflict = (message) => Object.assign(new Error(message), { status: 409 });
 const inMinutes = (seconds) => {
   const minutes = Math.max(1, Math.ceil(seconds / 60));
@@ -256,14 +289,34 @@ const inMinutes = (seconds) => {
 
 // Pending bookings of the villa whose hold lapsed become cancelled (kept, not
 // deleted). Call under the villa lock before writing nights: the exclusion
-// constraint still counts them. P3-4 also runs this on a schedule.
-const cancelHoldsThatLapsed = (db, villaId) =>
-  db.query(
+// constraint still counts them. The hold-expiry job also runs it (P3-4,
+// expireLapsedHolds).
+const cancelHoldsThatLapsed = async (client, villaId) => {
+  await actAs(client, SYSTEM_ACTOR, STATUS_REASONS.holdLapsed);
+  return client.query(
     `UPDATE bookings SET booking_status = 'cancelled', updated_at = NOW()
-      WHERE villa_id = $1 AND booking_status = 'pending'
-        AND (hold_expires_at IS NULL OR hold_expires_at <= NOW())`,
+      WHERE villa_id = $1 AND ${holdLapsed()}`,
     [villaId],
   );
+};
+
+// The hold-expiry job (PLAN P3-4): every villa's lapsed holds, each under its
+// villa's lock. Returns how many were cancelled. Safe to run twice at once:
+// the second finds nothing left.
+export const expireLapsedHolds = async () => {
+  const villas = await pool.query(`SELECT DISTINCT villa_id FROM bookings WHERE ${holdLapsed()}`);
+  let cancelled = 0;
+  for (const { villa_id: villaId } of villas.rows) {
+    // A villa busy past the lock wait is left to the next run; the others go on.
+    try {
+      const result = await withLocks([villaLock(villaId)], (client) => cancelHoldsThatLapsed(client, villaId));
+      cancelled += result.rowCount;
+    } catch (error) {
+      console.error(`[jobs] hold expiry: villa ${villaId} skipped this run: ${error.message}`);
+    }
+  }
+  return cancelled;
+};
 
 // Stays and blocks are [start, end) ranges of nights, so two ranges share a
 // night when each starts before the other ends.
@@ -607,6 +660,7 @@ export const applyCalendarImport = ({ villaId, calendarId, stays, fetchedAt, tod
              AND b.start_date = s.start_date AND b.end_date = s.end_date)`,
       feed,
     );
+    await actAs(client, SYSTEM_ACTOR, STATUS_REASONS.channelBlock);
     const holds = await client.query(
       `UPDATE bookings SET booking_status = 'cancelled', updated_at = NOW()
         WHERE villa_id = $1 AND booking_status = 'pending' AND NOT ${CAPTURE_IN_PROGRESS}
@@ -695,6 +749,9 @@ export const createBookingHold = ({
   totalAmount,
   firstNightAmount,
   cancellationPolicy,
+  // Who asks (PLAN P3-4, booking_events), e.g. "guest:12"; a host's own hold
+  // says "host:3", as the host's cancel does.
+  actor = `guest:${guestId}`,
 }) =>
   withLocks([guestLock(guestId), villaLock(villaId)], async (client) => {
     await cancelHoldsThatLapsed(client, villaId);
@@ -776,6 +833,7 @@ export const createBookingHold = ({
 
     // The guest's own hold on these exact nights that is about to end: replaced,
     // unless PayPal is still processing a payment for it (that one comes back above).
+    await actAs(client, actor, STATUS_REASONS.holdReplaced);
     await client.query(
       `UPDATE bookings SET booking_status = 'cancelled', updated_at = NOW()
         WHERE guest_id = $1 AND villa_id = $2 AND check_in_date = $3 AND check_out_date = $4
@@ -783,6 +841,7 @@ export const createBookingHold = ({
       [guestId, villaId, checkInDate, checkOutDate],
     );
 
+    await actAs(client, actor, STATUS_REASONS.holdLimit);
     await client.query(
       `UPDATE bookings SET booking_status = 'cancelled', updated_at = NOW()
         WHERE id IN (
@@ -800,6 +859,7 @@ export const createBookingHold = ({
 
     // Timestamp-based prefix + random suffix: practically collision-free
     const bookingNumber = `BK-${Date.now().toString(36).toUpperCase()}${Math.floor(100 + Math.random() * 900)}`;
+    await actAs(client, actor, STATUS_REASONS.holdCreated);
     try {
       const result = await client.query(
         `INSERT INTO bookings (
@@ -1008,6 +1068,7 @@ export const recordCapture = async (client, paymentId, capture, status) => {
 // Confirms a pending booking; the caller holds withBookingLocked and decided
 // with lib/payments/settle.js that this payment confirms it.
 export const confirmBookingPaid = async (client, bookingId) => {
+  await actAs(client, PAYPAL_ACTOR, STATUS_REASONS.paid);
   const result = await client.query(
     `UPDATE bookings SET payment_status = 'paid', booking_status = 'confirmed', updated_at = NOW()
       WHERE id = $1 AND booking_status = 'pending'
@@ -1279,20 +1340,12 @@ export const setWebhookEventOutcome = async (client, id, outcome) => {
   await client.query("UPDATE webhook_events SET outcome = $2 WHERE id = $1", [id, outcome]);
 };
 
-export const cancelBooking = async (bookingId, guestId) => {
-  const result = await pool.query(
-    `UPDATE bookings
-     SET booking_status = 'cancelled',
-         updated_at = NOW()
-     WHERE id = $1 AND guest_id = $2 AND booking_status IN ('confirmed', 'pending')
-     RETURNING id, booking_number, villa_id, guest_id, check_in_date, check_out_date, guests, nights, price_per_night, total_amount, payment_status, booking_status, created_at`,
-    [bookingId, guestId],
-  );
-  return result.rows[0] || null;
-};
-
-export const cancelBookingForHost = async (bookingId, db = pool) => {
-  const result = await db.query(
+// A confirmed or pending booking cancelled by `actor` (a guest or the host:
+// lib/bookingStatus.js actorOf), in the caller's transaction. Null when it was
+// neither.
+export const cancelBookingForHost = async (bookingId, client, actor) => {
+  await actAs(client, actor, STATUS_REASONS.cancelled);
+  const result = await client.query(
     `UPDATE bookings
      SET booking_status = 'cancelled',
          updated_at = NOW()
@@ -1303,8 +1356,11 @@ export const cancelBookingForHost = async (bookingId, db = pool) => {
   return result.rows[0] || null;
 };
 
-export const cancelPendingBooking = async (bookingId, db = pool) => {
-  const result = await db.query(
+// A payment hold released by `actor`, in the caller's transaction. Null when
+// the booking was no longer pending.
+export const cancelPendingBooking = async (bookingId, client, actor) => {
+  await actAs(client, actor, STATUS_REASONS.released);
+  const result = await client.query(
     `UPDATE bookings
      SET booking_status = 'cancelled',
          updated_at = NOW()
@@ -1323,12 +1379,55 @@ export const getBookingById = async (bookingId) => {
   return result.rows[0] || null;
 };
 
-export const completePastBookings = async () => {
+// The stay-completion job (PLAN P3-4): confirmed stays whose checkout day has
+// come (`today` in the villa's time zone, todayInVillaTz, #33) are completed,
+// the same day cancelling them stops (lib/cancellation.js STAY_ENDED). Returns
+// how many. Safe to run twice at once: the second finds them completed.
+export const completeEndedStays = (today) =>
+  withTransaction(async (client) => {
+    await actAs(client, SYSTEM_ACTOR, STATUS_REASONS.stayEnded);
+    const result = await client.query(
+      `UPDATE bookings SET booking_status = 'completed', updated_at = NOW()
+        WHERE booking_status = 'confirmed' AND check_out_date <= $1::date`,
+      [today],
+    );
+    return result.rowCount || 0;
+  });
+
+// For the PayPal check jobs (PLAN P3-4): what has waited at least `minutes`
+// since it last changed.
+//   unsent refunds: queued, PayPal never answered (sent again with the same id)
+//   pending captures: PayPal said PENDING; the payment of a booking's order
+//     (not one recorded for the host to check: asking again changes nothing)
+//   pending refunds: PayPal has them (its id is recorded) and said PENDING
+export const unsentRefundIdsOlderThan = async (minutes) => {
   const result = await pool.query(
-    `UPDATE bookings SET booking_status = 'completed', updated_at = NOW()
-     WHERE booking_status = 'confirmed' AND check_out_date < CURRENT_DATE`,
+    `SELECT id FROM refunds
+      WHERE status = 'pending' AND provider_refund_id IS NULL AND updated_at <= NOW() - make_interval(mins => $1)
+      ORDER BY id`,
+    [minutes],
   );
-  return result.rowCount || 0;
+  return result.rows.map((row) => row.id);
+};
+export const pendingCapturesOlderThan = async (minutes) => {
+  const result = await pool.query(
+    `SELECT id, booking_id, provider_reference AS order_id FROM payments
+      WHERE provider = 'paypal' AND provider_capture_id IS NOT NULL AND status = 'pending'
+        AND metadata->>'capture_status' = 'PENDING'
+        AND updated_at <= NOW() - make_interval(mins => $1)
+      ORDER BY id`,
+    [minutes],
+  );
+  return result.rows;
+};
+export const pendingRefundIdsOlderThan = async (minutes) => {
+  const result = await pool.query(
+    `SELECT id FROM refunds
+      WHERE status = 'pending' AND provider_refund_id IS NOT NULL AND updated_at <= NOW() - make_interval(mins => $1)
+      ORDER BY id`,
+    [minutes],
+  );
+  return result.rows.map((row) => row.id);
 };
 
 export const getPropertyByVillaId = async (villaId) => {

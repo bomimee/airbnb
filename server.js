@@ -19,7 +19,6 @@ import {
   cancelBookingForHost,
   cancelPendingBooking,
   getBookingById,
-  completePastBookings,
   getAllBlockedDates,
   getTakenRanges,
   createBlockUnlessBooked,
@@ -111,6 +110,8 @@ import {
 import { buildCalendar, exportUid, icalTimestamp } from "./lib/ical.js";
 import { checkFeedUrl, FeedError } from "./lib/icalFetch.js";
 import { EMPTY_FEED_HELD, startCalendarSyncSchedule, SYNC_INTERVAL_MINUTES, syncExternalCalendar } from "./lib/channelSync.js";
+import { startJobSchedule } from "./lib/jobs.js";
+import { actorOf } from "./lib/bookingStatus.js";
 import {
   availabilityQuerySchema,
   blockRequestSchema,
@@ -1757,6 +1758,7 @@ app.post("/api/bookings", authenticate, async (req, res) => {
       totalAmount: total.totalAmount,
       firstNightAmount,
       cancellationPolicy,
+      actor: actorOf(req.user),
     });
 
     res.status(reused ? 200 : 201).json({ booking, priceBreakdown: total });
@@ -1964,7 +1966,9 @@ app.post("/api/bookings/:id/cancel", authenticate, async (req, res) => {
       const plan = await planCancellation(locked, req.user, { ...options, db: client });
       if (plan.refused) return { refused: plan.refused };
       if (plan.action !== shown.action || plan.refundMinor !== shown.refundMinor || plan.currency !== shown.currency) return { changed: true };
-      const cancelled = plan.action === "release" ? await cancelPendingBooking(booking.id, client) : await cancelBookingForHost(booking.id, client);
+      const actor = actorOf(req.user);
+      const cancelled =
+        plan.action === "release" ? await cancelPendingBooking(booking.id, client, actor) : await cancelBookingForHost(booking.id, client, actor);
       if (!cancelled) return { changed: true };
       if (plan.action !== "refund" || plan.refundMinor === 0) return { plan, refundId: null };
       const { payment } = plan;
@@ -2245,10 +2249,8 @@ export const startServer = async (port = PORT) => {
       await migrateVillaConfigsToNewTables();
       // Refunds queued before a restart that never reached PayPal (P3-3).
       if (paymentAdapter) await retryUnsentRefunds(paymentAdapter);
-      const completed = await completePastBookings();
-      if (completed > 0) {
-        console.log(`[Bookings] ${completed} past bookings marked as completed`);
-      }
+      // Ended stays are completed by the stay-completion job, first run 10
+      // seconds after boot (P3-4): a busy row then delays it, not the boot.
     }
   } catch (error) {
     console.error("Failed to initialize database:", error);
@@ -2268,6 +2270,8 @@ export const startServer = async (port = PORT) => {
   });
   // Other channels' calendars, every SYNC_INTERVAL_MINUTES (PLAN P1-7).
   startCalendarSyncSchedule();
+  // Hold expiry, stay completion, refund resends and PayPal checks (PLAN P3-4).
+  startJobSchedule({ getAdapter: () => paymentAdapter });
   return server;
 };
 

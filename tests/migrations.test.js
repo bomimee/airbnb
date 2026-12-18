@@ -110,6 +110,7 @@ const hasUniqueIndexOnVillaId = async (pool) =>
 
 const APP_TABLES = [
   "availability_blocks",
+  "booking_events",
   "bookings",
   "competitor_listings",
   "date_pricing",
@@ -1319,6 +1320,42 @@ test("018: refunds remember what a retry took off for refunds made at the provid
   });
 });
 
+test("019: booking status changes are checked and recorded from now on; existing bookings keep their values and get no history", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("018"), ...quiet });
+    const guestId = (await pool.query(`INSERT INTO users (email, name, role) VALUES ('g@example.test', 'G', 'guest') RETURNING id`)).rows[0].id;
+    await pool.query("INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('v', 'V', 180, 4)");
+    const booking = async (number, night, status) =>
+      (
+        await pool.query(
+          `INSERT INTO bookings (booking_number, villa_id, guest_id, check_in_date, check_out_date, nights,
+             price_per_night, total_amount, payment_status, booking_status)
+           VALUES ($1, 'v', $2, '2031-07-01'::date + $3::int, '2031-07-03'::date + $3::int, 2, 180, 360, 'paid', $4)
+           RETURNING id`,
+          [number, guestId, night, status],
+        )
+      ).rows[0].id;
+    const confirmed = await booking("BK-1", 0, "confirmed");
+    const done = await booking("BK-2", 3, "completed");
+    const before = await snapshot(pool);
+
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("019"), ...quiet })).applied, ["019_booking_events.sql"]);
+    const after = await snapshot(pool);
+    for (const table of Object.keys(before)) {
+      assert.deepEqual(sameColumnsAs(after[table], before[table]), before[table], `${table}: no earlier value changes`);
+    }
+    assert.equal((await pool.query("SELECT COUNT(*)::int AS n FROM booking_events")).rows[0].n, 0);
+
+    await pool.query("UPDATE bookings SET booking_status = 'completed' WHERE id = $1", [confirmed]);
+    await assert.rejects(
+      pool.query("UPDATE bookings SET booking_status = 'confirmed' WHERE id = $1", [done]),
+      (error) => error.code === "23514" && error.constraint === "booking_status_transition",
+    );
+    const events = await pool.query("SELECT booking_id, from_status, to_status, actor, reason FROM booking_events ORDER BY id");
+    assert.deepEqual(events.rows, [{ booking_id: confirmed, from_status: "confirmed", to_status: "completed", actor: "unknown", reason: null }]);
+  });
+});
+
 // Checksums of migrations that may already be applied somewhere. Editing one of
 // these files (even a comment) makes the production server refuse to boot, so it
 // must fail here, before deploying. Add each new file; change an existing value
@@ -1342,6 +1379,7 @@ const PINNED_CHECKSUMS = {
   "016_first_night_known.sql": "3af050d6c0e14a20471f198837890fe525b3dc61a6933bcbe22dcb383b752d73",
   "017_cancellation_refunds.sql": "2518f94dd44b72de2438e1c2a4ccbb10dcced6b94e474e25360650a1fac6d36e",
   "018_refund_deducted_external.sql": "b745c71a2f91d622365d26c430727bee3b41da2d426e78c99459e0f5ef635a74",
+  "019_booking_events.sql": "df973cef74479502a028d810f8cb8fab81c2edb1f7d21ad26197e061ed85ca3b",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {
