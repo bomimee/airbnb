@@ -16,6 +16,8 @@ import HostDashboard from "./views/HostDashboard";
 import BookingView from "./views/BookingView";
 import FindBooking from "./views/FindBooking";
 import BookingAccess from "./views/BookingAccess";
+import VerifyEmail from "./views/VerifyEmail";
+import EmailConfirmBanner from "./components/EmailConfirmBanner";
 
 // The site's pages (PLAN P4-1). Each has its own address, so a reload, the
 // back button and a shared link open the same page:
@@ -26,6 +28,7 @@ import BookingAccess from "./views/BookingAccess";
 //   /bookings/:bookingNumber a booking's page, for its guest or the host
 //   /bookings/find           finding a booking without signing in (P4-2)
 //   /bookings/access#<token> a booking opened from the emailed link
+//   /verify-email#<token>    confirming an email address (P4-7)
 //   /account                 the guest's bookings
 //   /host, /host/content     the host's dashboard and content editor
 // The hosting must answer every path with index.html (Vite's dev server and
@@ -111,6 +114,12 @@ function BookingAccessPage(props) {
   return <BookingAccess key={hash} {...props} />;
 }
 
+// The same for the link that confirms an email address.
+function VerifyEmailPage(props) {
+  const { hash } = useLocation();
+  return <VerifyEmail key={hash} {...props} />;
+}
+
 // A new page starts at the top, or at the section its address names (#...).
 // A page that only rewrites its own address (replace) stays where it is.
 function ScrollManager() {
@@ -150,6 +159,7 @@ function Layout() {
     >
       <ScrollManager />
       <Navbar onOpenAuth={openAuth} />
+      <EmailConfirmBanner />
       <main style={{ flex: 1 }}>
         <Routes>
           <Route path="/" element={<Home />} />
@@ -173,6 +183,7 @@ function Layout() {
           <Route path="/bookings/find" element={<FindBooking />} />
           <Route path="/bookings/access" element={<BookingAccessPage onOpenAuth={openAuth} />} />
           <Route path="/bookings/:bookingNumber" element={<BookingView onOpenAuth={openAuth} />} />
+          <Route path="/verify-email" element={<VerifyEmailPage onOpenAuth={openAuth} />} />
           <Route path="/account" element={signedIn(<GuestDashboard />)} />
           <Route path="/host/*" element={signedIn(<HostDashboard />, { host: true })} />
           <Route path="*" element={<NotFound />} />

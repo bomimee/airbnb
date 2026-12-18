@@ -48,6 +48,16 @@ export const AuthProvider = ({ children }) => {
 
   const logout = useCallback(() => applyToken(null), [applyToken]);
 
+  // The signed-in user again from the server, e.g. once they have confirmed
+  // their email address (PLAN P4-7). Kept only if still signed in as them.
+  // Resolves once it is in.
+  const refreshUser = useCallback(async () => {
+    const token = tokenRef.current;
+    if (!token) return;
+    const res = await apiFetch("/api/auth/me", { token });
+    if (res.ok && tokenRef.current === token) setCurrentUser(res.data.user);
+  }, []);
+
   // The stored token's user, or signed out when the server refuses it.
   useEffect(() => {
     if (!authToken) return undefined;
@@ -99,7 +109,8 @@ export const AuthProvider = ({ children }) => {
       const res = await apiFetch(path, { method: "POST", body });
       if (!res.ok) return { success: false, message: errorOf(res, failure) };
       applyToken(res.data.token, res.data.user);
-      return { success: true, user: res.data.user };
+      // After signing up: whether the email that confirms the address went out.
+      return { success: true, user: res.data.user, verificationEmailSent: res.data.verificationEmailSent };
     },
     [applyToken],
   );
@@ -116,8 +127,8 @@ export const AuthProvider = ({ children }) => {
   const isHost = Boolean(currentUser && ["host", "admin"].includes(currentUser.role));
 
   const value = useMemo(
-    () => ({ currentUser, authToken, authStatus, isHost, getToken, login, register, logout, apiRequest }),
-    [currentUser, authToken, authStatus, isHost, getToken, login, register, logout, apiRequest],
+    () => ({ currentUser, authToken, authStatus, isHost, getToken, login, register, logout, refreshUser, apiRequest }),
+    [currentUser, authToken, authStatus, isHost, getToken, login, register, logout, refreshUser, apiRequest],
   );
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 };

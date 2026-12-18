@@ -70,7 +70,7 @@ export const startTestEnv = async () => {
   }
 
   const db = await import("../../db.js");
-  const { app } = await import("../../server.js");
+  const { app, mailSettled } = await import("../../server.js");
   await db.migrateSchema({ log: () => {} });
 
   const server = app.listen(0, "127.0.0.1");
@@ -106,7 +106,10 @@ export const startTestEnv = async () => {
     addressCounter += 1;
     return `198.18.${Math.floor(addressCounter / 250)}.${(addressCounter % 250) + 1}`;
   };
-  const createUser = async ({ role = "guest", name = "Test User" } = {}) => {
+  // Accounts have confirmed their email address (PLAN P4-7) unless a test asks
+  // for `verified: false`. The sign-up email, when a test set a mailer, has
+  // gone out before this returns.
+  const createUser = async ({ role = "guest", name = "Test User", verified = true } = {}) => {
     const email = `${role}-${randomUUID()}@example.test`;
     const password = "correct-horse-battery";
     const res = await api("/api/auth/register", {
@@ -118,6 +121,8 @@ export const startTestEnv = async () => {
     if (role !== "guest") {
       await pool.query("UPDATE users SET role = $1 WHERE id = $2", [role, user.id]);
     }
+    if (verified) await pool.query("UPDATE users SET email_verified_at = NOW() WHERE id = $1", [user.id]);
+    await mailSettled();
     return { id: Number(user.id), email, password, token: res.json.token, role };
   };
 

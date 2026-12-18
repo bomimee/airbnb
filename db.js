@@ -132,7 +132,7 @@ export const upsertVillaConfigs = async (configs) => {
 
 export const getUserByEmail = async (email) => {
   const result = await pool.query(
-    `SELECT id, email, name, google_id, password_hash, role FROM users WHERE email = $1 LIMIT 1`,
+    `SELECT id, email, name, google_id, password_hash, role, email_verified_at FROM users WHERE email = $1 LIMIT 1`,
     [email],
   );
   return result.rows[0] || null;
@@ -140,7 +140,7 @@ export const getUserByEmail = async (email) => {
 
 export const getUserByGoogleId = async (googleId) => {
   const result = await pool.query(
-    `SELECT id, email, name, google_id, role FROM users WHERE google_id = $1 LIMIT 1`,
+    `SELECT id, email, name, google_id, role, email_verified_at FROM users WHERE google_id = $1 LIMIT 1`,
     [googleId],
   );
   return result.rows[0] || null;
@@ -148,7 +148,7 @@ export const getUserByGoogleId = async (googleId) => {
 
 export const getUserById = async (id) => {
   const result = await pool.query(
-    `SELECT id, email, name, google_id, role FROM users WHERE id = $1 LIMIT 1`,
+    `SELECT id, email, name, google_id, role, email_verified_at FROM users WHERE id = $1 LIMIT 1`,
     [id],
   );
   return result.rows[0] || null;
@@ -164,10 +164,54 @@ export const createUser = async ({
   const result = await pool.query(
     `INSERT INTO users (name, email, google_id, password_hash, role)
      VALUES ($1, $2, $3, $4, $5)
-     RETURNING id, email, name, google_id, role`,
+     RETURNING id, email, name, google_id, role, email_verified_at`,
     [name, email, google_id, password_hash, role],
   );
   return result.rows[0];
+};
+
+// ───────────── Confirming an email address (PLAN P4-7) ─────────────
+
+// Keeps a link that confirms `email` for the account, for `hours`. Only the
+// SHA-256 of the link's token is stored.
+export const createEmailVerification = async ({ userId, email, tokenHash, hours }) => {
+  await pool.query(
+    `INSERT INTO email_verifications (user_id, email, token_hash, expires_at)
+     VALUES ($1, $2, $3, NOW() + make_interval(hours => $4))`,
+    [userId, email, tokenHash, hours],
+  );
+};
+
+// Uses a confirmation link and confirms its account's address: the account's
+// id, or null when there is no such link, it has expired or been used, or the
+// account's address is no longer the one it was sent to. One statement, so of
+// two requests with one link only one uses it. An address keeps the time it
+// was first confirmed.
+export const redeemEmailVerification = async (tokenHash) => {
+  const result = await pool.query(
+    `WITH used AS (
+       UPDATE email_verifications v SET used_at = NOW()
+         FROM users u
+        WHERE v.token_hash = $1 AND v.used_at IS NULL AND v.expires_at > NOW()
+          AND u.id = v.user_id AND u.email = v.email
+       RETURNING v.user_id, v.email
+     )
+     UPDATE users SET email_verified_at = COALESCE(users.email_verified_at, NOW())
+       FROM used
+      WHERE users.id = used.user_id AND users.email = used.email
+      RETURNING users.id`,
+    [tokenHash],
+  );
+  return result.rows[0] ? Number(result.rows[0].id) : null;
+};
+
+// Confirms the account's address while it is still `email` (Google sign-in,
+// when Google says it verified that address).
+export const confirmEmailOf = async (userId, email) => {
+  await pool.query(
+    "UPDATE users SET email_verified_at = COALESCE(email_verified_at, NOW()) WHERE id = $1 AND email = $2",
+    [userId, email],
+  );
 };
 
 // ───────────── Rate limits (PLAN P1-8; P5-2 builds on this) ─────────────
@@ -1479,6 +1523,7 @@ export const findBookingByNumberAndEmail = async (bookingNumber, email) => {
     `SELECT b.id, b.booking_number, u.email
        FROM bookings b JOIN users u ON u.id = b.guest_id
       WHERE lower(b.booking_number) = lower($1) AND lower(u.email) = lower($2)
+        AND u.email_verified_at IS NOT NULL
       ORDER BY (b.booking_number = $1) DESC, b.id
       LIMIT 1`,
     [bookingNumber, email],

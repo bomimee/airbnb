@@ -43,7 +43,8 @@ export default function FindBooking() {
             <p style={{ lineHeight: 1.6, marginBottom: "16px" }}>{state.message}</p>
             <p style={{ color: "var(--gray-500)", fontSize: "14px", lineHeight: 1.6 }}>
               No email after a few minutes? Check your spam folder, and that the booking number and email are the ones
-              you booked with.
+              you booked with. We only send it to an email address that has been confirmed: if you have not confirmed
+              yours, sign in and use the link at the top of the page.
             </p>
             <button className="btn btn-secondary" style={{ marginTop: "20px" }} onClick={() => setState({ phase: "form" })}>
               Try again

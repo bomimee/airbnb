@@ -33,3 +33,7 @@ export const findBookingPath = (bookingNumber) =>
 // Where an emailed booking link opens (the server writes the same address,
 // with the link's token after "#").
 export const bookingAccessPath = "/bookings/access";
+
+// Where the link that confirms an email address opens (PLAN P4-7; the server
+// writes the same address, with the link's token after "#").
+export const verifyEmailPath = "/verify-email";

@@ -83,6 +83,9 @@ import {
   createCompetitorListing,
   updateCompetitorListing,
   deleteCompetitorListing,
+  createEmailVerification,
+  redeemEmailVerification,
+  confirmEmailOf,
 } from "./db.js";
 import {
   listingFromRow,
@@ -95,7 +98,15 @@ import { PRICE_ADVICE_PER_HOUR, priceAdviceRequest, readPriceAdvice } from "./li
 import { claudePriceAdvisorFromEnv, PriceAdvisorError } from "./lib/priceAdvisor/claude.js";
 import { mailSettings } from "./lib/mailer/config.js";
 import { mailerFromEnv } from "./lib/mailer/resend.js";
-import { bookingAccessEmail } from "./lib/mailer/templates.js";
+import { bookingAccessEmail, emailVerificationEmail } from "./lib/mailer/templates.js";
+import {
+  googleSignInConfirms,
+  VERIFY_EMAILS_ALL_PER_HOUR,
+  VERIFY_EMAILS_PER_ACCOUNT_PER_DAY,
+  VERIFY_EMAILS_PER_ACCOUNT_PER_HOUR,
+  VERIFY_EMAILS_PER_ADDRESS_PER_HOUR,
+  VERIFY_LINK_HOURS,
+} from "./lib/emailVerification.js";
 import { requireJwtSecret } from "./lib/secrets.js";
 import { limitSubjectOf, trustProxySetting } from "./lib/clientAddress.js";
 import { MAX_SIGNUPS_PER_IP_PER_HOUR } from "./lib/holds.js";
@@ -140,8 +151,10 @@ import {
   checkInput,
   competitorListingSchema,
   competitorParamSchema,
+  emailVerificationSchema,
   externalCalendarSchema,
   paypalCaptureSchema,
+  registrationSchema,
   priceDatesSchema,
   priceRuleEditSchema,
   priceRuleParamSchema,
@@ -223,6 +236,10 @@ const afterAnswering = (label, work) => {
 
 // Resolves once all such work started so far has finished. For tests.
 export const mailSettled = () => Promise.all([...mailsInFlight]);
+
+// What is stored of an emailed link's token: its SHA-256, so the stored rows
+// cannot be turned back into links.
+const tokenHashOf = (token) => createHash("sha256").update(token, "utf8").digest("hex");
 
 app.use(cors({ origin: ORIGIN }));
 
@@ -646,9 +663,12 @@ app.post("/api/auth/register", async (req, res) => {
   if (!name || !email || !password) {
     return res.status(400).json({ error: "Missing registration fields" });
   }
+  // The site emails this address (P4-7): one plain address only.
+  const checked = validInput(res, registrationSchema, { email });
+  if (!checked) return;
 
   try {
-    const existing = await getUserByEmail(email);
+    const existing = await getUserByEmail(checked.email);
     if (existing) {
       return res.status(409).json({ error: "Email already registered" });
     }
@@ -658,9 +678,11 @@ app.post("/api/auth/register", async (req, res) => {
     }
 
     const passwordHash = await bcrypt.hash(password, SALT_ROUNDS);
-    const user = await createUser({ name, email, password_hash: passwordHash });
+    const user = await createUser({ name, email: checked.email, password_hash: passwordHash });
     const token = createToken(user);
-    res.json({ user, token });
+    // The link that confirms the address goes out after the answer (P4-7).
+    const verificationEmailSent = await sendEmailConfirmation(user);
+    res.json({ user, token, verificationEmailSent });
   } catch (error) {
     console.error("Registration failed:", error);
     res.status(500).json({ error: "Registration failed" });
@@ -753,6 +775,7 @@ app.get("/auth/google/callback", async (req, res) => {
 
     // find or create user
     let user = await getUserByGoogleId(googleId);
+    const foundByGoogleId = Boolean(user);
     if (!user) {
       // try find by email first
       user = await getUserByEmail(email);
@@ -765,6 +788,8 @@ app.get("/auth/google/callback", async (req, res) => {
       }
       user = await createUser({ name, email, google_id: googleId });
     }
+    // An address Google says it verified needs no link (P4-7).
+    if (googleSignInConfirms(info, user, { foundByGoogleId })) await confirmEmailOf(user.id, user.email);
 
     const token = createToken(user);
     const target = `${FRONTEND_ORIGIN}/?token=${encodeURIComponent(token)}`;
@@ -777,6 +802,102 @@ app.get("/auth/google/callback", async (req, res) => {
 
 app.get("/api/auth/me", authenticate, async (req, res) => {
   res.json({ user: req.user });
+});
+
+// ───────────── Confirming a guest's email address (PLAN P4-7, #87) ─────────────
+// A guest confirms the address on their account by opening a link sent to
+// it, before they can hold dates: their booking emails and the emailed
+// booking link (P4-2) go to that address.
+
+// Emails the account a link that confirms its address, after the answer.
+// False when it is not sent: there is no email to send it with, or more
+// confirmation emails went out in the last hour than sign-ups need (logged).
+let confirmationsPausedLoggedAt = 0;
+const sendEmailConfirmation = async (user) => {
+  if (!mailer) return false;
+  const send = mailer;
+  try {
+    const slot = await takeRateLimitSlot({ bucket: "verify-email-all", subject: "all", limit: VERIFY_EMAILS_ALL_PER_HOUR, windowMinutes: 60 });
+    if (!slot.allowed) {
+      if (Date.now() - confirmationsPausedLoggedAt > 10 * 60 * 1000) {
+        confirmationsPausedLoggedAt = Date.now();
+        console.warn(
+          `[mail] email confirmations paused: ${VERIFY_EMAILS_ALL_PER_HOUR} went out in the last hour, more than sign-ups need. Someone may be using sign-up to send email.`,
+        );
+      }
+      return false;
+    }
+  } catch (error) {
+    console.error("[mail] an email confirmation link failed:", error.message);
+    return false;
+  }
+  afterAnswering("an email confirmation link", async () => {
+    // 256 random bits; the link carries it after "#", so it never reaches a
+    // server log or another site's Referer.
+    const token = randomBytes(32).toString("base64url");
+    await createEmailVerification({ userId: user.id, email: user.email, tokenHash: tokenHashOf(token), hours: VERIFY_LINK_HOURS });
+    const link = `${FRONTEND_ORIGIN}/verify-email#${token}`;
+    await send.send({ to: user.email, ...emailVerificationEmail({ link, hours: VERIFY_LINK_HOURS }) });
+  });
+  return true;
+};
+
+// Opens a confirmation link: once, before it expires, and only for the
+// address it was sent to. It does not sign in.
+app.post("/api/auth/verify-email", async (req, res) => {
+  const input = validInput(res, emailVerificationSchema, req.body);
+  if (!input) return;
+  try {
+    const userId = await redeemEmailVerification(tokenHashOf(input.token));
+    if (!userId) {
+      return res.status(410).json({
+        error: "This link has expired or has been used. Sign in to send yourself a new one.",
+        code: "LINK_GONE",
+      });
+    }
+    res.json({ verified: true });
+  } catch (error) {
+    console.error("Confirming an email address failed:", error);
+    res.status(500).json({ error: "Your email address could not be confirmed. Please try again." });
+  }
+});
+
+// A new confirmation link for the signed-in account: a few an hour.
+app.post("/api/auth/resend-verification", authenticate, async (req, res) => {
+  if (req.user.email_verified_at) return res.json({ alreadyVerified: true });
+  if (!mailer) {
+    return res.status(503).json({
+      error: "We cannot send email right now. Please try again later or contact us.",
+      code: "MAIL_OFF",
+    });
+  }
+  try {
+    // From this network address over all its accounts, then this account in
+    // the hour and the day.
+    const limits = [
+      { bucket: "verify-email-ip", subject: limitSubjectOf(req.ip), limit: VERIFY_EMAILS_PER_ADDRESS_PER_HOUR, windowMinutes: 60 },
+      { bucket: "verify-email-account", subject: String(req.user.id), limit: VERIFY_EMAILS_PER_ACCOUNT_PER_HOUR, windowMinutes: 60 },
+      { bucket: "verify-email-account-day", subject: String(req.user.id), limit: VERIFY_EMAILS_PER_ACCOUNT_PER_DAY, windowMinutes: 24 * 60 },
+    ];
+    for (const limit of limits) {
+      const slot = await takeRateLimitSlot(limit);
+      if (!slot.allowed) {
+        return sendTooMany(res, slot.retryAfterSeconds, {
+          error: "We have already sent you several links. Please check your inbox and spam folder, or try again later.",
+          code: "TOO_MANY_VERIFICATION_EMAILS",
+        });
+      }
+    }
+    if (!(await sendEmailConfirmation(req.user))) {
+      return res.status(503).json({ error: "We cannot send email right now. Please try again later or contact us.", code: "MAIL_BUSY" });
+    }
+    res.status(202).json({
+      message: `We are sending a new link to ${req.user.email}. It works once, for ${VERIFY_LINK_HOURS} hours. If it has not arrived in a few minutes, check your spam folder.`,
+    });
+  } catch (error) {
+    console.error("Sending an email confirmation link failed:", error);
+    res.status(500).json({ error: "The link could not be sent. Please try again." });
+  }
 });
 
 app.get("/api/villa-configs", async (req, res) => {
@@ -1780,6 +1901,13 @@ app.post("/api/bookings", authenticate, async (req, res) => {
   // dropped here (invariant 4).
   const input = validInput(res, bookingRequestSchema, req.body);
   if (!input) return;
+  // Booking emails go to the account's address, so it is confirmed first (P4-7).
+  if (!req.user.email_verified_at) {
+    return res.status(403).json({
+      error: "Please confirm your email address before booking. Open the link we sent you, or send yourself a new one from the top of the page.",
+      code: "EMAIL_NOT_VERIFIED",
+    });
+  }
   const { villaId, checkInDate, checkOutDate, guests } = input;
 
   try {
@@ -1925,8 +2053,6 @@ const LOOKUPS_PER_BOOKING_PER_HOUR = 3;
 // View tokens have their own key, derived from JWT_SECRET: a sign-in token is
 // never taken for a view token, nor a view token for a sign-in.
 const VIEW_TOKEN_KEY = createHmac("sha256", JWT_SECRET).update("sentilow booking-view token").digest();
-
-const tokenHashOf = (token) => createHash("sha256").update(token, "utf8").digest("hex");
 
 // A payment on the booking page: what it took, in the currency it charged.
 const paymentView = (payment) => {
@@ -2634,7 +2760,9 @@ export const startServer = async (port = PORT) => {
     : "off";
   console.log(`[payments] ${payments}`);
   console.log(`[price-advice] ${priceAdvisor ? `on (${priceAdvisor.model})` : "off: ANTHROPIC_API_KEY is not set"}`);
-  console.log(`[mail] ${mailer ? mailer.provider : `off: ${mailSettings(process.env).problem}; guests cannot find a booking by email`}`);
+  console.log(
+    `[mail] ${mailer ? mailer.provider : `off: ${mailSettings(process.env).problem}; guests cannot find a booking by email, and new guests cannot confirm their email address, so they cannot book`}`,
+  );
   const server = app.listen(port, () => {
     console.log(`Server listening on http://localhost:${server.address().port}`);
   });

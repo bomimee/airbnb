@@ -115,6 +115,7 @@ const APP_TABLES = [
   "bookings",
   "competitor_listings",
   "date_pricing",
+  "email_verifications",
   "external_calendars",
   "ical_exports",
   "payments",
@@ -1372,6 +1373,38 @@ test("020: payments and refunds get PayPal's fee, unknown (NULL) for existing ro
   });
 });
 
+test("022: accounts get an unconfirmed email address (NULL), whatever an older email_verified column says; links are checked; no value changes", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("021"), ...quiet });
+    // What the `test` branch's runner left in some databases (#37).
+    await pool.query("ALTER TABLE users ADD COLUMN email_verified BOOLEAN NOT NULL DEFAULT false");
+    const guestId = (
+      await pool.query("INSERT INTO users (email, name, role, email_verified) VALUES ('g@example.test', 'G', 'guest', true) RETURNING id")
+    ).rows[0].id;
+    const before = await snapshot(pool);
+
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("022"), ...quiet })).applied, ["022_email_verification.sql"]);
+    const after = await snapshot(pool);
+    for (const table of Object.keys(before)) {
+      assert.deepEqual(sameColumnsAs(after[table], before[table]), before[table], `${table}: no earlier value changes`);
+    }
+    assert.deepEqual(after.users.map((row) => row.email_verified_at), [null]);
+    assert.deepEqual(after.email_verifications, []);
+
+    const addLink = (tokenHash, { userId = guestId, hours = 24 } = {}) =>
+      pool.query(
+        `INSERT INTO email_verifications (user_id, email, token_hash, expires_at)
+         VALUES ($1, 'g@example.test', $2, NOW() + make_interval(hours => $3))`,
+        [userId, tokenHash, hours],
+      );
+    await addLink("a".repeat(64));
+    await assert.rejects(addLink("a".repeat(64)), (error) => error.code === "23505", "a token is stored once");
+    await assert.rejects(addLink("not a hash"), (error) => error.code === "23514");
+    await assert.rejects(addLink("b".repeat(64), { hours: 0 }), (error) => error.code === "23514", "it expires after it is made");
+    await assert.rejects(addLink("c".repeat(64), { userId: 999999 }), (error) => error.code === "23503");
+  });
+});
+
 test("019: booking status changes are checked and recorded from now on; existing bookings keep their values and get no history", async () => {
   await withDatabase(async (pool) => {
     await runMigrations(pool, { dir: await migrationsUpTo("018"), ...quiet });
@@ -1434,6 +1467,7 @@ const PINNED_CHECKSUMS = {
   "019_booking_events.sql": "df973cef74479502a028d810f8cb8fab81c2edb1f7d21ad26197e061ed85ca3b",
   "020_payment_fees.sql": "2c28e483c2ad1c0e33fc77c9d44304a2f66f8b118da97e90b278dd141085e9c6",
   "021_booking_details.sql": "aabff58eca425576cc28a0b0e4bdf0505f7c10338757d6a0181cc0160134a408",
+  "022_email_verification.sql": "171b64b411e37377322f51894feb3cdd90d8c97742518fd5f77b464cad75a4e9",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {

@@ -77,6 +77,12 @@ if (users.rows[0].n === 0) {
   });
   console.log("[dev-local] seeded host@local.test / guest@local.test (password: localdev123)");
 }
+// The seeded accounts have confirmed their email address (PLAN P4-7), also in
+// a local database made before that. Accounts signed up locally have not:
+// their link is printed below with the other emails.
+await pool.query(
+  "UPDATE users SET email_verified_at = NOW() WHERE email IN ('host@local.test', 'guest@local.test') AND email_verified_at IS NULL",
+);
 await pool.end();
 
 const { startServer } = await import("../../server.js");
