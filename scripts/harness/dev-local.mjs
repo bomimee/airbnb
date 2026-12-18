@@ -11,6 +11,8 @@
 // PAYPAL_ENV=sandbox; live PayPal keys stop it from starting.
 // ANTHROPIC_API_KEY is blanked too, so the price summary (P2-7) makes no paid
 // call; `npm run dev:local -- --claude` keeps it.
+// Emails are printed to this console, never sent (P4-2): the booking lookup's
+// link shows up here.
 import { existsSync } from "node:fs";
 import path from "node:path";
 import dotenv from "dotenv";
@@ -19,6 +21,7 @@ import bcrypt from "bcrypt";
 import pkg from "pg";
 import { devLocalPaymentEnv } from "../../lib/payments/config.js";
 import { devLocalAdvisorEnv } from "../../lib/priceAdvisor/claude.js";
+import { devLocalMailEnv } from "../../lib/mailer/config.js";
 
 const PG_PORT = Number(process.env.DEV_PG_PORT || 54329);
 
@@ -31,10 +34,12 @@ dotenv.config();
 try {
   const payment = devLocalPaymentEnv(process.env, { paypalSandbox: process.argv.includes("--paypal-sandbox") });
   const advisor = devLocalAdvisorEnv(process.env, { claude: process.argv.includes("--claude") });
+  const mail = devLocalMailEnv();
   // Blank, not deleted: db.js and server.js call dotenv.config() again.
-  Object.assign(process.env, payment.overrides, advisor.overrides);
+  Object.assign(process.env, payment.overrides, advisor.overrides, mail.overrides);
   console.log(`[dev-local] ${payment.notice}`);
   console.log(`[dev-local] ${advisor.notice}`);
+  console.log(`[dev-local] ${mail.notice}`);
 } catch (error) {
   console.error(`[dev-local] ${error.message}`);
   process.exit(1);
@@ -72,6 +77,12 @@ if (users.rows[0].n === 0) {
   });
   console.log("[dev-local] seeded host@local.test / guest@local.test (password: localdev123)");
 }
+// The seeded accounts have confirmed their email address (PLAN P4-7), also in
+// a local database made before that. Accounts signed up locally have not:
+// their link is printed below with the other emails.
+await pool.query(
+  "UPDATE users SET email_verified_at = NOW() WHERE email IN ('host@local.test', 'guest@local.test') AND email_verified_at IS NULL",
+);
 await pool.end();
 
 const { startServer } = await import("../../server.js");

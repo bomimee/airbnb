@@ -1,7 +1,7 @@
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Calendar, DollarSign, Lock, Pencil, Tag, Trash2, Unlock, X } from "lucide-react";
-import { AppContext } from "../context/AppContextStore";
+import { useAuth, useBookings, useVillas } from "../context/contexts";
 import PriceSeasons, { SeasonForm } from "./PriceSeasons";
 import { newSeasonDraft, seasonBodyOf, seasonDraftOf } from "../utils/seasonForm";
 import {
@@ -46,16 +46,9 @@ const errorBox = {
 };
 
 export default function HostPriceCalendar({ villaId }) {
-  const {
-    apiRequest,
-    villaProperties,
-    datePricing,
-    fetchDatePricing,
-    setPriceForDates,
-    updateDatePricing,
-    removeDatePricing,
-    reloadBlockedDates,
-  } = useContext(AppContext);
+  const { apiRequest } = useAuth();
+  const { villaProperties, datePricing, fetchDatePricing, setPriceForDates, updateDatePricing, removeDatePricing } = useVillas();
+  const { reloadBlockedDates } = useBookings();
   const today = todayInVillaTz();
   const property = villaProperties[villaId] || null;
 

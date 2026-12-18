@@ -1,6 +1,6 @@
-import { useContext, useState } from "react";
+import { useState } from "react";
 import { DollarSign } from "lucide-react";
-import { AppContext } from "../context/AppContextStore";
+import { useVillas } from "../context/contexts";
 import { taxPercent } from "../utils/villaHelpers";
 import { addMonths, todayInVillaTz } from "../../lib/dates.js";
 
@@ -101,7 +101,7 @@ const wholeMonths = (value) => {
 };
 
 export default function VillaPricingForm({ villaId }) {
-  const { villaProperties, updateVillaPricing } = useContext(AppContext);
+  const { villaProperties, updateVillaPricing } = useVillas();
   const pricing = villaProperties[villaId] || null;
   const [draft, setDraft] = useState(() => draftOf(pricing));
   const [saving, setSaving] = useState(false);

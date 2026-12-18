@@ -1,26 +1,35 @@
-import React, { useState, useContext, useEffect } from "react";
-import { AppContext } from "../context/AppContextStore";
+import { useState, useEffect } from "react";
+import { useAuth } from "../context/contexts";
+import { apiUrl } from "../api/client";
 import { X } from "lucide-react";
 
 export default function AuthModal({ isOpen, onClose }) {
-  const { login, register, currentUser } = useContext(AppContext);
+  const { login, register, currentUser } = useAuth();
   const [mode, setMode] = useState("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [name, setName] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  // After signing up: { email, sent }, shown until closed (PLAN P4-7).
+  const [registeredAs, setRegisteredAs] = useState(null);
 
   // Google sign-in finishes in its popup, which hands the token to this tab
-  // (AppContext). Close once this tab is signed in.
+  // (AuthProvider). Close once this tab is signed in, unless it has just
+  // signed up and says to confirm the address.
   useEffect(() => {
-    if (isOpen && currentUser) onClose();
-  }, [isOpen, currentUser, onClose]);
+    if (isOpen && currentUser && !registeredAs) onClose();
+  }, [isOpen, currentUser, registeredAs, onClose]);
+
+  const close = () => {
+    setRegisteredAs(null);
+    onClose();
+  };
 
   if (!isOpen) return null;
 
   const startGoogleOAuth = () => {
-    const oauthUrl = `${import.meta.env.VITE_API_BASE_URL || "http://localhost:4000"}/auth/google`;
+    const oauthUrl = apiUrl("/auth/google");
     // Not "noopener": the popup must reach this tab (window.opener) to sign it
     // in. If popups are blocked, sign in in this tab instead.
     const popup = window.open(oauthUrl, "sentilow-google-sign-in", "width=500,height=700");
@@ -47,6 +56,8 @@ export default function AuthModal({ isOpen, onClose }) {
           setLoading(false);
           return;
         }
+        setRegisteredAs({ email, sent: Boolean(result.verificationEmailSent) });
+        return;
       }
 
       onClose();
@@ -87,7 +98,7 @@ export default function AuthModal({ isOpen, onClose }) {
         }}
       >
         <button
-          onClick={onClose}
+          onClick={close}
           style={{
             position: "absolute",
             top: 16,
@@ -100,6 +111,26 @@ export default function AuthModal({ isOpen, onClose }) {
           <X size={18} />
         </button>
 
+        {registeredAs ? (
+          <div style={{ textAlign: "center" }}>
+            <h3 style={{ fontSize: "22px", color: "var(--primary)", marginBottom: "12px" }}>Confirm your email</h3>
+            <p style={{ color: "var(--gray-600)", fontSize: "14px", lineHeight: 1.6, marginBottom: "20px" }}>
+              {registeredAs.sent ? (
+                <>
+                  Your account is ready. We are sending a link to <strong>{registeredAs.email}</strong>. Open it to
+                  confirm your address: you need to before booking a stay. The link works for 24 hours. Nothing after a
+                  few minutes? Check your spam folder, or send a new link from the top of the page.
+                </>
+              ) : (
+                "Your account is ready, but we could not send the email that confirms your address. You need to confirm it before booking: send yourself a link from the top of the page later."
+              )}
+            </p>
+            <button className="btn btn-primary" style={{ padding: "12px 28px" }} onClick={close}>
+              OK
+            </button>
+          </div>
+        ) : (
+        <>
         <div style={{ textAlign: "center", marginBottom: "18px" }}>
           <h3
             style={{
@@ -238,6 +269,8 @@ export default function AuthModal({ isOpen, onClose }) {
               : "Already have an account? Sign in"}
           </button>
         </form>
+        </>
+        )}
       </div>
     </div>
   );

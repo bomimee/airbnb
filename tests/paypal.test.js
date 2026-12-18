@@ -431,13 +431,12 @@ test("with payments off the checkout says so and nothing is created", async () =
 
 // ───────────── Review findings (P3-3) ─────────────
 
-test("a PayPal-paid booking is not marked refunded when no refund was made (#8)", async () => {
+test("a PayPal-paid booking: the guest cancels online under the policy, the host sees both refunds (#45 lifted by P3-2)", async () => {
   const booking = await hold();
   await capture(booking, (await order(booking)).json.orderId);
 
   const preview = (who) => env.api(`/api/bookings/${booking.id}/cancellation-preview`, { token: who.token });
-  // What the booking's policy gives a guest asking today, shown to the guest
-  // sent to the host and to the host (P3-1 review).
+  // What the booking's policy gives a guest cancelling today.
   const owed = Number(booking.total_amount);
   const asked = policyRefund({
     checkInDate: booking.check_in_date,
@@ -447,23 +446,15 @@ test("a PayPal-paid booking is not marked refunded when no refund was made (#8)"
     policy: DEFAULT_CANCELLATION_POLICY,
   });
   assert.equal(asked.firstNightKeptMinor, undefined, "far enough ahead for a full refund");
-  const policyRefundShown = { refundRate: asked.refundRate, refundAmount: asked.refundMinor / 100, reason: asked.reason };
   assert.deepEqual((await preview(guest)).json, {
-    canCancel: false,
-    code: "CONTACT_HOST",
-    reason: "Paid bookings cannot be cancelled online yet. Please contact the host to cancel.",
-    policyRefund: policyRefundShown,
+    canCancel: true,
+    refundRate: asked.refundRate,
+    refundAmount: asked.refundMinor / 100,
+    currency: "USD",
+    reason: asked.reason,
+    refundIssued: false,
   });
-  const byGuest = await env.api(`/api/bookings/${booking.id}/cancel`, { token: guest.token, body: {} });
-  assert.equal(byGuest.status, 409);
-  assert.equal(byGuest.json.code, "CONTACT_HOST");
-  let current = await bookingRow(booking.id);
-  assert.equal(current.booking_status, "confirmed");
-  assert.equal(current.payment_status, "paid");
-
-  // The host can free the nights. The guest is owed everything back (a host's
-  // cancellation, P3-1), which the host refunds in PayPal: nothing claims it
-  // was refunded here.
+  // The host may refund everything, or what the policy gives a guest who asked.
   assert.deepEqual((await preview(host)).json, {
     canCancel: true,
     refundRate: 1,
@@ -471,19 +462,19 @@ test("a PayPal-paid booking is not marked refunded when no refund was made (#8)"
     currency: "USD",
     reason: "Cancelled by the host: full refund.",
     refundIssued: false,
-    policyRefund: policyRefundShown,
+    policyRefund: { refundRate: asked.refundRate, refundAmount: asked.refundMinor / 100, reason: asked.reason },
   });
-  const byHost = await env.api(`/api/bookings/${booking.id}/cancel`, { token: host.token, body: {} });
-  assert.equal(byHost.status, 200);
-  assert.equal(byHost.json.refundIssued, false);
-  assert.equal(byHost.json.refundAmount, owed);
-  assert.equal(byHost.json.refundRate, 1);
-  current = await bookingRow(booking.id);
-  assert.equal(current.booking_status, "cancelled");
-  assert.equal(current.payment_status, "paid");
-  assert.equal((await paymentsOf(booking.id))[0].status, "succeeded");
-  assert.equal((await refundsOf(booking.id)).length, 0);
-  assert.equal(callsOf("refundCapture").length, 0);
+
+  const byGuest = await env.api(`/api/bookings/${booking.id}/cancel`, { token: guest.token, body: {} });
+  assert.equal(byGuest.status, 200, JSON.stringify(byGuest.json));
+  assert.equal(byGuest.json.refundIssued, true);
+  assert.equal(byGuest.json.refundAmount, asked.refundMinor / 100);
+  const current = await bookingRow(booking.id);
+  assert.deepEqual([current.booking_status, current.payment_status], ["cancelled", "refunded"]);
+  assert.equal((await paymentsOf(booking.id))[0].status, "refunded");
+  const [refund] = await refundsOf(booking.id);
+  assert.deepEqual([refund.kind, refund.status, Number(refund.amount_minor)], ["cancellation", "succeeded", asked.refundMinor]);
+  assert.equal(callsOf("refundCapture").length, 1);
 });
 
 test("after a lost answer the server asks PayPal before saying nobody was charged", async () => {

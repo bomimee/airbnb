@@ -1,5 +1,6 @@
-import React, { useContext, useState } from "react";
-import { AppContext } from "../context/AppContextStore";
+import { useState } from "react";
+import { useLocation, useNavigate } from "react-router";
+import { useAuth } from "../context/contexts";
 import {
   Menu,
   X,
@@ -8,23 +9,26 @@ import {
   Calendar,
   Sliders,
   ChevronDown,
-  Award,
 } from "lucide-react";
 
 export default function Navbar({ onOpenAuth }) {
-  const { currentView, setCurrentView, currentUser, logout } =
-    useContext(AppContext);
+  const { currentUser, logout } = useAuth();
+  const navigate = useNavigate();
+  const { pathname } = useLocation();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [dropdownOpen, setDropdownOpen] = useState(false);
 
+  // Where each menu entry goes (PLAN P4-1).
+  const PATHS = { home: "/", villas: "/#our-villas-section", "host-dashboard": "/host", "guest-dashboard": "/account" };
   const handleNav = (view) => {
-    setCurrentView(view);
+    navigate(PATHS[view]);
     setMobileMenuOpen(false);
     setDropdownOpen(false);
   };
 
   const handleLogout = () => {
     logout();
+    navigate("/");
     setDropdownOpen(false);
     setMobileMenuOpen(false);
   };
@@ -103,11 +107,11 @@ export default function Navbar({ onOpenAuth }) {
         {/* Desktop Menu */}
         <div className="flex align-center gap-3" style={{ display: "flex" }}>
           <button
-            className={`btn-text ${currentView === "home" ? "active" : ""}`}
+            className={`btn-text ${pathname === "/" ? "active" : ""}`}
             onClick={() => handleNav("home")}
             style={{
               color:
-                currentView === "home" ? "var(--secondary)" : "var(--primary)",
+                pathname === "/" ? "var(--secondary)" : "var(--primary)",
             }}
           >
             Home
@@ -115,13 +119,7 @@ export default function Navbar({ onOpenAuth }) {
 
           <button
             className="btn-text"
-            onClick={() => {
-              handleNav("home");
-              setTimeout(() => {
-                const element = document.getElementById("our-villas-section");
-                if (element) element.scrollIntoView({ behavior: "smooth" });
-              }, 100);
-            }}
+            onClick={() => handleNav("villas")}
           >
             Villas
           </button>
@@ -129,7 +127,7 @@ export default function Navbar({ onOpenAuth }) {
           {/* If user is Host or Admin, show Dashboard link */}
           {currentUser && ["host", "admin"].includes(currentUser.role) && (
             <button
-              className={`btn btn-secondary ${currentView === "host-dashboard" ? "active" : ""}`}
+              className={`btn btn-secondary ${pathname.startsWith("/host") ? "active" : ""}`}
               onClick={() => handleNav("host-dashboard")}
               style={{
                 padding: "8px 16px",
@@ -289,16 +287,7 @@ export default function Navbar({ onOpenAuth }) {
           <button
             className="btn-text"
             style={{ textAlign: "left", padding: "12px 0" }}
-            onClick={() => {
-              handleNav("home");
-              setTimeout(
-                () =>
-                  document
-                    .getElementById("our-villas-section")
-                    ?.scrollIntoView({ behavior: "smooth" }),
-                100,
-              );
-            }}
+            onClick={() => handleNav("villas")}
           >
             Villas
           </button>

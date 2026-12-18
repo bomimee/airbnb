@@ -1,9 +1,10 @@
-import React, { useContext } from "react";
-import { AppContext } from "../context/AppContextStore";
+import { useNavigate } from "react-router";
+import { useVillas } from "../context/contexts";
 import { MapPin, Phone, Mail } from "lucide-react";
 
 export default function Footer() {
-  const { setCurrentView, contactEmail } = useContext(AppContext);
+  const { contactEmail, villaIds, villaConfigs } = useVillas();
+  const navigate = useNavigate();
 
   return (
     <footer
@@ -132,7 +133,7 @@ export default function Footer() {
           >
             <li>
               <button
-                onClick={() => setCurrentView("home")}
+                onClick={() => navigate("/")}
                 style={{
                   color: "var(--gray-300)",
                   textDecoration: "none",
@@ -149,18 +150,30 @@ export default function Footer() {
                 Home Page
               </button>
             </li>
+            {villaIds.map((villaId) => (
+              <li key={villaId}>
+                <button
+                  onClick={() => navigate(`/villas/${villaId}`)}
+                  style={{
+                    color: "var(--gray-300)",
+                    textDecoration: "none",
+                    transition: "color 0.2s",
+                    background: "none",
+                    border: "none",
+                    cursor: "pointer",
+                    textAlign: "left",
+                    padding: "0",
+                  }}
+                  onMouseOver={(e) => (e.target.style.color = "var(--secondary)")}
+                  onMouseOut={(e) => (e.target.style.color = "var(--gray-300)")}
+                >
+                  {villaConfigs[villaId]?.name || villaId}
+                </button>
+              </li>
+            ))}
             <li>
               <button
-                onClick={() => {
-                  setCurrentView("home");
-                  setTimeout(
-                    () =>
-                      document
-                        .getElementById("our-villas-section")
-                        ?.scrollIntoView({ behavior: "smooth" }),
-                    100,
-                  );
-                }}
+                onClick={() => navigate("/bookings/find")}
                 style={{
                   color: "var(--gray-300)",
                   textDecoration: "none",
@@ -174,35 +187,7 @@ export default function Footer() {
                 onMouseOver={(e) => (e.target.style.color = "var(--secondary)")}
                 onMouseOut={(e) => (e.target.style.color = "var(--gray-300)")}
               >
-                Sentilow Sunrise
-              </button>
-            </li>
-            <li>
-              <button
-                onClick={() => {
-                  setCurrentView("home");
-                  setTimeout(
-                    () =>
-                      document
-                        .getElementById("our-villas-section")
-                        ?.scrollIntoView({ behavior: "smooth" }),
-                    100,
-                  );
-                }}
-                style={{
-                  color: "var(--gray-300)",
-                  textDecoration: "none",
-                  transition: "color 0.2s",
-                  background: "none",
-                  border: "none",
-                  cursor: "pointer",
-                  textAlign: "left",
-                  padding: "0",
-                }}
-                onMouseOver={(e) => (e.target.style.color = "var(--secondary)")}
-                onMouseOut={(e) => (e.target.style.color = "var(--gray-300)")}
-              >
-                Sentilow Sunset
+                Find a booking
               </button>
             </li>
           </ul>
@@ -241,7 +226,7 @@ export default function Footer() {
                 }}
               />
               <span>
-                Jalan Pantai Suluban, Uluwatu, Pecatu, Bali 80361, Indonesia
+                Jl. Beraban No.69, Kerobokan Kelod, Kec. Kuta Utara, Kabupaten Badung, Bali 80361, Indonesia
               </span>
             </li>
             <li style={{ display: "flex", alignItems: "center", gap: "8px" }}>
@@ -279,7 +264,8 @@ export default function Footer() {
           >
             <li>Check-in: 3:00 PM</li>
             <li>Check-out: 11:00 AM</li>
-            <li>Cancellation: Free up to 14 days before arrival</li>
+            {/* Each villa has its own policy, which the host edits (#75): shown with every quote and booking. */}
+            <li>Cancellation: see the policy shown with your booking</li>
             <li>No smoking inside villas</li>
           </ul>
         </div>

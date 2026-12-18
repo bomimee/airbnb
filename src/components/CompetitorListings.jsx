@@ -1,6 +1,6 @@
-import { useContext, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { AlertTriangle, ExternalLink, Pencil, Search, Sparkles, Trash2 } from "lucide-react";
-import { AppContext } from "../context/AppContextStore";
+import { useAuth, useVillas } from "../context/contexts";
 import { formatUsd, taxPercent } from "../utils/villaHelpers";
 import { todayInVillaTz } from "../../lib/dates.js";
 
@@ -158,7 +158,8 @@ const FIELDS = [
 ];
 
 export default function CompetitorListings({ villaId, villaName }) {
-  const { apiRequest, villaProperties, villaConfigs } = useContext(AppContext);
+  const { apiRequest } = useAuth();
+  const { villaProperties, villaConfigs } = useVillas();
   const [state, setState] = useState({ villaId: null, report: null, error: null });
   const [form, setForm] = useState(EMPTY_FORM);
   const [editingId, setEditingId] = useState(null);

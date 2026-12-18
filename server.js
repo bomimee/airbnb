@@ -1,5 +1,5 @@
 import path from "node:path";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import express from "express";
 import cors from "cors";
@@ -19,8 +19,13 @@ import {
   cancelBookingForHost,
   cancelPendingBooking,
   getBookingById,
-  markBookingRefunded,
-  completePastBookings,
+  getBookingByNumber,
+  getBookingForPage,
+  getBookingMoney,
+  findBookingByNumberAndEmail,
+  createBookingAccessLink,
+  findBookingAccessLink,
+  useBookingAccessLink,
   getAllBlockedDates,
   getTakenRanges,
   createBlockUnlessBooked,
@@ -54,7 +59,13 @@ import {
   deleteVillaReview,
   getSchemaStatus,
   getBookingForPayment,
-  hasSucceededPayment,
+  getPayingPayment,
+  getPaymentAttention,
+  getRefundHistory,
+  getRefundById,
+  lockBookingRow,
+  queueCancellationRefund,
+  withTransaction,
   ensureIcalExportToken,
   getIcalExportToken,
   replaceIcalExportToken,
@@ -72,6 +83,9 @@ import {
   createCompetitorListing,
   updateCompetitorListing,
   deleteCompetitorListing,
+  createEmailVerification,
+  redeemEmailVerification,
+  confirmEmailOf,
 } from "./db.js";
 import {
   listingFromRow,
@@ -82,6 +96,17 @@ import {
 } from "./lib/marketComparison.js";
 import { PRICE_ADVICE_PER_HOUR, priceAdviceRequest, readPriceAdvice } from "./lib/priceAdvice.js";
 import { claudePriceAdvisorFromEnv, PriceAdvisorError } from "./lib/priceAdvisor/claude.js";
+import { mailSettings } from "./lib/mailer/config.js";
+import { mailerFromEnv } from "./lib/mailer/resend.js";
+import { bookingAccessEmail, emailVerificationEmail } from "./lib/mailer/templates.js";
+import {
+  googleSignInConfirms,
+  VERIFY_EMAILS_ALL_PER_HOUR,
+  VERIFY_EMAILS_PER_ACCOUNT_PER_DAY,
+  VERIFY_EMAILS_PER_ACCOUNT_PER_HOUR,
+  VERIFY_EMAILS_PER_ADDRESS_PER_HOUR,
+  VERIFY_LINK_HOURS,
+} from "./lib/emailVerification.js";
 import { requireJwtSecret } from "./lib/secrets.js";
 import { limitSubjectOf, trustProxySetting } from "./lib/clientAddress.js";
 import { MAX_SIGNUPS_PER_IP_PER_HOUR } from "./lib/holds.js";
@@ -91,28 +116,45 @@ import { calendarDays } from "./lib/availability.js";
 import { firstNightCharge, nightlyRateDetail, stayQuote, villaFees, weekendPriceOf } from "./lib/pricing.js";
 import { cancellationOutcome, cancellationPolicyFor, policyRefund, readCancellationPolicy } from "./lib/cancellation.js";
 import { formatMinorUnits, toMinorUnits } from "./lib/payments/money.js";
+import { refundCosts } from "./lib/payments/fees.js";
 import { bookingWindowEnd, stayRuleError, stayRulesOf, stayRulesOn } from "./lib/stayRules.js";
 import { minNightsOn, seasonDatesText } from "./lib/seasons.js";
 import { hostCalendarDays } from "./lib/hostCalendar.js";
 import { paypalAdapterFromEnv, PaymentProviderError } from "./lib/payments/paypal.js";
-import { captureOrderForBooking, createOrderForBooking, handleWebhookEvent, retryUnsentRefunds } from "./lib/payments/checkout.js";
+import {
+  captureOrderForBooking,
+  createOrderForBooking,
+  handleWebhookEvent,
+  REFUNDABLE_PROVIDERS,
+  retryRefund,
+  retryUnsentRefunds,
+  sendRefunds,
+} from "./lib/payments/checkout.js";
 import { buildCalendar, exportUid, icalTimestamp } from "./lib/ical.js";
 import { checkFeedUrl, FeedError } from "./lib/icalFetch.js";
 import { EMPTY_FEED_HELD, startCalendarSyncSchedule, SYNC_INTERVAL_MINUTES, syncExternalCalendar } from "./lib/channelSync.js";
+import { startJobSchedule } from "./lib/jobs.js";
+import { actorOf } from "./lib/bookingStatus.js";
 import {
   availabilityQuerySchema,
   blockRequestSchema,
+  bookingAccessSchema,
+  bookingLookupSchema,
+  bookingNumberParamSchema,
   bookingParamSchema,
   bookingRequestSchema,
   calendarParamSchema,
   calendarQuerySchema,
   calendarSyncSchema,
   cancelRequestSchema,
+  refundRetrySchema,
   checkInput,
   competitorListingSchema,
   competitorParamSchema,
+  emailVerificationSchema,
   externalCalendarSchema,
   paypalCaptureSchema,
+  registrationSchema,
   priceDatesSchema,
   priceRuleEditSchema,
   priceRuleParamSchema,
@@ -168,6 +210,36 @@ let priceAdvisor = claudePriceAdvisorFromEnv(process.env);
 export const setPriceAdvisor = (advisor) => {
   priceAdvisor = advisor;
 };
+
+// Email (PLAN P4-2): Resend when RESEND_API_KEY and MAIL_FROM are set
+// (lib/mailer/config.js), otherwise none and nothing that needs an email is
+// offered. `npm run dev:local` prints emails to its console instead.
+let mailer = mailerFromEnv(process.env);
+
+// Tests swap in lib/mailer/fake.js (or null: email off); nothing else calls this.
+export const setMailer = (next) => {
+  mailer = next;
+};
+
+// Work done after the request is answered (making and emailing a booking
+// link), so a guest's request takes as long whether or not it finds anything:
+// the booking lookup says nothing about whether it found a booking, not even
+// by its timing. A failure is logged; the guest asks again.
+const mailsInFlight = new Set();
+const afterAnswering = (label, work) => {
+  const running = Promise.resolve()
+    .then(work)
+    .catch((error) => console.error(`[mail] ${label} failed:`, error.message))
+    .finally(() => mailsInFlight.delete(running));
+  mailsInFlight.add(running);
+};
+
+// Resolves once all such work started so far has finished. For tests.
+export const mailSettled = () => Promise.all([...mailsInFlight]);
+
+// What is stored of an emailed link's token: its SHA-256, so the stored rows
+// cannot be turned back into links.
+const tokenHashOf = (token) => createHash("sha256").update(token, "utf8").digest("hex");
 
 app.use(cors({ origin: ORIGIN }));
 
@@ -379,28 +451,78 @@ const quoteStay = async ({ villaId, checkInDate, checkOutDate, guests }) => {
   };
 };
 
-const PAID_CANCEL_CONTACT_HOST = "Paid bookings cannot be cancelled online yet. Please contact the host to cancel.";
+const isHost = (user) => ["host", "admin"].includes(user.role);
 
-// What cancelling `booking` as `user` does (PLAN P3-1). The preview shows it
-// and the cancel does it, so the two never disagree. Either
+// `part` of `total`, as the same part of `amount`, half a minor unit down
+// (the guest's way, #35). BigInt: the product may pass 2^53.
+const shareOf = (part, amount, total) =>
+  total > 0 ? Number((2n * BigInt(part) * BigInt(amount) + BigInt(total) - 1n) / (2n * BigInt(total))) : 0;
+
+// What a payment charged, in its own currency (invariant 8): { currency,
+// amountMinor }, or null when it cannot be read (an old row's currency).
+const chargedBy = (payment) => {
+  const currency = String(payment.currency ?? "").toUpperCase();
+  try {
+    const amountMinor = payment.amount_minor != null ? Number(payment.amount_minor) : toMinorUnits(payment.amount, currency);
+    return amountMinor > 0 ? { currency, amountMinor } : null;
+  } catch {
+    return null;
+  }
+};
+
+// What the guest paid for the booking, and the first night's part of it, in
+// the currency it was charged in, with what was refunded of it already
+// (refundedMinor: refunds that succeeded or are under way, PLAN P3-2). The
+// first night is kept with the booking in USD (P3-6) and becomes the same
+// share of the charge: exactly itself for PayPal, which charges USD as is. A
+// booking without a payment row (or with one that cannot be read) was charged
+// its USD total.
+const chargeOf = (booking, payment) => {
+  const totalMinor = toMinorUnits(booking.total_amount, "USD");
+  const firstNightMinor = booking.first_night_amount == null ? null : toMinorUnits(booking.first_night_amount, "USD");
+  const refundedMinor = payment?.refunded_minor ?? 0;
+  const charged = payment ? chargedBy(payment) : null;
+  if (!charged) return { currency: "USD", amountMinor: totalMinor, firstNightMinor, refundedMinor };
+  return {
+    ...charged,
+    firstNightMinor: firstNightMinor == null ? null : shareOf(firstNightMinor, charged.amountMinor, totalMinor),
+    refundedMinor,
+  };
+};
+
+// "$274.00" for USD, "4000000 IDR" otherwise.
+const moneyText = (minor, currency) =>
+  currency === "USD" ? `$${formatMinorUnits(minor, currency)}` : `${formatMinorUnits(minor, currency)} ${currency}`;
+
+// A refund less what was refunded of the payment already.
+const netOf = ({ refundRate, refundMinor, firstNightKeptMinor, reason }, { refundedMinor, currency }) => ({
+  refundRate,
+  refundMinor: Math.max(0, refundMinor - refundedMinor),
+  ...(firstNightKeptMinor === undefined ? {} : { firstNightKeptMinor }),
+  reason: refundedMinor > 0 ? `${reason} ${moneyText(refundedMinor, currency)} of the payment was refunded separately.` : reason,
+});
+
+// What cancelling `booking` as `user` does (PLAN P3-1, P3-2). The preview
+// shows it and the cancel does it, so the two never disagree. Either
 //   { refused: { status, error, code } }, or
-//   { action, refundRate, refundMinor, reason }, action being
+//   { action, refundRate, refundMinor, currency, reason }, action being
 //     "release"      a payment hold: no payment was completed;
-//     "cancel"       a confirmed booking that was not paid;
-//     "paid_legacy"  paid without a payment provider (seeded or old rows),
-//                    still marked refunded with no money moving (#8, P3-2);
-//     "paid_host"    paid through PayPal and cancelled by the host: the nights
-//                    are freed and the host refunds in PayPal (#45, until P3-2).
-// The refund follows the policy the booking was made under (invariant 5) and
-// is computed from its total in USD cents, which PayPal charged as is
-// (invariant 8). A guest on a PayPal-paid booking is still sent to the host
-// (#45). Nothing here sends money yet.
-//
-// The host always refunds everything, but a guest who asks the host to cancel
-// is owed only what the policy gives. So for a paid booking the host, and the
-// guest sent to the host, also get `policyRefund`: the policy's refund for a
-// guest asking today (P3-1 review).
-const planCancellation = async (booking, user) => {
+//     "cancel"       a confirmed booking with nothing to refund: not paid, or
+//                    its payment refunded already;
+//     "refund"       paid through a payment provider: `payment` gives back
+//                    refundMinor, in the currency it charged (invariant 8);
+//     "paid_legacy"  marked paid with no payment row (seeded or old rows):
+//                    nothing to send a refund through, so the host arranges
+//                    it and the booking stays paid (#8).
+// The refund follows the policy the booking was made under (invariant 5), of
+// what the guest paid, less what was refunded of it already
+// (alreadyRefundedMinor: e.g. in PayPal's dashboard; while such a refund is
+// still pending at PayPal, the cancel waits for it). A guest cancels online
+// and gets the policy's refund. The host refunds everything, or with
+// `refundChoice` "policy" what the policy gives a guest who asked the host to
+// cancel; the host's plan of a paid booking shows that as `policyRefund`.
+// `db`: the transaction the cancel decides in.
+const planCancellation = async (booking, user, { db, refundChoice } = {}) => {
   if (booking.booking_status === "cancelled") {
     return { refused: { status: 400, error: "Booking is already cancelled", code: "ALREADY_CANCELLED" } };
   }
@@ -410,65 +532,106 @@ const planCancellation = async (booking, user) => {
   if (booking.booking_status === "pending") {
     // PayPal may be capturing it right now; a capture that lands after the
     // release is refunded by the webhook (#50).
-    return { action: "release", refundRate: 0, refundMinor: 0, reason: "No payment has been completed for this booking." };
+    return { action: "release", refundRate: 0, refundMinor: 0, currency: "USD", reason: "No payment has been completed for this booking." };
   }
-  const by = ["host", "admin"].includes(user.role) ? "host" : "guest";
-  const paid = booking.payment_status === "paid";
+  const by = isHost(user) ? "host" : "guest";
+  const paid = ["paid", "partially_refunded"].includes(booking.payment_status);
+  const payment = paid ? await getPayingPayment(booking.id, db) : null;
+  const charge = chargeOf(booking, payment);
   const stay = {
     checkInDate: booking.check_in_date,
     checkOutDate: booking.check_out_date,
     today: todayInVillaTz(),
-    amountMinor: paid ? toMinorUnits(booking.total_amount, "USD") : 0,
+    amountMinor: paid ? charge.amountMinor : 0,
     // Kept with the booking (P3-6); null for bookings made before, whose
     // policies never keep it.
-    firstNightMinor: booking.first_night_amount == null ? null : toMinorUnits(booking.first_night_amount, "USD"),
+    firstNightMinor: charge.firstNightMinor,
     policy: readCancellationPolicy(booking.cancellation_policy, { legacy: true }),
+    currency: charge.currency,
   };
   const outcome = cancellationOutcome({ ...stay, by });
   if (!outcome.allowed) return { refused: { status: 409, error: outcome.reason, code: outcome.code } };
-  const { refundRate, refundMinor, firstNightKeptMinor, reason } = outcome;
-  const kept = firstNightKeptMinor === undefined ? {} : { firstNightKeptMinor };
-  if (!paid) return { action: "cancel", refundRate: 0, refundMinor: 0, reason: "Nothing was paid for this booking." };
-  const guestAsked = policyRefund(stay);
-  if (await hasSucceededPayment(booking.id)) {
-    if (by === "guest") {
-      return { refused: { status: 409, error: PAID_CANCEL_CONTACT_HOST, code: "CONTACT_HOST" }, policyRefund: guestAsked };
-    }
-    return { action: "paid_host", refundRate, refundMinor, ...kept, reason, policyRefund: guestAsked };
+  // A refund PayPal has not finished (one made in its dashboard) may still
+  // give back money or fail: what is owed is decided once it has (P3-2 review).
+  if (payment?.pending_refund_minor > 0) {
+    return {
+      refused: {
+        status: 409,
+        error: "PayPal is still processing a refund for this booking. Please try again once it has finished, or contact the host.",
+        code: "REFUND_IN_PROGRESS",
+      },
+    };
   }
-  return { action: "paid_legacy", refundRate, refundMinor, ...kept, reason, ...(by === "host" ? { policyRefund: guestAsked } : {}) };
+  if (!paid) {
+    const reason = booking.payment_status === "refunded" ? "The payment for this booking was refunded already." : "Nothing was paid for this booking.";
+    return { action: "cancel", refundRate: 0, refundMinor: 0, currency: "USD", reason };
+  }
+  const guestAsked = policyRefund(stay);
+  return {
+    action: payment ? "refund" : "paid_legacy",
+    ...netOf(by === "host" && refundChoice === "policy" ? guestAsked : outcome, charge),
+    currency: charge.currency,
+    payment,
+    ...(charge.refundedMinor > 0 ? { alreadyRefundedMinor: charge.refundedMinor } : {}),
+    ...(by === "host" ? { policyRefund: netOf(guestAsked, charge) } : {}),
+  };
 };
 
-const usdOf = (minor) => Number(formatMinorUnits(minor, "USD"));
+const amountOf = (minor, currency) => Number(formatMinorUnits(minor, currency));
 
 // The cancellation preview's body for a plan; also sent with a 409
-// REFUND_CHANGED. `refundIssued` is false: no refund is sent from here yet
-// (P3-2). `firstNightKept`: the first night's charge a tier kept (P3-6).
-const firstNightKeptOf = ({ firstNightKeptMinor }) =>
-  firstNightKeptMinor === undefined ? {} : { firstNightKept: usdOf(firstNightKeptMinor) };
+// REFUND_CHANGED. `refundIssued` is false: a preview sends nothing.
+// `firstNightKept`: the first night's charge a tier kept (P3-6).
+const firstNightKeptOf = ({ firstNightKeptMinor }, currency) =>
+  firstNightKeptMinor === undefined ? {} : { firstNightKept: amountOf(firstNightKeptMinor, currency) };
 const cancellationPreviewOf = (plan) => {
-  const guestAsked = plan.policyRefund
-    ? {
-        policyRefund: {
-          refundRate: plan.policyRefund.refundRate,
-          refundAmount: usdOf(plan.policyRefund.refundMinor),
-          ...firstNightKeptOf(plan.policyRefund),
-          reason: plan.policyRefund.reason,
-        },
-      }
-    : {};
-  if (plan.refused) return { canCancel: false, code: plan.refused.code, reason: plan.refused.error, ...guestAsked };
+  if (plan.refused) return { canCancel: false, code: plan.refused.code, reason: plan.refused.error };
+  const { currency } = plan;
   return {
     canCancel: true,
     refundRate: plan.refundRate,
-    refundAmount: usdOf(plan.refundMinor),
-    ...firstNightKeptOf(plan),
-    currency: "USD",
+    refundAmount: amountOf(plan.refundMinor, currency),
+    ...firstNightKeptOf(plan, currency),
+    ...(plan.alreadyRefundedMinor ? { alreadyRefunded: amountOf(plan.alreadyRefundedMinor, currency) } : {}),
+    currency,
     reason: plan.reason,
     refundIssued: false,
-    ...guestAsked,
+    ...(plan.policyRefund
+      ? {
+          policyRefund: {
+            refundRate: plan.policyRefund.refundRate,
+            refundAmount: amountOf(plan.policyRefund.refundMinor, currency),
+            ...firstNightKeptOf(plan.policyRefund, currency),
+            reason: plan.policyRefund.reason,
+          },
+        }
+      : {}),
   };
 };
+
+// What the guest is told about their money after a cancel (English, shown to
+// the guest; the host's screen shows its own words). Null when nothing is
+// owed. Only what is true: the host sees refunds that did not go through in
+// the dashboard's list (no email until P4-3), and nothing for a booking with
+// no payment row.
+const refundMessageOf = (plan, refund) => {
+  if (plan.refundMinor === 0) return null;
+  const amount = moneyText(plan.refundMinor, plan.currency);
+  if (!refund) {
+    return plan.action === "paid_legacy" ? `Your refund of ${amount} could not be sent online. Please contact the host about it.` : null;
+  }
+  if (refund.status === "succeeded") return `Your refund of ${amount} has been sent to the account you paid with. It may take a few days to show.`;
+  if (refund.status === "failed") return `Your refund of ${amount} could not be sent automatically. It is listed for the host, who will arrange it.`;
+  if (refund.provider_refund_id) return `Your refund of ${amount} is being processed by PayPal. It may take a few days to show.`;
+  return `Your refund of ${amount} is not confirmed yet. It is listed for the host, who will make sure it is sent.`;
+};
+
+const refundView = (refund) => ({
+  id: refund.id,
+  status: refund.status,
+  amount: amountOf(Number(refund.amount_minor), refund.currency),
+  currency: refund.currency,
+});
 
 // The booking a guest may see and cancel: their own, or any for the host.
 // Answers 400/404/403 itself and returns null then.
@@ -500,9 +663,12 @@ app.post("/api/auth/register", async (req, res) => {
   if (!name || !email || !password) {
     return res.status(400).json({ error: "Missing registration fields" });
   }
+  // The site emails this address (P4-7): one plain address only.
+  const checked = validInput(res, registrationSchema, { email });
+  if (!checked) return;
 
   try {
-    const existing = await getUserByEmail(email);
+    const existing = await getUserByEmail(checked.email);
     if (existing) {
       return res.status(409).json({ error: "Email already registered" });
     }
@@ -512,9 +678,11 @@ app.post("/api/auth/register", async (req, res) => {
     }
 
     const passwordHash = await bcrypt.hash(password, SALT_ROUNDS);
-    const user = await createUser({ name, email, password_hash: passwordHash });
+    const user = await createUser({ name, email: checked.email, password_hash: passwordHash });
     const token = createToken(user);
-    res.json({ user, token });
+    // The link that confirms the address goes out after the answer (P4-7).
+    const verificationEmailSent = await sendEmailConfirmation(user);
+    res.json({ user, token, verificationEmailSent });
   } catch (error) {
     console.error("Registration failed:", error);
     res.status(500).json({ error: "Registration failed" });
@@ -607,6 +775,7 @@ app.get("/auth/google/callback", async (req, res) => {
 
     // find or create user
     let user = await getUserByGoogleId(googleId);
+    const foundByGoogleId = Boolean(user);
     if (!user) {
       // try find by email first
       user = await getUserByEmail(email);
@@ -619,6 +788,8 @@ app.get("/auth/google/callback", async (req, res) => {
       }
       user = await createUser({ name, email, google_id: googleId });
     }
+    // An address Google says it verified needs no link (P4-7).
+    if (googleSignInConfirms(info, user, { foundByGoogleId })) await confirmEmailOf(user.id, user.email);
 
     const token = createToken(user);
     const target = `${FRONTEND_ORIGIN}/?token=${encodeURIComponent(token)}`;
@@ -631,6 +802,102 @@ app.get("/auth/google/callback", async (req, res) => {
 
 app.get("/api/auth/me", authenticate, async (req, res) => {
   res.json({ user: req.user });
+});
+
+// ───────────── Confirming a guest's email address (PLAN P4-7, #87) ─────────────
+// A guest confirms the address on their account by opening a link sent to
+// it, before they can hold dates: their booking emails and the emailed
+// booking link (P4-2) go to that address.
+
+// Emails the account a link that confirms its address, after the answer.
+// False when it is not sent: there is no email to send it with, or more
+// confirmation emails went out in the last hour than sign-ups need (logged).
+let confirmationsPausedLoggedAt = 0;
+const sendEmailConfirmation = async (user) => {
+  if (!mailer) return false;
+  const send = mailer;
+  try {
+    const slot = await takeRateLimitSlot({ bucket: "verify-email-all", subject: "all", limit: VERIFY_EMAILS_ALL_PER_HOUR, windowMinutes: 60 });
+    if (!slot.allowed) {
+      if (Date.now() - confirmationsPausedLoggedAt > 10 * 60 * 1000) {
+        confirmationsPausedLoggedAt = Date.now();
+        console.warn(
+          `[mail] email confirmations paused: ${VERIFY_EMAILS_ALL_PER_HOUR} went out in the last hour, more than sign-ups need. Someone may be using sign-up to send email.`,
+        );
+      }
+      return false;
+    }
+  } catch (error) {
+    console.error("[mail] an email confirmation link failed:", error.message);
+    return false;
+  }
+  afterAnswering("an email confirmation link", async () => {
+    // 256 random bits; the link carries it after "#", so it never reaches a
+    // server log or another site's Referer.
+    const token = randomBytes(32).toString("base64url");
+    await createEmailVerification({ userId: user.id, email: user.email, tokenHash: tokenHashOf(token), hours: VERIFY_LINK_HOURS });
+    const link = `${FRONTEND_ORIGIN}/verify-email#${token}`;
+    await send.send({ to: user.email, ...emailVerificationEmail({ link, hours: VERIFY_LINK_HOURS }) });
+  });
+  return true;
+};
+
+// Opens a confirmation link: once, before it expires, and only for the
+// address it was sent to. It does not sign in.
+app.post("/api/auth/verify-email", async (req, res) => {
+  const input = validInput(res, emailVerificationSchema, req.body);
+  if (!input) return;
+  try {
+    const userId = await redeemEmailVerification(tokenHashOf(input.token));
+    if (!userId) {
+      return res.status(410).json({
+        error: "This link has expired or has been used. Sign in to send yourself a new one.",
+        code: "LINK_GONE",
+      });
+    }
+    res.json({ verified: true });
+  } catch (error) {
+    console.error("Confirming an email address failed:", error);
+    res.status(500).json({ error: "Your email address could not be confirmed. Please try again." });
+  }
+});
+
+// A new confirmation link for the signed-in account: a few an hour.
+app.post("/api/auth/resend-verification", authenticate, async (req, res) => {
+  if (req.user.email_verified_at) return res.json({ alreadyVerified: true });
+  if (!mailer) {
+    return res.status(503).json({
+      error: "We cannot send email right now. Please try again later or contact us.",
+      code: "MAIL_OFF",
+    });
+  }
+  try {
+    // From this network address over all its accounts, then this account in
+    // the hour and the day.
+    const limits = [
+      { bucket: "verify-email-ip", subject: limitSubjectOf(req.ip), limit: VERIFY_EMAILS_PER_ADDRESS_PER_HOUR, windowMinutes: 60 },
+      { bucket: "verify-email-account", subject: String(req.user.id), limit: VERIFY_EMAILS_PER_ACCOUNT_PER_HOUR, windowMinutes: 60 },
+      { bucket: "verify-email-account-day", subject: String(req.user.id), limit: VERIFY_EMAILS_PER_ACCOUNT_PER_DAY, windowMinutes: 24 * 60 },
+    ];
+    for (const limit of limits) {
+      const slot = await takeRateLimitSlot(limit);
+      if (!slot.allowed) {
+        return sendTooMany(res, slot.retryAfterSeconds, {
+          error: "We have already sent you several links. Please check your inbox and spam folder, or try again later.",
+          code: "TOO_MANY_VERIFICATION_EMAILS",
+        });
+      }
+    }
+    if (!(await sendEmailConfirmation(req.user))) {
+      return res.status(503).json({ error: "We cannot send email right now. Please try again later or contact us.", code: "MAIL_BUSY" });
+    }
+    res.status(202).json({
+      message: `We are sending a new link to ${req.user.email}. It works once, for ${VERIFY_LINK_HOURS} hours. If it has not arrived in a few minutes, check your spam folder.`,
+    });
+  } catch (error) {
+    console.error("Sending an email confirmation link failed:", error);
+    res.status(500).json({ error: "The link could not be sent. Please try again." });
+  }
 });
 
 app.get("/api/villa-configs", async (req, res) => {
@@ -1634,6 +1901,13 @@ app.post("/api/bookings", authenticate, async (req, res) => {
   // dropped here (invariant 4).
   const input = validInput(res, bookingRequestSchema, req.body);
   if (!input) return;
+  // Booking emails go to the account's address, so it is confirmed first (P4-7).
+  if (!req.user.email_verified_at) {
+    return res.status(403).json({
+      error: "Please confirm your email address before booking. Open the link we sent you, or send yourself a new one from the top of the page.",
+      code: "EMAIL_NOT_VERIFIED",
+    });
+  }
   const { villaId, checkInDate, checkOutDate, guests } = input;
 
   try {
@@ -1642,7 +1916,7 @@ app.post("/api/bookings", authenticate, async (req, res) => {
     // A payment hold (P1-4): booked, held or blocked nights are a 409, checked
     // and inserted under the villa lock with the database constraint behind it.
     // Asking again for the same stay returns the same hold (200).
-    const { booking, reused } = await createBookingHold({
+    const { booking: held, reused } = await createBookingHold({
       villaId,
       guestId: req.user.id,
       checkInDate,
@@ -1653,9 +1927,22 @@ app.post("/api/bookings", authenticate, async (req, res) => {
       totalAmount: total.totalAmount,
       firstNightAmount,
       cancellationPolicy,
+      priceBreakdown: total,
+      actor: actorOf(req.user),
     });
 
-    res.status(reused ? 200 : 201).json({ booking, priceBreakdown: total });
+    // A hold asked for again comes with the breakdown it was made from (the
+    // same total: the hold is reused only then), and every hold with the
+    // cancellation policy it keeps (#71).
+    const booking = { ...held };
+    delete booking.price_breakdown;
+    delete booking.cancellation_policy;
+    res.status(reused ? 200 : 201).json({
+      booking,
+      priceBreakdown: (reused && held.price_breakdown) || total,
+      cancellationPolicy: keptPolicyOf(held),
+      cancellationTerms: keptTermsOf(held),
+    });
   } catch (error) {
     // 409 HOLD_ENDED and 429 TOO_MANY_HOLDS say when to try again (P1-8).
     if (error.retryAfterSeconds) res.set("Retry-After", String(error.retryAfterSeconds));
@@ -1677,7 +1964,31 @@ app.get("/api/payments/config", (req, res) => {
   res.json({ paypal: paymentAdapter ? paymentAdapter.publicConfig() : null });
 });
 
-// The fields of a booking its guest (or the host) is shown while paying.
+// The cancellation policy a booking keeps (invariant 5), dated from today on,
+// as a quote shows a villa's (cancellationPolicyFor). Null, and logged, when
+// the stored policy cannot be read.
+const keptPolicyOf = (booking) => {
+  try {
+    const policy = readCancellationPolicy(booking.cancellation_policy, { legacy: true });
+    const firstNightAmount = booking.first_night_amount == null ? undefined : Number(booking.first_night_amount);
+    return cancellationPolicyFor(booking.check_in_date, todayInVillaTz(), policy, firstNightAmount);
+  } catch (error) {
+    console.error(`[booking] the cancellation policy of booking ${booking.id} cannot be read:`, error.message);
+    return null;
+  }
+};
+
+// The cancellation terms a booking keeps, as stored: its policy and its first
+// night's charge. Two holds with equal terms are cancelled alike; the payment
+// page compares them (#71). Not dated, so they do not change overnight.
+const keptTermsOf = (booking) => ({
+  policy: booking.cancellation_policy ?? null,
+  firstNightAmount: booking.first_night_amount == null ? null : Number(booking.first_night_amount),
+});
+
+// The fields of a booking its guest (or the host) is shown while paying, with
+// the quote and the cancellation policy it keeps (P4-2, #71): the payment page
+// shows the hold's own terms, not the villa's current ones.
 const bookingForGuest = (booking) => ({
   id: booking.id,
   booking_number: booking.booking_number,
@@ -1691,6 +2002,9 @@ const bookingForGuest = (booking) => ({
   booking_status: booking.booking_status,
   hold_expires_at: booking.hold_expires_at,
   hold_seconds_left: booking.booking_status === "pending" ? Math.max(0, Math.floor(booking.hold_seconds_left ?? 0)) : null,
+  price_breakdown: booking.price_breakdown ?? null,
+  cancellation_policy: keptPolicyOf(booking),
+  cancellation_terms: keptTermsOf(booking),
 });
 
 // The booking `id` from the path, after checking the caller may see it (its
@@ -1717,6 +2031,221 @@ app.get("/api/bookings/:id", authenticate, async (req, res) => {
     if (booking) res.json({ booking: bookingForGuest(booking) });
   } catch (error) {
     console.error("Failed to fetch booking:", error);
+    res.status(500).json({ error: "Failed to fetch booking" });
+  }
+});
+
+// ───────────── The booking page (PLAN P4-2) ─────────────
+
+// Check-in and check-out times, as the footer gives them. The villa's own
+// arrival guide (door, Wi-Fi, directions) is P4-4.
+const STAY_TIMES = { checkInFrom: "3:00 PM", checkOutBy: "11:00 AM" };
+
+// An emailed booking link works once, for this long.
+const ACCESS_LINK_MINUTES = 30;
+// What opening it gives: the booking's page, for this long, on that browser.
+const VIEW_TOKEN_LIFETIME = "1h";
+const VIEW_TOKEN_SCOPE = "booking-view";
+// Lookups ask for an email to be sent: a few an hour from one address, and
+// for one booking number from anywhere.
+const LOOKUPS_PER_ADDRESS_PER_HOUR = 5;
+const LOOKUPS_PER_BOOKING_PER_HOUR = 3;
+// View tokens have their own key, derived from JWT_SECRET: a sign-in token is
+// never taken for a view token, nor a view token for a sign-in.
+const VIEW_TOKEN_KEY = createHmac("sha256", JWT_SECRET).update("sentilow booking-view token").digest();
+
+// A payment on the booking page: what it took, in the currency it charged.
+const paymentView = (payment) => {
+  const charged = chargedBy(payment);
+  return {
+    id: payment.id,
+    provider: payment.provider,
+    status: payment.status,
+    amount: charged ? amountOf(charged.amountMinor, charged.currency) : Number(payment.amount),
+    currency: charged ? charged.currency : String(payment.currency ?? "").toUpperCase(),
+    createdAt: payment.created_at,
+  };
+};
+
+// The policy the booking keeps, from today on, and what cancelling it today
+// would give the guest back (the guest's own cancel; the host may give more).
+// Null, and logged, if the booking's stored terms cannot be read: the rest of
+// the page still shows.
+// refundOnline: false when the booking was marked paid with no payment row
+// (#8): its refund cannot be sent online and the host arranges it.
+const cancellationTermsOf = async (booking) => {
+  const cancellationPolicy = keptPolicyOf(booking);
+  try {
+    const plan = await planCancellation(booking, { role: "guest" });
+    const cancellation = cancellationPreviewOf(plan);
+    return {
+      cancellationPolicy,
+      cancellation: plan.refused ? cancellation : { ...cancellation, refundOnline: plan.action !== "paid_legacy" },
+    };
+  } catch (error) {
+    console.error(`[booking-page] what cancelling booking ${booking.id} would refund:`, error.message);
+    return { cancellationPolicy, cancellation: null };
+  }
+};
+
+// What the booking page shows: the stay, what it cost (the quote the hold
+// kept; null for bookings from before #62), its cancellation terms, its
+// payments and refunds, and the check-in times. No guest contact details and
+// no payment provider ids.
+const bookingPageOf = async (booking) => {
+  const [config, money, terms] = await Promise.all([
+    getVillaConfig(booking.villa_id),
+    getBookingMoney(booking.id),
+    cancellationTermsOf(booking),
+  ]);
+  return {
+    id: booking.id,
+    bookingNumber: booking.booking_number,
+    villaId: booking.villa_id,
+    villaName: typeof config?.name === "string" && config.name ? config.name : booking.villa_id,
+    villaLocation: typeof config?.location === "string" && config.location ? config.location : null,
+    checkInDate: booking.check_in_date,
+    checkOutDate: booking.check_out_date,
+    nights: booking.nights,
+    guests: booking.guests,
+    bookingStatus: booking.booking_status,
+    paymentStatus: booking.payment_status,
+    holdSecondsLeft: booking.booking_status === "pending" ? Math.max(0, Math.floor(booking.hold_seconds_left ?? 0)) : null,
+    totalAmount: Number(booking.total_amount),
+    currency: "USD",
+    priceBreakdown: booking.price_breakdown ?? null,
+    ...terms,
+    payments: money.payments.map(paymentView),
+    refunds: money.refunds.map((refund) => ({ ...refundView(refund), kind: refund.kind, createdAt: refund.created_at })),
+    stay: STAY_TIMES,
+  };
+};
+
+// A signed-in guest's own booking, or any booking for the host. Anyone else
+// is told there is no such booking, as for a number that does not exist.
+// `yours`: the signed-in user is its guest (only they pay for it).
+app.get("/api/bookings/by-number/:bookingNumber", authenticate, async (req, res) => {
+  const params = validInput(res, bookingNumberParamSchema, req.params);
+  if (!params) return;
+  try {
+    const booking = await getBookingByNumber(params.bookingNumber);
+    const yours = booking?.guest_id === req.user.id;
+    if (!booking || (!yours && !isHost(req.user))) {
+      return res.status(404).json({ error: "Booking not found" });
+    }
+    res.json({ booking: await bookingPageOf(booking), yours });
+  } catch (error) {
+    console.error("Failed to fetch booking page:", error);
+    res.status(500).json({ error: "Failed to fetch booking" });
+  }
+});
+
+const LOOKUP_ANSWER = {
+  message: `If that booking number belongs to that email address, we have sent it a link to the booking. The link works once, for ${ACCESS_LINK_MINUTES} minutes.`,
+};
+const TOO_MANY_LOOKUPS = "Too many booking lookups. Please try again later, or sign in to see your bookings.";
+
+// Finding a booking without signing in: its number and the guest's email.
+// When both match, a link to the booking is emailed to the guest; the answer
+// is the same either way, so this never tells whether a booking or an address
+// exists. Without email (no provider set) it is off for everyone: 503.
+app.post("/api/booking-lookup", async (req, res) => {
+  const input = validInput(res, bookingLookupSchema, req.body);
+  if (!input) return;
+  if (!mailer) {
+    return res.status(503).json({
+      error: "Finding a booking by email is not available right now. Please sign in to see your bookings.",
+      code: "MAIL_OFF",
+    });
+  }
+  try {
+    const byAddress = await takeRateLimitSlot({
+      bucket: "booking-lookup-ip",
+      subject: limitSubjectOf(req.ip),
+      limit: LOOKUPS_PER_ADDRESS_PER_HOUR,
+      windowMinutes: 60,
+    });
+    if (!byAddress.allowed) return sendTooMany(res, byAddress.retryAfterSeconds, { error: TOO_MANY_LOOKUPS, code: "TOO_MANY_LOOKUPS" });
+    // Per booking number and email together, so someone who knows a number
+    // cannot use up its guest's lookups with other addresses.
+    const byNumber = await takeRateLimitSlot({
+      bucket: "booking-lookup-number",
+      subject: `${input.bookingNumber.toUpperCase()}:${tokenHashOf(input.email.toLowerCase()).slice(0, 32)}`,
+      limit: LOOKUPS_PER_BOOKING_PER_HOUR,
+      windowMinutes: 60,
+    });
+    if (!byNumber.allowed) return sendTooMany(res, byNumber.retryAfterSeconds, { error: TOO_MANY_LOOKUPS, code: "TOO_MANY_LOOKUPS" });
+
+    const found = await findBookingByNumberAndEmail(input.bookingNumber, input.email);
+    if (found) {
+      const send = mailer;
+      afterAnswering("a booking link", async () => {
+        // 256 random bits; the link carries it after "#", so it never reaches
+        // a server log or another site's Referer.
+        const token = randomBytes(32).toString("base64url");
+        await createBookingAccessLink({ bookingId: found.id, tokenHash: tokenHashOf(token), minutes: ACCESS_LINK_MINUTES });
+        const link = `${FRONTEND_ORIGIN}/bookings/access#${token}`;
+        await send.send({ to: found.email, ...bookingAccessEmail({ bookingNumber: found.booking_number, link, minutes: ACCESS_LINK_MINUTES }) });
+      });
+    }
+    res.status(202).json(LOOKUP_ANSWER);
+  } catch (error) {
+    console.error("Booking lookup failed:", error);
+    res.status(500).json({ error: "Could not look up the booking. Please try again." });
+  }
+});
+
+const viewTokenFor = (bookingId) =>
+  jwt.sign({ scope: VIEW_TOKEN_SCOPE, bookingId }, VIEW_TOKEN_KEY, { algorithm: "HS256", expiresIn: VIEW_TOKEN_LIFETIME });
+
+// The booking id a view token gives, or null.
+const bookingIdOfViewToken = (req) => {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith("Bearer ")) return null;
+  try {
+    const payload = jwt.verify(header.slice("Bearer ".length), VIEW_TOKEN_KEY, { algorithms: ["HS256"] });
+    return payload.scope === VIEW_TOKEN_SCOPE && Number.isSafeInteger(payload.bookingId) && payload.bookingId > 0 ? payload.bookingId : null;
+  } catch {
+    return null;
+  }
+};
+
+// Opens an emailed link: once, before it expires. Gives the booking's page
+// and a view token that shows it again for an hour (GET /api/booking-view);
+// it does not sign in, so paying or cancelling still needs the guest's account.
+app.post("/api/booking-access", async (req, res) => {
+  const input = validInput(res, bookingAccessSchema, req.body);
+  if (!input) return;
+  const gone = () =>
+    res.status(410).json({ error: "This link has expired or has been used. Please ask for a new one.", code: "LINK_GONE" });
+  try {
+    // The page is made before the link is used, so a failure on the way does
+    // not spend it. Using it is one statement: of two requests with the same
+    // link, one gets the page.
+    const tokenHash = tokenHashOf(input.token);
+    const bookingId = await findBookingAccessLink(tokenHash);
+    const booking = bookingId ? await getBookingForPage(bookingId) : null;
+    if (!booking) return gone();
+    const page = await bookingPageOf(booking);
+    if ((await useBookingAccessLink(tokenHash)) !== booking.id) return gone();
+    res.json({ booking: page, viewToken: viewTokenFor(booking.id) });
+  } catch (error) {
+    console.error("Opening a booking link failed:", error);
+    res.status(500).json({ error: "Could not open the booking. Please try again." });
+  }
+});
+
+app.get("/api/booking-view", async (req, res) => {
+  const bookingId = bookingIdOfViewToken(req);
+  if (!bookingId) {
+    return res.status(401).json({ error: "This page has expired. Please ask for a new link to your booking.", code: "VIEW_EXPIRED" });
+  }
+  try {
+    const booking = await getBookingForPage(bookingId);
+    if (!booking) return res.status(404).json({ error: "Booking not found" });
+    res.json({ booking: await bookingPageOf(booking) });
+  } catch (error) {
+    console.error("Failed to fetch booking page:", error);
     res.status(500).json({ error: "Failed to fetch booking" });
   }
 });
@@ -1817,66 +2346,266 @@ app.get("/api/bookings/:id/cancellation-preview", authenticate, async (req, res)
   }
 });
 
-// Cancels the booking as planCancellation says. `refundAmount` is what the
-// booking's policy gives back; `refundIssued` says whether this sent it, which
-// it does not yet (P3-2): a PayPal-paid booking is refunded by the host in
-// PayPal (#45). A client that sends the `expectedRefundAmount` it showed gets
-// a 409 REFUND_CHANGED with the new preview, and nothing cancelled, when the
-// refund is no longer that (the day turned over in Bali, or the booking
-// changed).
+// Cancels the booking as planCancellation says, and refunds what it gives
+// back (PLAN P3-2):
+//   1. the plan is made as the preview makes it, and the cancel goes ahead
+//      only for the refund the client showed (`expectedRefundAmount`, else a
+//      409 REFUND_CHANGED with the new preview);
+//   2. in one transaction under the booking's row lock it is planned again,
+//      and if anything changed meanwhile (another cancel, a payment, a refund
+//      made in PayPal) nothing is done: 409, or 400 when it is cancelled;
+//      otherwise the booking is cancelled and the refund queued, pending;
+//   3. after commit the refund is sent (issueRefund), and recorded succeeded
+//      only when PayPal says it is done.
+// Two cancels of one booking therefore make one refund, sent once (#27). A
+// refund that failed or got no answer stays for the host's retry; one through
+// a provider the server has no adapter for is recorded failed for the host
+// and never sent elsewhere. The host's `refund` choice: see cancelRequestSchema.
 app.post("/api/bookings/:id/cancel", authenticate, async (req, res) => {
   const input = validInput(res, cancelRequestSchema, req.body ?? {});
   if (!input) return;
   try {
     const booking = await cancellableBookingFor(req, res);
     if (!booking) return;
-    const plan = await planCancellation(booking, req.user);
-    if (plan.refused) {
-      const { status, error, code } = plan.refused;
+    if (input.refund !== undefined && !isHost(req.user)) {
+      return res.status(400).json({ error: "Only the host chooses the refund" });
+    }
+    const options = { refundChoice: input.refund };
+    const shown = await planCancellation(booking, req.user, options);
+    if (shown.refused) {
+      const { status, error, code } = shown.refused;
       return res.status(status).json({ error, ...(code ? { code } : {}) });
     }
-    if (input.expectedRefundAmount !== undefined && toMinorUnits(input.expectedRefundAmount, "USD") !== plan.refundMinor) {
+    if (input.expectedRefundAmount !== undefined && toMinorUnits(input.expectedRefundAmount, shown.currency) !== shown.refundMinor) {
       return res.status(409).json({
         error: "The refund for this cancellation has changed. Please check it and try again.",
         code: "REFUND_CHANGED",
-        preview: cancellationPreviewOf(plan),
+        preview: cancellationPreviewOf(shown),
       });
     }
 
-    if (plan.action === "release") {
-      if (!(await cancelPendingBooking(booking.id))) {
-        // It stopped being pending meanwhile (a payment confirmed it).
-        return res.status(409).json({ error: "This booking has just changed. Please reload it and try again." });
-      }
-    } else {
-      // Only a booking still confirmed is cancelled: a second cancel of it
-      // racing this one gets the 409.
-      if (!(await cancelBookingForHost(booking.id))) {
-        return res.status(409).json({ error: "This booking has just changed. Please reload it and try again." });
-      }
-      if (plan.action === "paid_legacy") {
-        // No payment provider took this money, so none is refunded; recording
-        // "refunded" anyway is defect #8, fixed by P3-2.
-        await markBookingRefunded(booking.id);
-      }
-      if (plan.action === "paid_host") {
-        console.warn(
-          `[payments] booking ${booking.id} was cancelled by the host; refund ${formatMinorUnits(plan.refundMinor, "USD")} USD in PayPal`,
-        );
-      }
+    const done = await withTransaction(async (client) => {
+      const locked = await lockBookingRow(client, booking.id);
+      const plan = await planCancellation(locked, req.user, { ...options, db: client });
+      if (plan.refused) return { refused: plan.refused };
+      if (plan.action !== shown.action || plan.refundMinor !== shown.refundMinor || plan.currency !== shown.currency) return { changed: true };
+      const actor = actorOf(req.user);
+      const cancelled =
+        plan.action === "release" ? await cancelPendingBooking(booking.id, client, actor) : await cancelBookingForHost(booking.id, client, actor);
+      if (!cancelled) return { changed: true };
+      if (plan.action !== "refund" || plan.refundMinor === 0) return { plan, refundId: null };
+      const { payment } = plan;
+      const refundable = REFUNDABLE_PROVIDERS.includes(payment.provider);
+      const refundId = await queueCancellationRefund(client, {
+        bookingId: booking.id,
+        paymentId: payment.id,
+        provider: payment.provider,
+        amountMinor: plan.refundMinor,
+        currency: plan.currency,
+        ...(refundable ? {} : { status: "failed", error: `The server cannot refund ${payment.provider} payments: refund it in ${payment.provider}` }),
+      });
+      return { plan, refundId };
+    });
+    if (done.refused) {
+      const { status, error, code } = done.refused;
+      return res.status(status).json({ error, ...(code ? { code } : {}) });
+    }
+    if (done.changed) {
+      return res.status(409).json({ error: "This booking has just changed. Please reload it and try again." });
     }
 
-    const updated = await getBookingById(booking.id);
+    const { plan, refundId } = done;
+    if (refundId && paymentAdapter) await sendRefunds(paymentAdapter, [refundId]);
+    const refund = refundId ? await getRefundById(refundId) : null;
+    if (refund && refund.status !== "succeeded") {
+      console.warn(`[payments] booking ${booking.id} was cancelled; refund ${refund.id} is ${refund.status}: the host should check it`);
+    }
+    if (plan.action === "paid_legacy" && plan.refundMinor > 0) {
+      console.warn(`[payments] booking ${booking.id} was cancelled with no payment row; the host refunds ${moneyText(plan.refundMinor, plan.currency)}`);
+    }
     res.json({
-      booking: updated,
-      refundAmount: usdOf(plan.refundMinor),
+      booking: await getBookingById(booking.id),
+      refundAmount: amountOf(plan.refundMinor, plan.currency),
       refundRate: plan.refundRate,
+      currency: plan.currency,
       reason: plan.reason,
-      refundIssued: false,
+      refundIssued: refund?.status === "succeeded",
+      refund: refund ? refundView(refund) : null,
+      refundMessage: refundMessageOf(plan, refund),
     });
   } catch (error) {
+    // 503 when the booking stayed locked too long (a slow capture): nothing changed.
+    if (error.status) return res.status(error.status).json({ error: error.message });
     console.error("Failed to cancel booking:", error);
     res.status(500).json({ error: "Failed to cancel booking" });
+  }
+});
+
+// What needs the host (PLAN P3-2, #46): refunds still pending or failed, with
+// whether the retry below can send them, and payment events filed for a
+// person in the last 90 days. Booking numbers only, no guest details.
+app.get("/api/payments/attention", authenticate, requireRole("host", "admin"), async (req, res) => {
+  try {
+    const { refunds, events } = await getPaymentAttention();
+    res.json({
+      refunds: refunds.map((refund) => ({
+        id: refund.id,
+        bookingId: refund.booking_id,
+        bookingNumber: refund.booking_number,
+        villaId: refund.villa_id,
+        kind: refund.kind,
+        provider: refund.provider,
+        // What a retry sends: a failed refund less what was refunded at
+        // PayPal since (retryRefund).
+        amount: amountOf(Number(refund.still_owed_minor), refund.currency),
+        currency: refund.currency,
+        status: refund.status,
+        attempt: refund.attempt,
+        providerRefundId: refund.provider_refund_id,
+        lastError: refund.last_error,
+        // PayPal is still processing a refund of this payment made in its
+        // dashboard: a retry waits for it (it may yet fail).
+        externalPending: refund.status === "failed" && Number(refund.external_pending_minor) > 0,
+        // PayPal is still processing one it has: its webhook finishes it.
+        canRetry:
+          paymentAdapter?.provider === refund.provider &&
+          !(refund.status === "pending" && refund.provider_refund_id) &&
+          !(refund.status === "failed" && Number(refund.external_pending_minor) > 0),
+        createdAt: refund.created_at,
+        updatedAt: refund.updated_at,
+      })),
+      events: events.map((event) => ({
+        id: event.id,
+        type: event.event_type,
+        outcome: event.outcome,
+        bookingId: event.booking_id,
+        bookingNumber: event.booking_number,
+        receivedAt: event.received_at,
+      })),
+    });
+  } catch (error) {
+    console.error("Failed to list payments needing attention:", error);
+    res.status(500).json({ error: "Failed to list payments needing attention" });
+  }
+});
+
+// The host's refund history (PLAN P3-7): payments with a refund that finished
+// in the last `days` days (1–365, default 90). For each, what the guest got
+// back and what the host lost: PayPal's fee less what PayPal gave back with
+// the refunds. A fee PayPal did not report is null (unknown), never 0. The
+// newest REFUND_HISTORY_LIMIT payments only; `truncated` says there were more
+// (the totals then cover those shown).
+const REFUND_HISTORY_LIMIT = 200;
+app.get("/api/payments/refunds", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const { days: daysText = "90" } = req.query;
+  if (typeof daysText !== "string" || !/^\d{1,3}$/.test(daysText) || Number(daysText) < 1 || Number(daysText) > 365) {
+    return res.status(400).json({ error: "days must be a whole number from 1 to 365" });
+  }
+  const days = Number(daysText);
+  try {
+    const found = await getRefundHistory(days, REFUND_HISTORY_LIMIT + 1);
+    const truncated = found.length > REFUND_HISTORY_LIMIT;
+    const rows = found.slice(0, REFUND_HISTORY_LIMIT);
+    const orNull = (minor, currency) => (minor === null ? null : amountOf(minor, currency));
+    // Sums per currency, in minor units: what guests got back, and what the
+    // host lost (null while any payment's is unknown).
+    const sums = new Map();
+    const entries = rows.map((row) => {
+      const refunds = row.refunds.map((refund) => ({
+        id: Number(refund.id),
+        kind: refund.kind,
+        amountMinor: Number(refund.amount_minor),
+        feeReturnedMinor: refund.fee_returned_minor === null ? null : Number(refund.fee_returned_minor),
+        refundedAt: refund.refunded_at,
+      }));
+      const costs = refundCosts({ feeMinor: row.provider_fee_minor === null ? null : Number(row.provider_fee_minor), refunds });
+      const sum = sums.get(row.currency) ?? { refundedMinor: 0, feeKeptMinor: 0 };
+      sum.refundedMinor += costs.refundedMinor;
+      sum.feeKeptMinor = sum.feeKeptMinor === null || costs.feeKeptMinor === null ? null : sum.feeKeptMinor + costs.feeKeptMinor;
+      sums.set(row.currency, sum);
+      return { row, refunds, costs };
+    });
+    res.json({
+      days,
+      truncated,
+      totals: [...sums].map(([currency, sum]) => ({
+        currency,
+        refunded: amountOf(sum.refundedMinor, currency),
+        feeKept: orNull(sum.feeKeptMinor, currency),
+      })),
+      payments: entries.map(({ row, refunds, costs }) => {
+        const { currency } = row;
+        return {
+          paymentId: row.payment_id,
+          bookingId: row.booking_id,
+          bookingNumber: row.booking_number,
+          currency,
+          charged: amountOf(Number(row.amount_minor), currency),
+          fee: orNull(costs.feeMinor, currency),
+          refunded: amountOf(costs.refundedMinor, currency),
+          feeReturned: orNull(costs.feeReturnedMinor, currency),
+          feeKept: orNull(costs.feeKeptMinor, currency),
+          refunds: refunds.map((refund) => ({
+            id: refund.id,
+            kind: refund.kind,
+            amount: amountOf(refund.amountMinor, currency),
+            feeReturned: orNull(refund.feeReturnedMinor, currency),
+            refundedAt: refund.refundedAt,
+          })),
+        };
+      }),
+    });
+  } catch (error) {
+    console.error("Failed to list refund history:", error);
+    res.status(500).json({ error: "Failed to list refund history" });
+  }
+});
+
+const REFUND_RETRY_REFUSED = {
+  already_refunded: "This refund has already gone through.",
+  external: "This refund was made in PayPal, not by this site.",
+  processing: "PayPal is still processing this refund. It finishes on its own.",
+  external_pending:
+    "PayPal is still processing a refund of this payment made in PayPal. Try again once it has finished, so the right amount is sent.",
+  refunded_elsewhere: "This refund has since been made in PayPal, so nothing is left to send.",
+};
+
+// The host sends a refund again (PLAN P3-2): one that failed, with a new
+// request id, for what is still owed; or one that got no answer, with the
+// same (retryRefund). `expectedAmount`: the amount the host was shown; if it
+// is no longer that, nothing is sent (409 AMOUNT_CHANGED with the new one).
+app.post("/api/refunds/:id/retry", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const refundId = /^\d{1,15}$/.test(req.params.id) ? Number(req.params.id) : 0;
+  if (!refundId) return res.status(400).json({ error: "Invalid refund id" });
+  const input = validInput(res, refundRetrySchema, req.body ?? {});
+  if (!input) return;
+  try {
+    const current = input.expectedAmount === undefined ? null : await getRefundById(refundId);
+    const expectedAmountMinor = current ? toMinorUnits(input.expectedAmount, current.currency) : undefined;
+    const result = await retryRefund(paymentAdapter, refundId, { expectedAmountMinor });
+    if (result.outcome === "not_found") return res.status(404).json({ error: "Refund not found" });
+    if (result.outcome === "no_adapter") {
+      const { provider } = result.refund;
+      const error = paymentAdapter
+        ? `Refunds of ${provider} payments cannot be sent from this site. Refund it in ${provider}.`
+        : "Online payments are off, so the refund cannot be sent now. It is sent when the server starts with PayPal.";
+      return res.status(409).json({ error, code: "NO_ADAPTER" });
+    }
+    if (result.outcome === "amount_changed") {
+      return res.status(409).json({
+        error: "What is left to refund has changed. Please check it and try again.",
+        code: "AMOUNT_CHANGED",
+        amount: amountOf(result.amountMinor, result.refund.currency),
+      });
+    }
+    if (result.outcome !== "sent") {
+      return res.status(409).json({ error: REFUND_RETRY_REFUSED[result.outcome], code: result.outcome.toUpperCase() });
+    }
+    res.json({ refund: refundView(result.refund) });
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error("Failed to retry a refund:", error);
+    res.status(500).json({ error: "Failed to retry the refund" });
   }
 });
 
@@ -2015,10 +2744,8 @@ export const startServer = async (port = PORT) => {
       await migrateVillaConfigsToNewTables();
       // Refunds queued before a restart that never reached PayPal (P3-3).
       if (paymentAdapter) await retryUnsentRefunds(paymentAdapter);
-      const completed = await completePastBookings();
-      if (completed > 0) {
-        console.log(`[Bookings] ${completed} past bookings marked as completed`);
-      }
+      // Ended stays are completed by the stay-completion job, first run 10
+      // seconds after boot (P3-4): a busy row then delays it, not the boot.
     }
   } catch (error) {
     console.error("Failed to initialize database:", error);
@@ -2033,11 +2760,16 @@ export const startServer = async (port = PORT) => {
     : "off";
   console.log(`[payments] ${payments}`);
   console.log(`[price-advice] ${priceAdvisor ? `on (${priceAdvisor.model})` : "off: ANTHROPIC_API_KEY is not set"}`);
+  console.log(
+    `[mail] ${mailer ? mailer.provider : `off: ${mailSettings(process.env).problem}; guests cannot find a booking by email, and new guests cannot confirm their email address, so they cannot book`}`,
+  );
   const server = app.listen(port, () => {
     console.log(`Server listening on http://localhost:${server.address().port}`);
   });
   // Other channels' calendars, every SYNC_INTERVAL_MINUTES (PLAN P1-7).
   startCalendarSyncSchedule();
+  // Hold expiry, stay completion, refund resends and PayPal checks (PLAN P3-4).
+  startJobSchedule({ getAdapter: () => paymentAdapter });
   return server;
 };
 

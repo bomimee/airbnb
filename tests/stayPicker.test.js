@@ -2,7 +2,7 @@
 // the public calendar API (nights + stay rules). Pure functions, no DOM.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { addDays, eachNight } from "../lib/dates.js";
 import { MAX_CALENDAR_NIGHTS } from "../lib/availability.js";
 import {
@@ -161,11 +161,17 @@ test("PLAN P2-5: a stay is judged by its check-in day's minimum stay, as the ser
 });
 
 test("the frontend keeps no availability cache and no made-up blocked dates", () => {
-  const context = readFileSync(new URL("../src/context/AppContext.jsx", import.meta.url), "utf8");
-  assert.doesNotMatch(context, /setItem\("sentilow_(bookings|blocked_dates)"/);
-  assert.doesNotMatch(context, /getItem\("sentilow_(bookings|blocked_dates)"/);
-  assert.doesNotMatch(context, /"2026-07-\d\d"/);
-  assert.doesNotMatch(context, /isDateRangeAvailable/);
+  // The app's shared state (PLAN P4-1: the auth, villas and bookings providers).
+  const contextDir = new URL("../src/context/", import.meta.url);
+  const files = readdirSync(contextDir).filter((name) => /\.jsx?$/.test(name));
+  assert.ok(files.includes("BookingsProvider.jsx"), "the bookings state is checked");
+  for (const name of files) {
+    const context = readFileSync(new URL(name, contextDir), "utf8");
+    assert.doesNotMatch(context, /setItem\("sentilow_(bookings|blocked_dates)"/, name);
+    assert.doesNotMatch(context, /getItem\("sentilow_(bookings|blocked_dates)"/, name);
+    assert.doesNotMatch(context, /"2026-07-\d\d"/, name);
+    assert.doesNotMatch(context, /isDateRangeAvailable/, name);
+  }
   for (const view of ["BookingEngine.jsx", "Home.jsx"]) {
     const source = readFileSync(new URL(`../src/views/${view}`, import.meta.url), "utf8");
     assert.doesNotMatch(source, /isDateRangeAvailable|blockedDates/, `${view} asks the server`);

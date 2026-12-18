@@ -358,11 +358,19 @@ test(`one summary at a time per villa, and at most ${PRICE_ADVICE_PER_HOUR} an h
   await add(villaId, listingInput());
   await add(otherVilla, listingInput());
   const fake = createFakePriceAdvisor();
-  fake.nextAnswer({ delayMs: 300 });
+  let release;
+  fake.nextAnswer({ until: new Promise((resolve) => (release = resolve)) });
   await withAdvisor(fake, async () => {
-    const both = await Promise.all([advise(villaId), advise(villaId)]);
-    assert.deepEqual(both.map((res) => res.status).sort(), [200, 409]);
-    assert.match(both.find((res) => res.status === 409).json.error, /already/);
+    // The second asks while the first is being written (waiting in the
+    // advisor until released), not within some time of it (PLAN #80).
+    const first = advise(villaId);
+    for (let i = 0; i < 1000 && fake.calls.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(fake.calls.length, 1, "the first is with the advisor");
+    const second = await advise(villaId);
+    assert.equal(second.status, 409);
+    assert.match(second.json.error, /already/);
+    release();
+    assert.equal((await first).status, 200);
 
     for (let i = 1; i < PRICE_ADVICE_PER_HOUR; i++) {
       assert.equal((await advise(villaId)).status, 200, `summary ${i + 1}`);
