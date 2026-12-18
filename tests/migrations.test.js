@@ -115,6 +115,8 @@ const APP_TABLES = [
   "bookings",
   "competitor_listings",
   "date_pricing",
+  "email_outbox",
+  "email_texts",
   "email_verifications",
   "external_calendars",
   "ical_exports",
@@ -1441,10 +1443,6 @@ test("019: booking status changes are checked and recorded from now on; existing
   });
 });
 
-// Checksums of migrations that may already be applied somewhere. Editing one of
-// these files (even a comment) makes the production server refuse to boot, so it
-// must fail here, before deploying. Add each new file; change an existing value
-// only if that file was never applied to a shared database (sql/migrations/README.md).
 test("023: seasons may have a weekend price, only with a fixed price; existing seasons get none; no value changes", async () => {
   await withDatabase(async (pool) => {
     await runMigrations(pool, { dir: await migrationsUpTo("022"), ...quiet });
@@ -1472,6 +1470,60 @@ test("023: seasons may have a weekend price, only with a fixed price; existing s
   });
 });
 
+test("024: the email outbox and the host's email wording are new tables; no value changes", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("023"), ...quiet });
+    const guestId = (await pool.query(`INSERT INTO users (email, name, role) VALUES ('g@example.test', 'G', 'guest') RETURNING id`)).rows[0].id;
+    await pool.query("INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('v', 'V', 180, 4)");
+    const bookingId = (
+      await pool.query(
+        `INSERT INTO bookings (booking_number, villa_id, guest_id, check_in_date, check_out_date, nights,
+           price_per_night, total_amount, payment_status, booking_status)
+         VALUES ('BK-1', 'v', $1, '2031-07-01', '2031-07-03', 2, 180, 360, 'paid', 'confirmed') RETURNING id`,
+        [guestId],
+      )
+    ).rows[0].id;
+    const before = await snapshot(pool);
+
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("024"), ...quiet })).applied, ["024_email_outbox.sql"]);
+    const after = await snapshot(pool);
+    for (const table of Object.keys(before)) {
+      assert.deepEqual(sameColumnsAs(after[table], before[table]), before[table], `${table}: no earlier value changes`);
+    }
+
+    const queue = (key, fields = {}) => {
+      const row = { kind: "booking_confirmed", recipient: "g@example.test", status: "pending", sentAt: null, details: "{}", ...fields };
+      return pool.query(
+        `INSERT INTO email_outbox (kind, booking_id, recipient, dedupe_key, status, sent_at, details)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb) RETURNING *`,
+        [row.kind, bookingId, row.recipient, key, row.status, row.sentAt, row.details],
+      );
+    };
+    const row = (await queue("booking_confirmed:1")).rows[0];
+    assert.equal(row.status, "pending");
+    assert.equal(row.attempts, 0);
+    assert.deepEqual(row.details, {});
+    await assert.rejects(queue("booking_confirmed:1"), (error) => error.code === "23505", "one email per event and recipient");
+    await assert.rejects(queue("a", { kind: "newsletter" }), (error) => error.code === "23514", "booking emails only");
+    await assert.rejects(queue("b", { recipient: "not an address" }), (error) => error.code === "23514");
+    await assert.rejects(queue("c", { status: "sent" }), (error) => error.code === "23514", "sent has a time");
+    await assert.rejects(queue("d", { sentAt: new Date() }), (error) => error.code === "23514", "only sent has a time");
+    await assert.rejects(queue("e", { details: "[]" }), (error) => error.code === "23514");
+    await queue("f", { status: "sent", sentAt: new Date() });
+    await queue("g", { status: "skipped" });
+
+    const setText = (kind, intro) => pool.query("INSERT INTO email_texts (kind, intro) VALUES ($1, $2)", [kind, intro]);
+    await setText("booking_confirmed", "Thank you!");
+    await assert.rejects(setText("host_new_booking", "x"), (error) => error.code === "23514", "guest emails only");
+    await assert.rejects(setText("pre_arrival", ""), (error) => error.code === "23514");
+    await assert.rejects(setText("refund_sent", "x".repeat(1001)), (error) => error.code === "23514");
+  });
+});
+
+// Checksums of migrations that may already be applied somewhere. Editing one of
+// these files (even a comment) makes the production server refuse to boot, so it
+// must fail here, before deploying. Add each new file; change an existing value
+// only if that file was never applied to a shared database (sql/migrations/README.md).
 const PINNED_CHECKSUMS = {
   "001_baseline.sql": "73e12ad20e582c79bd64eb6ea1d2e6153f07fcc91d9e684b673caf71fd0a8aea",
   "002_block_ranges.sql": "1549e71ece1a69e926c3448b095571edbc0e8735e7c0ac875fe3112cc1248cc6",
@@ -1496,6 +1548,7 @@ const PINNED_CHECKSUMS = {
   "021_booking_details.sql": "aabff58eca425576cc28a0b0e4bdf0505f7c10338757d6a0181cc0160134a408",
   "022_email_verification.sql": "171b64b411e37377322f51894feb3cdd90d8c97742518fd5f77b464cad75a4e9",
   "023_season_weekend_price.sql": "1d3db6d772c53cde21277368820ff66d467d9abbef2385bc92380980757d9e02",
+  "024_email_outbox.sql": "7efc6da2294edd71732f3b29d4634381e429bfe0ae284a0d44567a91b0fcc145",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {

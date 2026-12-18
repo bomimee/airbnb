@@ -942,6 +942,241 @@ export const createBookingHold = ({
     }
   });
 
+// ───────────── Booking emails (PLAN P4-3) ─────────────
+
+// Whether booking events queue emails: only while the server can send them
+// (server.js sets it with its mailer). An event from while email was off gets
+// no email later on, which would tell a guest of a payment days afterwards.
+let emailQueueOn = false;
+export const setEmailQueueOn = (on) => {
+  emailQueueOn = Boolean(on);
+};
+
+// Runs `work` in a savepoint of the caller's transaction: an email that
+// cannot be queued is logged and left out, and never undoes the payment,
+// cancel or refund it is about.
+const queueingEmails = async (client, label, work) => {
+  if (!emailQueueOn) return;
+  await client.query("SAVEPOINT queue_emails");
+  try {
+    await work();
+    await client.query("RELEASE SAVEPOINT queue_emails");
+  } catch (error) {
+    await client.query("ROLLBACK TO SAVEPOINT queue_emails");
+    console.error(`[mail] ${label}: its emails could not be queued:`, error.message);
+  }
+};
+
+const insertEmail = (client, { kind, bookingId, recipient, dedupeKey, details = {} }) =>
+  client.query(
+    `INSERT INTO email_outbox (kind, booking_id, recipient, dedupe_key, details)
+     VALUES ($1, $2, $3, $4, $5::jsonb)
+     ON CONFLICT (dedupe_key) DO NOTHING`,
+    [kind, bookingId, recipient, dedupeKey, JSON.stringify(details)],
+  );
+
+// The booking guest's address, or null when it is not one.
+const guestEmailOf = async (client, bookingId) => {
+  const result = await client.query("SELECT u.email FROM bookings b JOIN users u ON u.id = b.guest_id WHERE b.id = $1", [bookingId]);
+  const email = result.rows[0]?.email;
+  return typeof email === "string" && email.indexOf("@") > 0 ? email : null;
+};
+
+// The same email to every host account (role host or admin, who manage the
+// villas alike), one row each.
+const queueHostEmails = (client, kind, bookingId, details) =>
+  client.query(
+    `INSERT INTO email_outbox (kind, booking_id, recipient, dedupe_key, details)
+     SELECT $1, $2, email, $3 || lower(email), $4::jsonb
+       FROM users
+      WHERE role IN ('host', 'admin') AND position('@' IN email) > 1
+      ORDER BY id
+     ON CONFLICT (dedupe_key) DO NOTHING`,
+    [kind, bookingId, `${kind}:${bookingId}:`, JSON.stringify(details)],
+  );
+
+// A payment confirmed the booking: the guest's confirmation and receipt, and
+// the hosts' notice. In the confirm's transaction (lib/payments/checkout.js).
+export const queueBookingConfirmedEmails = (client, { bookingId, payment, capture }) =>
+  queueingEmails(client, `booking ${bookingId}`, async () => {
+    const paid = { amountMinor: capture.amountMinor, currency: capture.currency };
+    const guest = await guestEmailOf(client, bookingId);
+    if (guest) {
+      await insertEmail(client, { kind: "booking_confirmed", bookingId, recipient: guest, dedupeKey: `booking_confirmed:${bookingId}` });
+      await insertEmail(client, {
+        kind: "payment_receipt",
+        bookingId,
+        recipient: guest,
+        dedupeKey: `payment_receipt:${payment.id}`,
+        details: { paymentId: payment.id, provider: payment.provider, ...paid },
+      });
+    }
+    await queueHostEmails(client, "host_new_booking", bookingId, paid);
+  });
+
+// A confirmed booking was cancelled: the guest is told what happens with
+// their money; the hosts are told when the guest cancelled. `refundHow`:
+// "online" (a refund queued to the provider, `refundId`), "host" (one the
+// host arranges) or "none". What the provider answers comes after: the email
+// reads the refund row when it is drawn up.
+export const queueCancellationEmails = (client, { bookingId, by, refundMinor, currency, refundHow, refundId = null }) =>
+  queueingEmails(client, `booking ${bookingId}`, async () => {
+    const details = { by, refundMinor, currency, refundHow, ...(refundId ? { refundId } : {}) };
+    const guest = await guestEmailOf(client, bookingId);
+    if (guest) await insertEmail(client, { kind: "booking_cancelled", bookingId, recipient: guest, dedupeKey: `booking_cancelled:${bookingId}`, details });
+    if (by === "guest") await queueHostEmails(client, "host_booking_cancelled", bookingId, details);
+  });
+
+// The provider said a refund of ours went through (invariant 7).
+const REFUND_EMAIL_KINDS = ["cancellation", "unconfirmed_payment"];
+const queueRefundSentEmail = (client, refund) =>
+  queueingEmails(client, `refund ${refund.id}`, async () => {
+    if (!REFUND_EMAIL_KINDS.includes(refund.kind)) return;
+    const guest = await guestEmailOf(client, refund.booking_id);
+    if (!guest) return;
+    await insertEmail(client, {
+      kind: "refund_sent",
+      bookingId: refund.booking_id,
+      recipient: guest,
+      dedupeKey: `refund_sent:${refund.id}`,
+      details: { refundId: refund.id, kind: refund.kind, amountMinor: Number(refund.amount_minor), currency: refund.currency },
+    });
+  });
+
+// Check-in reminders for confirmed stays starting from `firstDay` to
+// `lastDay`, once each. A stay confirmed in the last day is left out: its
+// confirmation says the same. Returns how many were queued.
+export const queuePreArrivalEmails = async (firstDay, lastDay) => {
+  if (!emailQueueOn) return 0;
+  const result = await pool.query(
+    `INSERT INTO email_outbox (kind, booking_id, recipient, dedupe_key)
+     SELECT 'pre_arrival', b.id, u.email, 'pre_arrival:' || b.id
+       FROM bookings b
+       JOIN users u ON u.id = b.guest_id
+      WHERE b.booking_status = 'confirmed'
+        AND b.check_in_date BETWEEN $1::date AND $2::date
+        AND position('@' IN u.email) > 1
+        AND NOT EXISTS (
+          SELECT 1 FROM email_outbox o
+           WHERE o.booking_id = b.id AND o.kind = 'booking_confirmed' AND o.created_at > NOW() - INTERVAL '1 day'
+        )
+     ON CONFLICT (dedupe_key) DO NOTHING`,
+    [firstDay, lastDay],
+  );
+  return result.rowCount;
+};
+
+// Takes up to `limit` emails that are due, oldest first, and moves each one's
+// next try `leaseMinutes` on (counting the try), so another worker does not
+// take it meanwhile; a worker that stops mid-send leaves it to be tried again
+// then.
+export const claimDueEmails = async (limit, leaseMinutes) => {
+  const result = await pool.query(
+    `UPDATE email_outbox
+        SET attempts = attempts + 1, next_attempt_at = NOW() + make_interval(mins => $2::int)
+      WHERE id IN (
+        SELECT id FROM email_outbox
+         WHERE status = 'pending' AND next_attempt_at <= NOW()
+         ORDER BY next_attempt_at, id
+         LIMIT $1
+         FOR UPDATE SKIP LOCKED
+      )
+      RETURNING *`,
+    [limit, leaseMinutes],
+  );
+  return result.rows.sort((a, b) => a.id - b.id);
+};
+
+// Keeps what an email was first drawn up as (`rendered`, and what it told of
+// a refund), so a try after a lost answer sends the same email under the same
+// idempotency key: the provider takes it as the one it has.
+export const saveRenderedEmail = async (id, facts) => {
+  await pool.query("UPDATE email_outbox SET details = details || $2::jsonb WHERE id = $1", [id, JSON.stringify(facts)]);
+};
+
+// What the booking's cancellation email told the guest of the refund, once it
+// was sent (refundStateOf), or null.
+export const sentCancellationRefundState = async (bookingId) => {
+  const result = await pool.query(
+    "SELECT details->>'refundState' AS state FROM email_outbox WHERE booking_id = $1 AND kind = 'booking_cancelled' AND status = 'sent'",
+    [bookingId],
+  );
+  return result.rows[0]?.state ?? null;
+};
+
+export const markEmailSent = async (id) => {
+  await pool.query("UPDATE email_outbox SET status = 'sent', sent_at = NOW(), last_error = NULL WHERE id = $1 AND status = 'pending'", [id]);
+};
+
+// A try that failed: tried again in `retryInMinutes`, or failed for good when
+// that is null.
+export const markEmailAttemptFailed = async (id, { error, retryInMinutes }) => {
+  await pool.query(
+    `UPDATE email_outbox
+        SET status = CASE WHEN $3::int IS NULL THEN 'failed' ELSE 'pending' END,
+            next_attempt_at = CASE WHEN $3::int IS NULL THEN next_attempt_at ELSE NOW() + make_interval(mins => $3::int) END,
+            last_error = $2
+      WHERE id = $1 AND status = 'pending'`,
+    [id, String(error).slice(0, 500), retryInMinutes],
+  );
+};
+
+// An email that no longer applies when its time came.
+export const markEmailSkipped = async (id, reason) => {
+  await pool.query("UPDATE email_outbox SET status = 'skipped', last_error = $2 WHERE id = $1 AND status = 'pending'", [id, reason]);
+};
+
+// What the host is shown (#88): emails that failed for good, and ones that
+// failed and wait to be tried again, from the last 90 days, newest first.
+export const getEmailAttention = async () => {
+  const result = await pool.query(
+    `SELECT o.id, o.kind, o.booking_id, b.booking_number, b.booking_status, o.recipient, o.status, o.attempts, o.last_error,
+            o.created_at, o.next_attempt_at
+       FROM email_outbox o
+       JOIN bookings b ON b.id = o.booking_id
+      WHERE (o.status = 'failed' OR (o.status = 'pending' AND o.last_error IS NOT NULL))
+        AND o.created_at > NOW() - INTERVAL '90 days'
+      ORDER BY o.created_at DESC, o.id DESC
+      LIMIT 100`,
+  );
+  return result.rows;
+};
+
+// The host's retry of a failed email: due now, with all its tries again,
+// drawn up afresh and sent under a new idempotency key (`hostRetries`).
+// Null when it had not failed.
+export const retryFailedEmail = async (id) => {
+  const result = await pool.query(
+    `UPDATE email_outbox
+        SET status = 'pending', attempts = 0, next_attempt_at = NOW(), last_error = NULL,
+            details = (details - 'rendered' - 'refundState')
+                      || jsonb_build_object('hostRetries', COALESCE((details->>'hostRetries')::int, 0) + 1)
+      WHERE id = $1 AND status = 'failed'
+      RETURNING *`,
+    [id],
+  );
+  return result.rows[0] || null;
+};
+
+// The host's opening paragraphs of guest emails, by kind (no row: default).
+export const getEmailTexts = async () => {
+  const result = await pool.query("SELECT kind, intro FROM email_texts");
+  return Object.fromEntries(result.rows.map((row) => [row.kind, row.intro]));
+};
+
+// Sets the opening paragraph of a guest email; null goes back to the default.
+export const setEmailText = async (kind, intro) => {
+  if (intro === null) {
+    await pool.query("DELETE FROM email_texts WHERE kind = $1", [kind]);
+    return;
+  }
+  await pool.query(
+    `INSERT INTO email_texts (kind, intro) VALUES ($1, $2)
+     ON CONFLICT (kind) DO UPDATE SET intro = EXCLUDED.intro, updated_at = NOW()`,
+    [kind, intro],
+  );
+};
+
 // ───────────── PayPal checkout (PLAN P3-3) ─────────────
 
 // Runs work(client) in a transaction without locks.
@@ -1347,7 +1582,10 @@ export const recordRefundResult = async (client, refundId, { status, providerRef
     [refundId, status, providerRefundId, error, feeReturnedMinor, status === "succeeded"],
   );
   const refund = result.rows[0];
-  if (refund && status === "succeeded") await applySucceededRefund(client, refund);
+  if (refund && status === "succeeded") {
+    await applySucceededRefund(client, refund);
+    await queueRefundSentEmail(client, refund);
+  }
   return refund;
 };
 

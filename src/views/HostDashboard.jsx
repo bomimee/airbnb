@@ -5,6 +5,7 @@ import { useAuth, useBookings, useVillas } from "../context/contexts";
 import AdminContent from "./AdminContent";
 import ChannelCalendars, { ChannelConflictBanner } from "../components/ChannelCalendars";
 import PaymentAttention from "../components/PaymentAttention";
+import EmailAttention from "../components/EmailAttention";
 import RefundHistory from "../components/RefundHistory";
 import {
   TrendingUp,
@@ -306,6 +307,7 @@ export default function HostDashboard() {
             </div>
           )}
           <PaymentAttention reloadKey={attentionReload} />
+          <EmailAttention reloadKey={attentionReload} />
           <RefundHistory reloadKey={attentionReload} />
 
           {/* Analytics Grid */}

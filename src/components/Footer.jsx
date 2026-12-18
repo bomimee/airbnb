@@ -1,6 +1,7 @@
 import { useNavigate } from "react-router";
 import { useVillas } from "../context/contexts";
 import { MapPin, Phone, Mail } from "lucide-react";
+import { STAY_TIMES, VILLA_ADDRESS } from "../../lib/site.js";
 
 export default function Footer() {
   const { contactEmail, villaIds, villaConfigs } = useVillas();
@@ -225,9 +226,7 @@ export default function Footer() {
                   marginTop: "2px",
                 }}
               />
-              <span>
-                Jl. Beraban No.69, Kerobokan Kelod, Kec. Kuta Utara, Kabupaten Badung, Bali 80361, Indonesia
-              </span>
+              <span>{VILLA_ADDRESS}</span>
             </li>
             <li style={{ display: "flex", alignItems: "center", gap: "8px" }}>
               <Phone size={18} style={{ color: "var(--secondary)" }} />
@@ -262,8 +261,8 @@ export default function Footer() {
               color: "var(--gray-500)",
             }}
           >
-            <li>Check-in: 3:00 PM</li>
-            <li>Check-out: 11:00 AM</li>
+            <li>Check-in: {STAY_TIMES.checkInFrom}</li>
+            <li>Check-out: {STAY_TIMES.checkOutBy}</li>
             {/* Each villa has its own policy, which the host edits (#75): shown with every quote and booking. */}
             <li>Cancellation: see the policy shown with your booking</li>
             <li>No smoking inside villas</li>

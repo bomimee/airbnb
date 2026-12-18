@@ -86,6 +86,12 @@ import {
   createEmailVerification,
   redeemEmailVerification,
   confirmEmailOf,
+  setEmailQueueOn,
+  queueCancellationEmails,
+  getEmailTexts,
+  setEmailText,
+  getEmailAttention,
+  retryFailedEmail,
 } from "./db.js";
 import {
   listingFromRow,
@@ -106,6 +112,8 @@ import { claudePriceAdvisorFromEnv, PriceAdvisorError } from "./lib/priceAdvisor
 import { mailSettings } from "./lib/mailer/config.js";
 import { mailerFromEnv } from "./lib/mailer/resend.js";
 import { bookingAccessEmail, emailVerificationEmail } from "./lib/mailer/templates.js";
+import { DEFAULT_INTROS, EMAIL_INTRO_MAX, GUEST_EMAIL_KINDS, HOST_EMAIL_KINDS, readEmailIntro } from "./lib/mailer/bookingEmails.js";
+import { deliverDueEmails } from "./lib/emailOutbox.js";
 import {
   googleSignInConfirms,
   VERIFY_EMAILS_ALL_PER_HOUR,
@@ -141,6 +149,7 @@ import { buildCalendar, exportUid, icalTimestamp } from "./lib/ical.js";
 import { checkFeedUrl, FeedError } from "./lib/icalFetch.js";
 import { EMPTY_FEED_HELD, startCalendarSyncSchedule, SYNC_INTERVAL_MINUTES, syncExternalCalendar } from "./lib/channelSync.js";
 import { startJobSchedule } from "./lib/jobs.js";
+import { STAY_TIMES } from "./lib/site.js";
 import { actorOf } from "./lib/bookingStatus.js";
 import {
   availabilityQuerySchema,
@@ -222,10 +231,13 @@ export const setPriceAdvisor = (advisor) => {
 // (lib/mailer/config.js), otherwise none and nothing that needs an email is
 // offered. `npm run dev:local` prints emails to its console instead.
 let mailer = mailerFromEnv(process.env);
+// Booking events queue emails only while there is a mailer (PLAN P4-3).
+setEmailQueueOn(Boolean(mailer));
 
 // Tests swap in lib/mailer/fake.js (or null: email off); nothing else calls this.
 export const setMailer = (next) => {
   mailer = next;
+  setEmailQueueOn(Boolean(next));
 };
 
 // Work done after the request is answered (making and emailing a booking
@@ -243,6 +255,32 @@ const afterAnswering = (label, work) => {
 
 // Resolves once all such work started so far has finished. For tests.
 export const mailSettled = () => Promise.all([...mailsInFlight]);
+
+// Sends the booking emails waiting in the outbox (PLAN P4-3) after the answer:
+// a payment, cancel or refund may have queued some. The email-delivery job
+// sends whatever this does not. One run at a time on this server (a capture
+// and its webhook arrive together): a call during a run makes it look again
+// once it ends, so the provider is not sent two emails at once.
+let deliveringEmails = false;
+let deliverEmailsAgain = false;
+const deliverEmailsSoon = () => {
+  if (!mailer) return;
+  if (deliveringEmails) {
+    deliverEmailsAgain = true;
+    return;
+  }
+  deliveringEmails = true;
+  afterAnswering("booking emails", async () => {
+    try {
+      do {
+        deliverEmailsAgain = false;
+        if (mailer) await deliverDueEmails({ mailer, frontendOrigin: FRONTEND_ORIGIN });
+      } while (deliverEmailsAgain);
+    } finally {
+      deliveringEmails = false;
+    }
+  });
+};
 
 // What is stored of an emailed link's token: its SHA-256, so the stored rows
 // cannot be turned back into links.
@@ -290,6 +328,7 @@ app.post("/api/webhooks/paypal", express.raw({ type: () => true, limit: "1mb" })
   try {
     const outcome = await handleWebhookEvent(adapter, event);
     res.json({ received: true, outcome });
+    deliverEmailsSoon();
   } catch (error) {
     console.error("[payments] PayPal webhook handling failed:", error);
     res.status(500).json({ error: "Webhook handling failed" });
@@ -619,7 +658,7 @@ const cancellationPreviewOf = (plan) => {
 // What the guest is told about their money after a cancel (English, shown to
 // the guest; the host's screen shows its own words). Null when nothing is
 // owed. Only what is true: the host sees refunds that did not go through in
-// the dashboard's list (no email until P4-3), and nothing for a booking with
+// the dashboard's list (not by email: #91), and nothing for a booking with
 // no payment row.
 const refundMessageOf = (plan, refund) => {
   if (plan.refundMinor === 0) return null;
@@ -2104,9 +2143,6 @@ app.get("/api/bookings/:id", authenticate, async (req, res) => {
 
 // ───────────── The booking page (PLAN P4-2) ─────────────
 
-// Check-in and check-out times, as the footer gives them. The villa's own
-// arrival guide (door, Wi-Fi, directions) is P4-4.
-const STAY_TIMES = { checkInFrom: "3:00 PM", checkOutBy: "11:00 AM" };
 
 // An emailed booking link works once, for this long.
 const ACCESS_LINK_MINUTES = 30;
@@ -2387,6 +2423,7 @@ app.post("/api/bookings/:id/paypal-capture", authenticate, async (req, res) => {
     const [status, body] = CAPTURE_ANSWERS[result.outcome];
     const current = bookingForGuest(await getBookingForPayment(booking.id));
     res.status(status).json({ outcome: result.outcome, booking: current, ...body });
+    deliverEmailsSoon();
   } catch (error) {
     // 503 when the villa's locks were busy: nothing was captured, try again.
     if (error.status) return res.status(error.status).json({ error: error.message });
@@ -2460,17 +2497,33 @@ app.post("/api/bookings/:id/cancel", authenticate, async (req, res) => {
       const cancelled =
         plan.action === "release" ? await cancelPendingBooking(booking.id, client, actor) : await cancelBookingForHost(booking.id, client, actor);
       if (!cancelled) return { changed: true };
-      if (plan.action !== "refund" || plan.refundMinor === 0) return { plan, refundId: null };
-      const { payment } = plan;
-      const refundable = REFUNDABLE_PROVIDERS.includes(payment.provider);
-      const refundId = await queueCancellationRefund(client, {
-        bookingId: booking.id,
-        paymentId: payment.id,
-        provider: payment.provider,
-        amountMinor: plan.refundMinor,
-        currency: plan.currency,
-        ...(refundable ? {} : { status: "failed", error: `The server cannot refund ${payment.provider} payments: refund it in ${payment.provider}` }),
-      });
+      let refundId = null;
+      // What the guest's email says of the money (PLAN P4-3).
+      let refundHow = plan.refundMinor > 0 ? "host" : "none";
+      if (plan.action === "refund" && plan.refundMinor > 0) {
+        const { payment } = plan;
+        const refundable = REFUNDABLE_PROVIDERS.includes(payment.provider);
+        refundId = await queueCancellationRefund(client, {
+          bookingId: booking.id,
+          paymentId: payment.id,
+          provider: payment.provider,
+          amountMinor: plan.refundMinor,
+          currency: plan.currency,
+          ...(refundable ? {} : { status: "failed", error: `The server cannot refund ${payment.provider} payments: refund it in ${payment.provider}` }),
+        });
+        if (refundable) refundHow = "online";
+      }
+      // A released payment hold was never confirmed: no email.
+      if (plan.action !== "release") {
+        await queueCancellationEmails(client, {
+          bookingId: booking.id,
+          by: isHost(req.user) ? "host" : "guest",
+          refundMinor: plan.refundMinor,
+          currency: plan.currency,
+          refundHow,
+          refundId,
+        });
+      }
       return { plan, refundId };
     });
     if (done.refused) {
@@ -2500,6 +2553,7 @@ app.post("/api/bookings/:id/cancel", authenticate, async (req, res) => {
       refund: refund ? refundView(refund) : null,
       refundMessage: refundMessageOf(plan, refund),
     });
+    deliverEmailsSoon();
   } catch (error) {
     // 503 when the booking stayed locked too long (a slow capture): nothing changed.
     if (error.status) return res.status(error.status).json({ error: error.message });
@@ -2669,10 +2723,95 @@ app.post("/api/refunds/:id/retry", authenticate, requireRole("host", "admin"), a
       return res.status(409).json({ error: REFUND_RETRY_REFUSED[result.outcome], code: result.outcome.toUpperCase() });
     }
     res.json({ refund: refundView(result.refund) });
+    deliverEmailsSoon();
   } catch (error) {
     if (error.status) return res.status(error.status).json({ error: error.message });
     console.error("Failed to retry a refund:", error);
     res.status(500).json({ error: "Failed to retry the refund" });
+  }
+});
+
+// ───────────── Booking emails (PLAN P4-3, #88) ─────────────
+
+const emailItemOf = (row) => ({
+  id: row.id,
+  kind: row.kind,
+  toHost: HOST_EMAIL_KINDS.includes(row.kind),
+  bookingId: row.booking_id,
+  bookingNumber: row.booking_number,
+  bookingStatus: row.booking_status,
+  recipient: row.recipient,
+  status: row.status,
+  attempts: row.attempts,
+  lastError: row.last_error,
+  createdAt: row.created_at,
+  nextAttemptAt: row.status === "pending" ? row.next_attempt_at : null,
+});
+
+const emailTextItems = (custom) =>
+  GUEST_EMAIL_KINDS.map((kind) => ({
+    kind,
+    intro: custom[kind] ?? DEFAULT_INTROS[kind],
+    defaultIntro: DEFAULT_INTROS[kind],
+    custom: custom[kind] !== undefined,
+  }));
+
+// The opening paragraph of each guest email, as the host wrote it or the
+// default. The rest of each email (dates, prices, policy, address) is the
+// booking's own and is not edited.
+app.get("/api/email-texts", authenticate, requireRole("host", "admin"), async (req, res) => {
+  try {
+    res.json({ texts: emailTextItems(await getEmailTexts()), maxLength: EMAIL_INTRO_MAX, mailOn: Boolean(mailer) });
+  } catch (error) {
+    console.error("Failed to read email texts:", error);
+    res.status(500).json({ error: "Failed to read the email texts" });
+  }
+});
+
+// { intro: text } sets it; { intro: null } goes back to the default.
+app.put("/api/email-texts/:kind", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const { kind } = req.params;
+  if (!GUEST_EMAIL_KINDS.includes(kind)) return res.status(400).json({ error: "There is no such guest email" });
+  const raw = req.body?.intro;
+  const intro = raw === null ? null : readEmailIntro(raw);
+  if (raw !== null && intro === null) {
+    return res.status(400).json({ error: `The opening paragraph must be 1 to ${EMAIL_INTRO_MAX} characters` });
+  }
+  try {
+    await setEmailText(kind, intro);
+    const text = emailTextItems(await getEmailTexts()).find((item) => item.kind === kind);
+    res.json({ text });
+  } catch (error) {
+    console.error("Failed to save an email text:", error);
+    res.status(500).json({ error: "Failed to save the email text" });
+  }
+});
+
+// Emails that failed for good, and ones that failed and will be tried again,
+// for the host (#88). `mailOn`: false when the server has no mail provider
+// (nothing is queued then).
+app.get("/api/email-outbox/attention", authenticate, requireRole("host", "admin"), async (req, res) => {
+  try {
+    res.json({ emails: (await getEmailAttention()).map(emailItemOf), mailOn: Boolean(mailer) });
+  } catch (error) {
+    console.error("Failed to read the email outbox:", error);
+    res.status(500).json({ error: "Failed to read the emails" });
+  }
+});
+
+// The host's retry of a failed email: sent again now, with all its tries.
+app.post("/api/email-outbox/:id/retry", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const id = /^\d{1,15}$/.test(req.params.id) ? Number(req.params.id) : 0;
+  if (!id) return res.status(400).json({ error: "Invalid email id" });
+  if (!mailer) return res.status(503).json({ error: "Email is off on this server, so nothing can be sent." });
+  try {
+    const row = await retryFailedEmail(id);
+    if (!row) return res.status(404).json({ error: "There is no failed email with that id" });
+    res.json({ email: { id: row.id, kind: row.kind, status: row.status } });
+    deliverEmailsSoon();
+  } catch (error) {
+    console.error("Failed to retry an email:", error);
+    res.status(500).json({ error: "Failed to retry the email" });
   }
 });
 
@@ -2836,7 +2975,7 @@ export const startServer = async (port = PORT) => {
   // Other channels' calendars, every SYNC_INTERVAL_MINUTES (PLAN P1-7).
   startCalendarSyncSchedule();
   // Hold expiry, stay completion, refund resends and PayPal checks (PLAN P3-4).
-  startJobSchedule({ getAdapter: () => paymentAdapter });
+  startJobSchedule({ getAdapter: () => paymentAdapter, getMailer: () => mailer, frontendOrigin: FRONTEND_ORIGIN });
   return server;
 };
 
