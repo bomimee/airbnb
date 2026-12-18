@@ -1,6 +1,6 @@
-import { useContext, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { AlertTriangle, RefreshCw } from "lucide-react";
-import { AppContext } from "../context/AppContextStore";
+import { useAuth } from "../context/contexts";
 
 // What needs the host about payments (PLAN P3-2, #46): refunds the site could
 // not finish (failed, or still waiting for PayPal's answer), with a button to
@@ -36,7 +36,7 @@ const EVENT = {
 const formatTime = (value) => (value ? new Date(value).toLocaleString() : "");
 
 export default function PaymentAttention({ reloadKey = 0 }) {
-  const { apiRequest } = useContext(AppContext);
+  const { apiRequest } = useAuth();
   const [found, setFound] = useState({ refunds: [], events: [] });
   const [reloads, setReloads] = useState(0);
   const [busy, setBusy] = useState(null); // the refund id being sent again

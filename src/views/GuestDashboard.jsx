@@ -1,29 +1,15 @@
-import React, { useContext, useState } from "react";
+import { useState } from "react";
 import { createPortal } from "react-dom";
-import { AppContext } from "../context/AppContextStore";
+import { Link, useNavigate } from "react-router";
+import { useAuth, useBookings } from "../context/contexts";
 import { formatUsd } from "../utils/villaHelpers";
-import {
-  Calendar,
-  User,
-  Mail,
-  CreditCard,
-  ChevronRight,
-  Ban,
-  CheckCircle,
-  Info,
-  Star,
-} from "lucide-react";
+import { bookingPath, checkoutPath, villaPath } from "../utils/paths";
+import { User, Mail, Ban, Star, CreditCard } from "lucide-react";
 
 export default function GuestDashboard() {
-  const {
-    currentUser,
-    bookings,
-    bookingsStatus,
-    cancelBooking,
-    setSelectedVillaId,
-    setCurrentView,
-    apiRequest,
-  } = useContext(AppContext);
+  const { currentUser, apiRequest } = useAuth();
+  const { bookings, bookingsStatus, cancelBooking } = useBookings();
+  const navigate = useNavigate();
   // The booking being cancelled: { id, bookingNumber, preview }, preview being
   // the server's answer to "what would cancelling do" (P3-1), null meanwhile.
   const [cancelling, setCancelling] = useState(null);
@@ -66,8 +52,7 @@ export default function GuestDashboard() {
   };
 
   const goToVilla = (villaId) => {
-    setSelectedVillaId(villaId);
-    setCurrentView(`details-${villaId}`);
+    navigate(villaPath(villaId));
   };
 
   const handleCancelClick = async (booking) => {
@@ -298,6 +283,8 @@ export default function GuestDashboard() {
                 {guestBookings.map((booking) => {
                   const isConfirmed = booking.status === "Confirmed";
                   const isCompleted = booking.status === "Completed";
+                  // A hold with time left can still be paid for.
+                  const isPending = booking.status === "Pending";
                   const badgeStyle =
                     statusStyles[booking.status] || statusStyles.Cancelled;
 
@@ -323,7 +310,10 @@ export default function GuestDashboard() {
                         <div
                           style={{ fontSize: "13px", color: "var(--gray-500)" }}
                         >
-                          Reference: <strong>{booking.id}</strong>
+                          Booking{" "}
+                          <Link to={bookingPath(booking.bookingNumber)} style={{ color: "var(--primary)" }}>
+                            <strong>{booking.bookingNumber}</strong>
+                          </Link>
                         </div>
                         <span
                           style={{
@@ -432,6 +422,30 @@ export default function GuestDashboard() {
                             }}
                           >
                             <Ban size={14} /> Cancel Reservation
+                          </button>
+                        </div>
+                      ) : isPending ? (
+                        <div
+                          style={{
+                            padding: "12px 20px",
+                            borderTop: "1px solid var(--gray-100)",
+                            display: "flex",
+                            justifyContent: "flex-end",
+                            backgroundColor: "var(--neutral-white)",
+                          }}
+                        >
+                          <button
+                            className="btn btn-primary"
+                            onClick={() => navigate(checkoutPath(booking.id))}
+                            style={{
+                              padding: "8px 16px",
+                              fontSize: "12px",
+                              display: "flex",
+                              alignItems: "center",
+                              gap: "6px",
+                            }}
+                          >
+                            <CreditCard size={14} /> Continue to payment
                           </button>
                         </div>
                       ) : isCompleted ? (

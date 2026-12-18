@@ -1,6 +1,8 @@
-import { useCallback, useContext, useEffect, useState } from "react";
-import { AppContext } from "../context/AppContextStore";
-import { formatUsd, getCoverFromPhotos } from "../utils/villaHelpers";
+import { useCallback, useEffect, useState } from "react";
+import { useNavigate } from "react-router";
+import { useBookings, useVillas } from "../context/contexts";
+import { fallbackHueOf, formatUsd, getCoverFromPhotos } from "../utils/villaHelpers";
+import { bookingCalendarPath, villaPath } from "../utils/paths";
 import { isDateString, todayInVillaTz } from "../../lib/dates.js";
 import {
   Calendar,
@@ -12,26 +14,16 @@ import {
   Wind,
 } from "lucide-react";
 
-const VILLA_IDS = ["sunrise", "sunset"];
-const FALLBACK_HUES = { sunrise: 140, sunset: 200 };
-
-export default function Home({ onOpenAuth }) {
-  const {
-    setCurrentView,
-    setSelectedVillaId,
-    checkStayAvailability,
-    villaConfigs,
-    villaProperties,
-    reviews,
-    propertyPhotos,
-    searchDates,
-    setSearchDates,
-  } = useContext(AppContext);
+export default function Home() {
+  // The villas as the API lists them (PLAN P4-1).
+  const { villaIds, villaConfigs, villaProperties, reviews, propertyPhotos } = useVillas();
+  const { checkStayAvailability, searchDates, setSearchDates } = useBookings();
+  const navigate = useNavigate();
 
   // Guest limits and prices come from properties (PLAN P2-1), what bookings
   // are checked against and charged. Unknown until loaded.
   const capacityOf = (villaId) => villaProperties[villaId]?.capacity ?? null;
-  const largestCapacity = Math.max(0, ...VILLA_IDS.map((id) => capacityOf(id) ?? 0));
+  const largestCapacity = Math.max(0, ...villaIds.map((id) => capacityOf(id) ?? 0));
 
   // Search Widget State
   const [checkIn, setCheckIn] = useState(searchDates.checkIn || "");
@@ -46,21 +38,15 @@ export default function Home({ onOpenAuth }) {
 
   const askVillas = useCallback(
     async (inDate, outDate) => {
-      const answers = await Promise.all(VILLA_IDS.map((id) => checkStayAvailability(id, inDate, outDate)));
-      return Object.fromEntries(VILLA_IDS.map((id, i) => [id, answers[i]]));
+      const answers = await Promise.all(villaIds.map((id) => checkStayAvailability(id, inDate, outDate)));
+      return Object.fromEntries(villaIds.map((id, i) => [id, answers[i]]));
     },
-    [checkStayAvailability],
+    [villaIds, checkStayAvailability],
   );
 
-  const handleExploreVilla = (villaId) => {
-    setSelectedVillaId(villaId);
-    setCurrentView(`details-${villaId}`);
-  };
+  const handleExploreVilla = (villaId) => navigate(villaPath(villaId));
 
-  const handleBookVillaDirectly = (villaId) => {
-    setSelectedVillaId(villaId);
-    setCurrentView(`booking-${villaId}`);
-  };
+  const handleBookVillaDirectly = (villaId) => navigate(bookingCalendarPath(villaId, searchDates));
 
   const handleSearchAvailability = async (e) => {
     e.preventDefault();
@@ -91,7 +77,7 @@ export default function Home({ onOpenAuth }) {
     const answers = Object.values(byVilla);
     const fitsGroup = (villaId) => capacityOf(villaId) === null || guests <= capacityOf(villaId);
 
-    if (!VILLA_IDS.some(fitsGroup)) {
+    if (!villaIds.some(fitsGroup)) {
       setSearchError(`Our villas sleep up to ${largestCapacity} guests. Please choose fewer guests.`);
       setSearchDates({ checkIn: "", checkOut: "", guests });
     } else if (answers.every((answer) => answer.available === null)) {
@@ -101,7 +87,7 @@ export default function Home({ onOpenAuth }) {
       setSearchError(
         reasons.length === 1
           ? `${reasons[0]}. Try other dates.`
-          : "Sorry, neither villa is available for those dates. Try other dates.",
+          : "Sorry, none of our villas is available for those dates. Try other dates.",
       );
       setSearchDates({ checkIn: "", checkOut: "", guests });
     } else {
@@ -114,7 +100,8 @@ export default function Home({ onOpenAuth }) {
     }
   };
 
-  const heroImg = getCoverFromPhotos(propertyPhotos.sunrise || [], FALLBACK_HUES.sunrise, villaConfigs.sunrise);
+  const heroVilla = villaIds[0];
+  const heroImg = getCoverFromPhotos(propertyPhotos[heroVilla] || [], fallbackHueOf(villaIds, heroVilla), villaConfigs[heroVilla]);
 
   const searchActive = Boolean(searchDates.checkIn && searchDates.checkOut);
   const searchKey = searchActive ? `${searchDates.checkIn}|${searchDates.checkOut}` : "";
@@ -519,11 +506,11 @@ export default function Home({ onOpenAuth }) {
         </p>
 
         <div className="grid grid-cols-2 gap-4" style={{ marginTop: "40px" }}>
-          {VILLA_IDS.map((villaId) => {
+          {villaIds.map((villaId) => {
             const config = villaConfigs[villaId];
             if (!config) return null;
             const stats = getReviewStats(villaId);
-            const img = getCoverFromPhotos(propertyPhotos[villaId] || [], FALLBACK_HUES[villaId], config);
+            const img = getCoverFromPhotos(propertyPhotos[villaId] || [], fallbackHueOf(villaIds, villaId), config);
 
             return (
               <div

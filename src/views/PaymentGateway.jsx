@@ -1,12 +1,18 @@
-import { useCallback, useContext, useEffect, useRef, useState } from "react";
-import { AppContext } from "../context/AppContextStore";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Link, useLocation, useNavigate, useParams } from "react-router";
+import { useAuth, useBookings, useVillas } from "../context/contexts";
+import { errorOf } from "../api/client";
+import { bookingCalendarPath, bookingPath, checkoutPath } from "../utils/paths";
 import { discountLabel, taxPercent } from "../utils/villaHelpers";
 import { MIN_MINUTES_LEFT_TO_PAY } from "../../lib/holds.js";
 import { CheckCircle, ChevronLeft, Clock, CreditCard, Info } from "lucide-react";
 
-// Checkout with PayPal (PLAN P3-3).
-//   1. The server holds the dates (POST /api/bookings) and quotes the price;
-//      the summary shows the server's numbers, which are what PayPal charges.
+// Checkout with PayPal (PLAN P3-3), at /checkout/:bookingId (P4-1).
+//   1. The booking calendar has held the dates (POST /api/bookings); this page
+//      reads the hold back (GET /api/bookings/:id), so a reload or the back
+//      button opens it again. The total is the hold's, which is what PayPal
+//      charges; the breakdown is the hold's quote, shown only when it adds up
+//      to that total.
 //   2. The PayPal buttons: createOrder asks for the stay again (the same hold,
 //      or a fresh one when it is about to end) and has the server make the
 //      order; the guest approves it in the PayPal window.
@@ -70,11 +76,38 @@ const errorStyle = {
   lineHeight: "1.5",
 };
 
-export default function PaymentGateway() {
-  const { currentReservation, setCurrentView, currentUser, authToken, apiRequest, fetchBookings } =
-    useContext(AppContext);
+const NOT_FOUND = "We could not find this booking. It may belong to another account.";
 
-  // loading → off | unavailable | ready → paying → confirmed | processing | uncertain | failed
+// A payment sent to PayPal whose outcome this page has not heard yet, kept
+// for the booking (sessionStorage) so a reload asks about it instead of
+// offering to pay again.
+const unsettledKey = (bookingId) => `sentilow_unsettled_payment_${bookingId}`;
+const readUnsettled = (bookingId) => {
+  try {
+    return JSON.parse(sessionStorage.getItem(unsettledKey(bookingId)) || "null")?.orderId || null;
+  } catch {
+    return null;
+  }
+};
+
+export default function PaymentGateway() {
+  const { bookingId: routeBookingId } = useParams();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const { apiRequest, currentUser, isHost } = useAuth();
+  const { bookings, reloadBookings, fetchStayQuote } = useBookings();
+  const { villaConfigs } = useVillas();
+  // navigate changes with every address; the PayPal buttons must not be
+  // rebuilt (and the open PayPal window lost) when this page's address does.
+  const navigateRef = useRef(navigate);
+  useEffect(() => {
+    navigateRef.current = navigate;
+  }, [navigate]);
+  // The hold's quote, when the calendar just made it.
+  const givenBreakdown = location.state?.priceBreakdown ?? null;
+
+  // loading → missing | closed | confirmed | off | ready → paying → confirmed | processing | uncertain | failed
+  // (unavailable: the dates could not be held again)
   const [phase, setPhase] = useState("loading");
   const [paypalConfig, setPaypalConfig] = useState(null);
   const [booking, setBooking] = useState(null);
@@ -92,50 +125,112 @@ export default function PaymentGateway() {
   const buttonsRef = useRef(null);
   const containerRef = useRef(null);
 
-  // Asks the server to hold the stay. Returns the booking, or null with the
-  // reason shown.
+  // `seenAt`: when the server's answer arrived, which its hold_seconds_left
+  // counts from.
+  // A hold this page made (requestHold): the signed-in user's own.
+  const [madeHere, setMadeHere] = useState(null);
+
+  const showHold = useCallback((held, breakdown, seenAt = Date.now()) => {
+    bookingRef.current = held;
+    holdSeenRef.current = seenAt;
+    setBooking(held);
+    setQuote(breakdown);
+    setHoldSeenAt(seenAt);
+  }, []);
+
+  // Asks the server to hold the stay on screen again (the same hold while it
+  // has time left, or a fresh one). Returns the booking, or null with the
+  // reason shown. A fresh hold takes this page's address.
   const requestHold = useCallback(async () => {
+    const current = bookingRef.current;
     const res = await apiRequest("/api/bookings", {
       method: "POST",
       body: {
-        villaId: currentReservation.villaId,
-        checkInDate: currentReservation.checkIn,
-        checkOutDate: currentReservation.checkOut,
-        guests: currentReservation.guests,
+        villaId: current.villa_id,
+        checkInDate: current.check_in_date,
+        checkOutDate: current.check_out_date,
+        guests: current.guests,
       },
     });
     if (!res.ok) {
-      setMessage(res.data.error || "These dates could not be held.");
+      setMessage(errorOf(res, "These dates could not be held."));
       setPhase("unavailable");
       return null;
     }
-    bookingRef.current = res.data.booking;
-    holdSeenRef.current = Date.now();
-    setBooking(res.data.booking);
-    setQuote(res.data.priceBreakdown);
-    setHoldSeenAt(Date.now());
+    showHold(res.data.booking, res.data.priceBreakdown);
+    setMadeHere(String(res.data.booking.id));
+    if (String(res.data.booking.id) !== String(current.id)) {
+      navigateRef.current(checkoutPath(res.data.booking.id), { replace: true });
+    }
     return res.data.booking;
-  }, [apiRequest, currentReservation]);
+  }, [apiRequest, showHold]);
 
-  // Payment settings, then the hold.
+  // The booking in the address, then the payment settings and the breakdown.
+  // Skipped when this page has just moved to a hold it made itself.
   useEffect(() => {
-    if (!currentReservation || !currentUser) return undefined;
+    if (bookingRef.current && String(bookingRef.current.id) === routeBookingId) return undefined;
     let stale = false;
     (async () => {
+      const res = await apiRequest(`/api/bookings/${encodeURIComponent(routeBookingId)}`);
+      const seenAt = Date.now();
+      if (stale) return;
+      if (!res.ok) {
+        setMessage(res.status === 0 || res.status >= 500 ? errorOf(res, "Could not load this booking.") : NOT_FOUND);
+        setPhase("missing");
+        return;
+      }
+      const found = res.data.booking;
+      if (["confirmed", "completed"].includes(found.booking_status)) {
+        showHold(found, null, seenAt);
+        setPhase("confirmed");
+        return;
+      }
+      // Cancelled: nothing to pay here. Whether money was taken (a capture
+      // that finished after the hold ended is refunded) is not known here, so
+      // nothing is said about a charge.
+      if (found.booking_status !== "pending") {
+        showHold(found, null, seenAt);
+        setPhase("closed");
+        return;
+      }
       const config = await apiRequest("/api/payments/config");
       if (stale) return;
       if (!config.ok || !config.data.paypal) {
+        showHold(found, null, seenAt);
         setPhase("off");
         return;
       }
+      // The breakdown is shown only when it adds up to the hold's total.
+      const fits = (breakdown) => breakdown && Number(breakdown.totalAmount) === Number(found.total_amount);
+      let breakdown = fits(givenBreakdown) ? givenBreakdown : null;
+      if (!breakdown) {
+        const priced = await fetchStayQuote({
+          villaId: found.villa_id,
+          checkIn: found.check_in_date,
+          checkOut: found.check_out_date,
+          guests: found.guests,
+        });
+        if (stale) return;
+        breakdown = fits(priced.quote) ? priced.quote : null;
+      }
       setPaypalConfig(config.data.paypal);
-      const held = await requestHold();
-      if (!stale && held) setPhase("ready");
+      showHold(found, breakdown, seenAt);
+      setError("");
+      // A payment this browser sent for the booking and never heard back
+      // about: check it before offering to pay again.
+      const unsettled = readUnsettled(found.id);
+      if (unsettled) {
+        lastOrderRef.current = unsettled;
+        setMessage("We have not had an answer about your last payment for this booking yet.");
+        setPhase("uncertain");
+        return;
+      }
+      setPhase("ready");
     })();
     return () => {
       stale = true;
     };
-  }, [currentReservation, currentUser, apiRequest, requestHold]);
+  }, [routeBookingId, givenBreakdown, apiRequest, fetchStayQuote, showHold]);
 
   // The hold countdown.
   useEffect(() => {
@@ -144,8 +239,35 @@ export default function PaymentGateway() {
   }, []);
 
   const refreshMyBookings = useCallback(() => {
-    if (currentUser && authToken) void fetchBookings(currentUser, authToken, currentUser.email);
-  }, [currentUser, authToken, fetchBookings]);
+    void reloadBookings();
+  }, [reloadBookings]);
+
+  // A host sees everyone's bookings but pays only for their own: the page
+  // waits for the host's list to say whose this booking is, loading the list
+  // again once when the booking is not in it yet.
+  const shownBookingId = booking?.id;
+  const listed = shownBookingId ? bookings.find((b) => String(b.id) === String(shownBookingId)) : null;
+  const madeByMe = shownBookingId != null && madeHere === String(shownBookingId);
+  const [hostListReloadedFor, setHostListReloadedFor] = useState(null);
+  const hostWaitsForList =
+    isHost && Boolean(shownBookingId) && !listed && !madeByMe && hostListReloadedFor !== shownBookingId;
+  useEffect(() => {
+    if (!hostWaitsForList) return;
+    Promise.resolve()
+      .then(reloadBookings)
+      .then(() => setHostListReloadedFor(shownBookingId));
+  }, [hostWaitsForList, reloadBookings, shownBookingId]);
+
+  // Remembers a payment whose outcome is open (see readUnsettled), and lets
+  // go of it once the booking is paid or the payment was declined.
+  useEffect(() => {
+    if (!shownBookingId) return;
+    if (["processing", "uncertain", "paying"].includes(phase) && lastOrderRef.current) {
+      sessionStorage.setItem(unsettledKey(shownBookingId), JSON.stringify({ orderId: lastOrderRef.current }));
+    } else if (["confirmed", "ready", "closed"].includes(phase)) {
+      sessionStorage.removeItem(unsettledKey(shownBookingId));
+    }
+  }, [phase, shownBookingId]);
 
   // What the server answered to a capture.
   const settle = useCallback(
@@ -333,44 +455,68 @@ export default function PaymentGateway() {
     if (await requestHold()) setPhase("ready");
   };
 
-  if (!currentReservation) {
+  const centered = { padding: "80px 24px", textAlign: "center" };
+
+  if (phase === "loading" || !booking || hostWaitsForList) {
     return (
-      <div className="container" style={{ padding: "80px 0", textAlign: "center" }}>
-        <p>No active booking session found.</p>
-        <button className="btn btn-primary" onClick={() => setCurrentView("home")}>
-          Go Home
-        </button>
+      <div className="container" style={centered}>
+        {phase === "missing" ? (
+          <>
+            <p style={{ marginBottom: "24px" }}>{message}</p>
+            <Link className="btn btn-primary" to="/account">
+              Go to my bookings
+            </Link>
+          </>
+        ) : (
+          <p>Loading your booking…</p>
+        )}
       </div>
     );
   }
 
-  const backToCalendar = () => setCurrentView(`booking-${currentReservation.villaId}`);
-
-  if (!currentUser) {
-    return (
-      <div className="container" style={{ padding: "80px 0", textAlign: "center" }}>
-        <p>Please sign in to continue with this booking.</p>
-        <button className="btn btn-primary" onClick={backToCalendar}>
-          Back to the calendar
-        </button>
-      </div>
+  const villaName = villaConfigs[booking.villa_id]?.name || "Villa";
+  const backToCalendar = () =>
+    navigate(
+      bookingCalendarPath(booking.villa_id, {
+        checkIn: booking.check_in_date,
+        checkOut: booking.check_out_date,
+        guests: booking.guests,
+      }),
     );
-  }
 
-  if (phase === "confirmed" && booking) {
+  // A host opening a guest's booking sees it, but only its guest pays for it
+  // (the server refuses anyone else's order, but a host could hold the dates).
+  const someoneElses = isHost && !madeByMe && listed?.userEmail !== currentUser?.email;
+
+  if (phase === "confirmed" || phase === "closed" || someoneElses) {
+    const confirmed = phase === "confirmed";
     return (
       <div className="container animate-fade-in" style={pageStyle}>
         <div className="card" style={{ maxWidth: "520px", margin: "0 auto", padding: "40px", textAlign: "center" }}>
-          <CheckCircle size={48} style={{ color: "var(--secondary)", marginBottom: "16px" }} />
-          <h2 style={{ fontSize: "24px", marginBottom: "12px" }}>Booking confirmed</h2>
+          {confirmed && <CheckCircle size={48} style={{ color: "var(--secondary)", marginBottom: "16px" }} />}
+          <h2 style={{ fontSize: "24px", marginBottom: "12px" }}>
+            {confirmed ? "Booking confirmed" : phase === "closed" ? "This booking was cancelled" : "A guest's booking"}
+          </h2>
           <p style={noteStyle}>
-            {currentReservation.villaName}, {booking.check_in_date} to {booking.check_out_date}
+            {villaName}, {booking.check_in_date} to {booking.check_out_date}
             <br />
-            Booking number <strong>{booking.booking_number}</strong> · Paid {money(booking.total_amount)} with PayPal
+            Booking number <strong>{booking.booking_number}</strong>
+            {confirmed && <> · Paid {money(booking.total_amount)} with PayPal</>}
           </p>
-          <button className="btn btn-primary" style={{ marginTop: "24px" }} onClick={() => setCurrentView("guest-dashboard")}>
-            View my bookings
-          </button>
+          {phase === "closed" && <p style={{ ...noteStyle, marginTop: "12px" }}>It can no longer be paid for.</p>}
+          {!confirmed && phase !== "closed" && (
+            <p style={{ ...noteStyle, marginTop: "12px" }}>Only the guest who made this booking can pay for it.</p>
+          )}
+          <div style={{ display: "flex", gap: "12px", justifyContent: "center", flexWrap: "wrap", marginTop: "24px" }}>
+            <Link className="btn btn-primary" to={bookingPath(booking.booking_number)}>
+              {someoneElses ? "View the booking" : "View my booking"}
+            </Link>
+            {phase === "closed" && !someoneElses && (
+              <button className="btn btn-secondary" onClick={backToCalendar}>
+                Choose dates again
+              </button>
+            )}
+          </div>
         </div>
       </div>
     );
@@ -384,8 +530,8 @@ export default function PaymentGateway() {
   // here: picking dates again would replace this hold, and money already taken
   // for it would then only be refunded (PLAN #50).
   const paymentUnderway = ["paying", "processing", "uncertain"].includes(phase);
-  // A long-stay discount (PLAN P2-3): the held booking's, else the quote's.
-  const discount = quote ? quote.discount : currentReservation.discount;
+  // A long-stay discount (PLAN P2-3), from the hold's quote.
+  const discount = quote?.discount ?? null;
 
   return (
     <div className="container animate-fade-in" style={pageStyle}>
@@ -415,12 +561,10 @@ export default function PaymentGateway() {
             </h3>
           </div>
 
-          {phase === "loading" && <p style={noteStyle}>Holding your dates…</p>}
-
           {phase === "off" && (
             <p style={noteStyle}>
-              We are setting up secure online payment. These dates are <strong>not reserved</strong> and you have not
-              been charged. Please check back soon.
+              Online payment is not available right now, so this booking cannot be paid for yet. You have not been
+              charged. Please check back soon.
             </p>
           )}
 
@@ -433,7 +577,7 @@ export default function PaymentGateway() {
             </>
           )}
 
-          {hasHold && phase !== "unavailable" && holdSecondsLeft !== null && !holdEnded && phase !== "failed" && (
+          {hasHold && !["unavailable", "failed", "off"].includes(phase) && holdSecondsLeft !== null && !holdEnded && (
             <p style={{ ...noteStyle, display: "flex", alignItems: "center", gap: "6px", marginBottom: "16px" }}>
               <Clock size={16} /> Your dates are held for <strong>{countdown(holdSecondsLeft)}</strong>. You are charged
               only when you confirm in PayPal.
@@ -442,7 +586,7 @@ export default function PaymentGateway() {
 
           {holdEnded && (
             <>
-              <p style={errorStyle}>Your hold on these dates has ended. You have not been charged.</p>
+              <p style={errorStyle}>Your hold on these dates has ended.</p>
               <button className="btn btn-primary" style={{ marginTop: "16px" }} onClick={holdAgain}>
                 Hold these dates again
               </button>
@@ -497,50 +641,55 @@ export default function PaymentGateway() {
           <div style={{ display: "flex", flexDirection: "column", gap: "16px", fontSize: "14.5px", color: "var(--gray-800)" }}>
             <div className="flex justify-between">
               <span>Villa Selection</span>
-              <strong style={{ color: "var(--primary)" }}>{currentReservation.villaName}</strong>
+              <strong style={{ color: "var(--primary)" }}>{villaName}</strong>
             </div>
             <div className="flex justify-between">
               <span>Dates</span>
               <strong style={{ color: "var(--primary)" }}>
-                {currentReservation.checkIn} to {currentReservation.checkOut}
+                {booking.check_in_date} to {booking.check_out_date}
               </strong>
             </div>
             <div className="flex justify-between">
               <span>Total Nights</span>
-              <strong style={{ color: "var(--primary)" }}>{quote?.nights ?? currentReservation.nights} Nights</strong>
+              <strong style={{ color: "var(--primary)" }}>{booking.nights} Nights</strong>
             </div>
             <div className="flex justify-between">
               <span>Guests count</span>
-              <strong style={{ color: "var(--primary)" }}>{currentReservation.guests} Guests</strong>
+              <strong style={{ color: "var(--primary)" }}>{booking.guests} Guests</strong>
             </div>
 
             <div style={{ borderTop: "1px solid var(--gray-200)", margin: "10px 0" }} />
 
-            {/* The server's quote once the dates are held: what PayPal charges. */}
-            <div className="flex justify-between">
-              <span>Accommodation Rate</span>
-              <span>{money(quote?.nightlyTotal ?? currentReservation.accommodationTotal)}</span>
-            </div>
-            {discount && (
-              <div className="flex justify-between" style={{ color: "#22783e" }}>
-                <span>{discountLabel(discount)}</span>
-                <span>-{money(discount.amount)}</span>
-              </div>
+            {/* The hold's quote: it adds up to the total below. */}
+            {quote && (
+              <>
+                <div className="flex justify-between">
+                  <span>Accommodation Rate</span>
+                  <span>{money(quote.nightlyTotal)}</span>
+                </div>
+                {discount && (
+                  <div className="flex justify-between" style={{ color: "#22783e" }}>
+                    <span>{discountLabel(discount)}</span>
+                    <span>-{money(discount.amount)}</span>
+                  </div>
+                )}
+                <div className="flex justify-between">
+                  <span>Cleaning Service Fee</span>
+                  <span>{money(quote.cleaningFee)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>Tax ({taxPercent(quote.taxRate)}%)</span>
+                  <span>{money(quote.serviceTax)}</span>
+                </div>
+
+                <div style={{ borderTop: "1px solid var(--gray-200)", margin: "10px 0" }} />
+              </>
             )}
-            <div className="flex justify-between">
-              <span>Cleaning Service Fee</span>
-              <span>{money(quote?.cleaningFee ?? currentReservation.cleaningFee)}</span>
-            </div>
-            <div className="flex justify-between">
-              <span>Tax ({taxPercent(quote?.taxRate ?? currentReservation.taxRate)}%)</span>
-              <span>{money(quote?.serviceTax ?? currentReservation.serviceTax)}</span>
-            </div>
 
-            <div style={{ borderTop: "1px solid var(--gray-200)", margin: "10px 0" }} />
-
+            {/* The hold's total: what PayPal charges. */}
             <div className="flex justify-between" style={{ fontSize: "18px", fontWeight: "800", color: "var(--primary)" }}>
-              <span>{quote ? "Total (USD)" : "Estimated Total"}</span>
-              <span>{money(quote?.totalAmount ?? currentReservation.grandTotal)}</span>
+              <span>Total (USD)</span>
+              <span>{money(booking.total_amount)}</span>
             </div>
           </div>
         </div>

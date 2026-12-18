@@ -1,9 +1,10 @@
-import React, { useState, useContext, useEffect } from "react";
-import { AppContext } from "../context/AppContextStore";
+import { useState, useEffect } from "react";
+import { useAuth } from "../context/contexts";
+import { apiUrl } from "../api/client";
 import { X } from "lucide-react";
 
 export default function AuthModal({ isOpen, onClose }) {
-  const { login, register, currentUser } = useContext(AppContext);
+  const { login, register, currentUser } = useAuth();
   const [mode, setMode] = useState("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -12,7 +13,7 @@ export default function AuthModal({ isOpen, onClose }) {
   const [loading, setLoading] = useState(false);
 
   // Google sign-in finishes in its popup, which hands the token to this tab
-  // (AppContext). Close once this tab is signed in.
+  // (AuthProvider). Close once this tab is signed in.
   useEffect(() => {
     if (isOpen && currentUser) onClose();
   }, [isOpen, currentUser, onClose]);
@@ -20,7 +21,7 @@ export default function AuthModal({ isOpen, onClose }) {
   if (!isOpen) return null;
 
   const startGoogleOAuth = () => {
-    const oauthUrl = `${import.meta.env.VITE_API_BASE_URL || "http://localhost:4000"}/auth/google`;
+    const oauthUrl = apiUrl("/auth/google");
     // Not "noopener": the popup must reach this tab (window.opener) to sign it
     // in. If popups are blocked, sign in in this tab instead.
     const popup = window.open(oauthUrl, "sentilow-google-sign-in", "width=500,height=700");

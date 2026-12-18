@@ -1,6 +1,7 @@
-import React, { useContext, useState } from "react";
+import { useState } from "react";
 import { createPortal } from "react-dom";
-import { AppContext } from "../context/AppContextStore";
+import { useLocation, useNavigate } from "react-router";
+import { useAuth, useBookings, useVillas } from "../context/contexts";
 import AdminContent from "./AdminContent";
 import ChannelCalendars, { ChannelConflictBanner } from "../components/ChannelCalendars";
 import PaymentAttention from "../components/PaymentAttention";
@@ -18,8 +19,9 @@ import { dayOfMonth, firstOfMonth, monthGrid, monthParts, todayInVillaTz } from 
 import { formatUsd } from "../utils/villaHelpers";
 
 export default function HostDashboard() {
+  const { currentUser, apiRequest } = useAuth();
+  const { villaIds, villaConfigs } = useVillas();
   const {
-    currentUser,
     bookings,
     bookingsStatus,
     blockedDates,
@@ -28,8 +30,9 @@ export default function HostDashboard() {
     blockedDatesError,
     toggleDateBlock,
     cancelBooking,
-    apiRequest,
-  } = useContext(AppContext);
+  } = useBookings();
+  const { pathname } = useLocation();
+  const navigate = useNavigate();
 
   // Cancelling a booking (P3-1, P3-2): the refund is shown first, and the
   // cancel goes ahead only for the amount shown. For a paid booking the host
@@ -97,8 +100,12 @@ export default function HostDashboard() {
     return refund.refundRate === 1 ? kept : `${kept} 후 ${percent}`;
   };
 
-  const [activeTab, setActiveTab] = useState("dashboard");
-  const [activeVillaTab, setActiveVillaTab] = useState("sunrise");
+  // The tab is in the address (/host, /host/content; PLAN P4-1).
+  const activeTab = pathname.replace(/\/+$/, "") === "/host/content" ? "content" : "dashboard";
+  const setActiveTab = (tab) => navigate(tab === "content" ? "/host/content" : "/host");
+  // The villa whose calendar is shown: the one picked, else the first.
+  const [pickedVilla, setActiveVillaTab] = useState("");
+  const activeVillaTab = villaIds.includes(pickedVilla) ? pickedVilla : villaIds[0] || "";
 
   // Date blocker state: the first day of the month on display (YYYY-MM-DD),
   // starting on this month at the villa.
@@ -187,7 +194,7 @@ export default function HostDashboard() {
   // (PLAN P1-7), or undefined. Those are bookings there: not unblockable here.
   const importedFrom = (date) => (importedDates[activeVillaTab] || {})[date];
 
-  const villaNames = { sunrise: "Sunrise Villa", sunset: "Sunset Villa" };
+  const villaNames = Object.fromEntries(villaIds.map((id) => [id, villaConfigs[id]?.name || id]));
 
   // A stay occupies [checkIn, checkOut).
   const isBooked = (date) =>
@@ -486,42 +493,23 @@ export default function HostDashboard() {
                   paddingBottom: "8px",
                 }}
               >
-                <button
-                  className="btn btn-secondary"
-                  onClick={() => setActiveVillaTab("sunrise")}
-                  style={{
-                    flex: 1,
-                    fontSize: "13px",
-                    padding: "8px 12px",
-                    backgroundColor:
-                      activeVillaTab === "sunrise"
-                        ? "var(--primary)"
-                        : "transparent",
-                    color:
-                      activeVillaTab === "sunrise" ? "#fff" : "var(--primary)",
-                    borderColor: "var(--primary)",
-                  }}
-                >
-                  Sunrise Villa
-                </button>
-                <button
-                  className="btn btn-secondary"
-                  onClick={() => setActiveVillaTab("sunset")}
-                  style={{
-                    flex: 1,
-                    fontSize: "13px",
-                    padding: "8px 12px",
-                    backgroundColor:
-                      activeVillaTab === "sunset"
-                        ? "var(--primary)"
-                        : "transparent",
-                    color:
-                      activeVillaTab === "sunset" ? "#fff" : "var(--primary)",
-                    borderColor: "var(--primary)",
-                  }}
-                >
-                  Sunset Villa
-                </button>
+                {villaIds.map((villaId) => (
+                  <button
+                    key={villaId}
+                    className="btn btn-secondary"
+                    onClick={() => setActiveVillaTab(villaId)}
+                    style={{
+                      flex: 1,
+                      fontSize: "13px",
+                      padding: "8px 12px",
+                      backgroundColor: activeVillaTab === villaId ? "var(--primary)" : "transparent",
+                      color: activeVillaTab === villaId ? "#fff" : "var(--primary)",
+                      borderColor: "var(--primary)",
+                    }}
+                  >
+                    {villaNames[villaId]}
+                  </button>
+                ))}
               </div>
 
               {blockedDatesLoading && (

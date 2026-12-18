@@ -1,0 +1,26 @@
+// The addresses of the site's pages (PLAN P4-1, routes in App.jsx).
+
+export const villaPath = (villaId) => `/villas/${encodeURIComponent(villaId)}`;
+
+// The stay a booking calendar opens on, as its query string (no "?"):
+// checkIn and checkOut together, and the guest count.
+export const stayQuery = ({ checkIn, checkOut, guests } = {}) => {
+  const query = new URLSearchParams();
+  if (checkIn && checkOut) {
+    query.set("checkIn", checkIn);
+    query.set("checkOut", checkOut);
+  }
+  if (guests) query.set("guests", String(guests));
+  return query.toString();
+};
+
+// A villa's booking calendar, with the stay the guest has in mind when there
+// is one, so the link opens on it (BookingEngine reads it back).
+export const bookingCalendarPath = (villaId, stay) => {
+  const search = stayQuery(stay);
+  return `${villaPath(villaId)}/book${search ? `?${search}` : ""}`;
+};
+
+export const checkoutPath = (bookingId) => `/checkout/${encodeURIComponent(bookingId)}`;
+
+export const bookingPath = (bookingNumber) => `/bookings/${encodeURIComponent(bookingNumber)}`;

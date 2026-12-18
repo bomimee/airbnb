@@ -1,6 +1,6 @@
-import { useContext, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { Receipt } from "lucide-react";
-import { AppContext } from "../context/AppContextStore";
+import { useAuth } from "../context/contexts";
 
 // The host's refund history (PLAN P3-7): payments with a refund that finished
 // in the last 90 days. For each, what the guest got back, and the PayPal fee
@@ -24,7 +24,7 @@ const KIND = { cancellation: "취소 환불", unconfirmed_payment: "확정되지
 const formatTime = (value) => (value ? new Date(value).toLocaleString() : "");
 
 export default function RefundHistory({ reloadKey = 0 }) {
-  const { apiRequest } = useContext(AppContext);
+  const { apiRequest } = useAuth();
   const [history, setHistory] = useState({ totals: [], payments: [], truncated: false });
 
   useEffect(() => {

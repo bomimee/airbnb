@@ -1,6 +1,6 @@
-import { useContext, useState } from "react";
+import { useState } from "react";
 import { RotateCcw } from "lucide-react";
-import { AppContext } from "../context/AppContextStore";
+import { useVillas } from "../context/contexts";
 import { MAX_CANCELLATION_TIERS, cancellationPolicyError } from "../../lib/cancellation.js";
 
 // A villa's cancellation policy (PLAN P3-6), saved with PUT
@@ -61,7 +61,7 @@ const policyOf = (rows) => {
 };
 
 export default function CancellationPolicyForm({ villaId }) {
-  const { villaProperties, updateVillaPricing } = useContext(AppContext);
+  const { villaProperties, updateVillaPricing } = useVillas();
   const saved = villaProperties[villaId]?.cancellationPolicy || null;
   const [rows, setRows] = useState(() => draftOf(saved));
   const [saving, setSaving] = useState(false);

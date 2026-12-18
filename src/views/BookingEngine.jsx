@@ -1,5 +1,8 @@
-import { useContext, useState, useEffect } from "react";
-import { AppContext } from "../context/AppContextStore";
+import { useState, useEffect, useRef } from "react";
+import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
+import { useAuth, useBookings, useVillas } from "../context/contexts";
+import { errorOf } from "../api/client";
+import { checkoutPath, stayQuery, villaPath } from "../utils/paths";
 import {
   Calendar as CalendarIcon,
   Users,
@@ -41,43 +44,56 @@ const MONTH_NAMES = [
   "December",
 ];
 
-// The guest booking calendar. Which nights can be booked comes from the
-// server's public calendar (PLAN P1-6), so every guest sees the same nights
-// taken, whoever booked them. The booking request on the checkout page has the
-// last word: when it is refused (409), the guest comes back here, the calendar
-// loads again and says the dates were taken.
+// The stay in the address (?checkIn=&checkOut=&guests=, PLAN P4-1), so a
+// reload or a shared link opens on it; otherwise the one searched for on the
+// home page. Dates are YYYY-MM-DD strings (lib/dates.js); "" is not chosen.
+const startingStay = (searchParams, searchDates) => {
+  const fromAddress = searchParams.has("checkIn") || searchParams.has("guests");
+  const wanted = fromAddress
+    ? { checkIn: searchParams.get("checkIn"), checkOut: searchParams.get("checkOut"), guests: Number(searchParams.get("guests")) }
+    : searchDates;
+  const checkIn = isDateString(wanted.checkIn) ? wanted.checkIn : "";
+  const checkOut = checkIn && isDateString(wanted.checkOut) && wanted.checkOut > checkIn ? wanted.checkOut : "";
+  const guests = Number.isInteger(wanted.guests) && wanted.guests > 0 ? wanted.guests : 2;
+  return { checkIn, checkOut, guests };
+};
+
+// The guest booking calendar (/villas/:villaId/book). Which nights can be
+// booked comes from the server's public calendar (PLAN P1-6), so every guest
+// sees the same nights taken, whoever booked them. Going on to payment holds
+// the dates (POST /api/bookings), which has the last word: when it is refused
+// (409), the calendar loads again and says the dates were taken.
 export default function BookingEngine({ onOpenAuth }) {
-  const {
-    selectedVillaId,
-    setCurrentView,
-    setCurrentReservation,
-    currentUser,
-    villaConfigs,
-    fetchVillaCalendar,
-    fetchStayQuote,
-    searchDates,
-    setSearchDates,
-  } = useContext(AppContext);
+  const { villaId: selectedVillaId } = useParams();
+  const [searchParams] = useSearchParams();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const { currentUser, apiRequest } = useAuth();
+  const { villaConfigs } = useVillas();
+  const { fetchVillaCalendar, fetchStayQuote, searchDates, setSearchDates, reloadBookings } = useBookings();
 
-  const config = villaConfigs[selectedVillaId] || villaConfigs.sunrise;
-
-  // Dates are YYYY-MM-DD strings (lib/dates.js); "" means not chosen yet.
-  const initialCheckIn = isDateString(searchDates.checkIn) ? searchDates.checkIn : "";
-  const initialCheckOut =
-    initialCheckIn && isDateString(searchDates.checkOut) && searchDates.checkOut > initialCheckIn
-      ? searchDates.checkOut
-      : "";
+  const config = villaConfigs[selectedVillaId];
 
   // Booking Parameters
-  const [checkIn, setCheckIn] = useState(initialCheckIn);
-  const [checkOut, setCheckOut] = useState(initialCheckOut);
-  const [guests, setGuests] = useState(searchDates.guests || 2);
+  const [start] = useState(() => startingStay(searchParams, searchDates));
+  const [checkIn, setCheckIn] = useState(start.checkIn);
+  const [checkOut, setCheckOut] = useState(start.checkOut);
+  const [guests, setGuests] = useState(start.guests);
   const [error, setError] = useState("");
   const [lostNotice, setLostNotice] = useState("");
+  const [holding, setHolding] = useState(false);
+  // Whether the guest is still on this page when the hold comes back.
+  const onPage = useRef(true);
+  useEffect(() => {
+    onPage.current = true;
+    return () => {
+      onPage.current = false;
+    };
+  }, []);
 
   // Calendar UI state: the first day of the month on display. Opens on the
   // chosen check-in's month, otherwise this month at the villa.
-  const [calendarMonth, setCalendarMonth] = useState(() => firstOfMonth(initialCheckIn || todayInVillaTz()));
+  const [calendarMonth, setCalendarMonth] = useState(() => firstOfMonth(start.checkIn || todayInVillaTz()));
   const { year: currentYear, month: currentMonthNumber } = monthParts(calendarMonth);
 
   // What the server said: { villaId, key, nights, minNightsOn, rules, error }.
@@ -151,10 +167,17 @@ export default function BookingEngine({ onOpenAuth }) {
   const maxGuests = rules?.maxGuests ?? null;
   const activeGuests = maxGuests ? Math.min(guests, maxGuests) : guests;
 
-  // Keep the shared search in step with the selected dates
+  // Keep the shared search and the address in step with the selected stay
+  // (the address is replaced, so the back button leaves the calendar).
+  const wantedSearch = stayQuery({ checkIn: activeCheckIn, checkOut: activeCheckOut, guests: activeGuests });
   useEffect(() => {
     setSearchDates({ checkIn: activeCheckIn, checkOut: activeCheckOut, guests: activeGuests });
   }, [activeCheckIn, activeCheckOut, activeGuests, setSearchDates]);
+  useEffect(() => {
+    if (location.search.replace(/^\?/, "") !== wantedSearch) {
+      navigate({ search: wantedSearch ? `?${wantedSearch}` : "" }, { replace: true });
+    }
+  }, [wantedSearch, location.search, navigate]);
 
   // The stay's price is the server's quote (POST /api/quotes, PLAN P2-1): the
   // function that prices the booking, so the total shown is the total charged
@@ -239,7 +262,8 @@ export default function BookingEngine({ onOpenAuth }) {
   const isDateInRange = (date) =>
     Boolean(activeCheckIn && activeCheckOut) && date > activeCheckIn && date < activeCheckOut;
 
-  const handleProceedToPayment = () => {
+  const handleProceedToPayment = async () => {
+    if (holding) return;
     if (!activeCheckIn || !activeCheckOut) {
       setError("Please select check-in and check-out dates on the calendar.");
       return;
@@ -263,26 +287,43 @@ export default function BookingEngine({ onOpenAuth }) {
       return;
     }
 
-    // The quote shown here, until checkout holds the dates and the server
-    // prices the booking again (with the same function).
-    const reservation = {
-      villaId: selectedVillaId,
-      villaName,
-      checkIn: activeCheckIn,
-      checkOut: activeCheckOut,
-      guests: activeGuests,
-      nights: quote.nights,
-      accommodationTotal: quote.nightlyTotal,
-      cleaningFee: quote.cleaningFee,
-      taxRate: quote.taxRate,
-      discount: quote.discount,
-      serviceTax: quote.serviceTax,
-      grandTotal: quote.totalAmount,
-      userEmail: currentUser.email,
-    };
-
-    setCurrentReservation(reservation);
-    setCurrentView(`checkout-${selectedVillaId}`);
+    // Hold the dates, then pay for the hold on its own page
+    // (/checkout/:bookingId). The server prices the hold again with the same
+    // function as the quote; the checkout page shows the hold's numbers,
+    // which are what PayPal charges. Nothing is held while online payment is
+    // off.
+    setHolding(true);
+    setError("");
+    const payments = await apiRequest("/api/payments/config");
+    // Left meanwhile: nothing is held.
+    if (!onPage.current) return;
+    if (!payments.ok || !payments.data.paypal) {
+      setHolding(false);
+      setError(
+        payments.ok
+          ? "Online payment is not available yet. These dates are not reserved and you have not been charged. Please check back soon."
+          : errorOf(payments, "Could not start the payment. Please try again."),
+      );
+      return;
+    }
+    const res = await apiRequest("/api/bookings", {
+      method: "POST",
+      body: { villaId: selectedVillaId, checkInDate: activeCheckIn, checkOutDate: activeCheckOut, guests: activeGuests },
+    });
+    // Left meanwhile: the hold stays the guest's and My bookings lists it
+    // (loaded again here), but they are not taken back to pay for it.
+    if (!onPage.current) {
+      if (res.ok) void reloadBookings();
+      return;
+    }
+    setHolding(false);
+    if (!res.ok) {
+      setError(errorOf(res, "These dates could not be held. Please try again."));
+      // Taken meanwhile: the calendar loads again and lets the dates go.
+      if (res.status === 409) setReloads((n) => n + 1);
+      return;
+    }
+    navigate(checkoutPath(res.data.booking.id), { state: { priceBreakdown: res.data.priceBreakdown } });
   };
 
   const notice = lostNotice || error;
@@ -295,7 +336,7 @@ export default function BookingEngine({ onOpenAuth }) {
     >
       {/* Back Nav */}
       <button
-        onClick={() => setCurrentView(`details-${selectedVillaId}`)}
+        onClick={() => navigate(villaPath(selectedVillaId))}
         style={{
           display: "flex",
           alignItems: "center",
@@ -788,10 +829,12 @@ export default function BookingEngine({ onOpenAuth }) {
 
           <button
             onClick={handleProceedToPayment}
+            disabled={holding}
+            aria-busy={holding}
             className="btn btn-primary"
             style={{ width: "100%", marginTop: "24px", padding: "14px 0" }}
           >
-            {currentUser ? "Proceed to Payment" : "Sign In to Book"}
+            {holding ? "Holding your dates…" : currentUser ? "Proceed to Payment" : "Sign In to Book"}
           </button>
         </div>
       </div>
