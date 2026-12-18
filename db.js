@@ -2202,7 +2202,7 @@ export const deletePriceRule = (villaId, ruleId) =>
 // from sharing a night (013), but yearly ones only this check does.
 const seasonLock = (villaId) => `price-seasons:${villaId}`;
 const SEASON_COLUMNS =
-  "id, villa_id, name, start_date::text, end_date::text, yearly, price_per_night, adjust_rate, min_nights, created_at";
+  "id, villa_id, name, start_date::text, end_date::text, yearly, price_per_night, weekend_price, adjust_rate, min_nights, created_at";
 
 const seasonsOf = async (db, villaId) =>
   (await db.query(`SELECT ${SEASON_COLUMNS} FROM price_seasons WHERE villa_id = $1 ORDER BY start_date, id`, [villaId]))
@@ -2226,6 +2226,7 @@ const seasonValues = (fields) => [
   fields.pricePerNight,
   fields.adjustRate,
   fields.minNights,
+  fields.weekendPricePerNight ?? null,
 ];
 
 // The database refused a one-year season for sharing a night with another (a
@@ -2258,8 +2259,8 @@ export const createSeason = (villaId, fields) =>
     const conflicts = seasonConflicts(await seasonsOf(client, villaId), asSeasonRow(fields));
     if (conflicts.length > 0) return { conflicts };
     const result = await client.query(
-      `INSERT INTO price_seasons (villa_id, name, start_date, end_date, yearly, price_per_night, adjust_rate, min_nights)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      `INSERT INTO price_seasons (villa_id, name, start_date, end_date, yearly, price_per_night, adjust_rate, min_nights, weekend_price)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
        RETURNING ${SEASON_COLUMNS}`,
       [villaId, ...seasonValues(fields)],
     );
@@ -2268,21 +2269,26 @@ export const createSeason = (villaId, fields) =>
 
 // The villa's season `seasonId` with every field replaced: { season },
 // { notFound }, or { conflicts } or { villaMaxNights } as for a new one (its
-// own old dates aside).
+// own old dates aside). A weekend price left out (undefined) stays as stored
+// while the season keeps a fixed price (PLAN P2-9); a percentage has none.
 export const updateSeason = (villaId, seasonId, fields) =>
   withLocks([seasonLock(villaId)], async (client) => {
     const seasons = await seasonsOf(client, villaId);
-    if (!seasons.some((season) => String(season.id) === String(seasonId))) return { notFound: true };
+    const stored = seasons.find((season) => String(season.id) === String(seasonId));
+    if (!stored) return { notFound: true };
+    const weekendPricePerNight =
+      fields.pricePerNight === null ? null : fields.weekendPricePerNight === undefined ? stored.weekend_price : fields.weekendPricePerNight;
     const villaMaxNights = await seasonLongerThanVilla(client, villaId, fields);
     if (villaMaxNights !== null) return { villaMaxNights };
     const conflicts = seasonConflicts(seasons, asSeasonRow(fields), seasonId);
     if (conflicts.length > 0) return { conflicts };
     const result = await client.query(
       `UPDATE price_seasons
-       SET name = $3, start_date = $4, end_date = $5, yearly = $6, price_per_night = $7, adjust_rate = $8, min_nights = $9
+       SET name = $3, start_date = $4, end_date = $5, yearly = $6, price_per_night = $7, adjust_rate = $8, min_nights = $9,
+           weekend_price = $10
        WHERE id = $1 AND villa_id = $2
        RETURNING ${SEASON_COLUMNS}`,
-      [seasonId, villaId, ...seasonValues(fields)],
+      [seasonId, villaId, ...seasonValues({ ...fields, weekendPricePerNight })],
     );
     return { season: result.rows[0] };
   }).catch(refusedSeasonOverlap(villaId, fields, seasonId));

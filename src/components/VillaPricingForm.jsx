@@ -4,9 +4,10 @@ import { useVillas } from "../context/contexts";
 import { taxPercent } from "../utils/villaHelpers";
 import { addMonths, todayInVillaTz } from "../../lib/dates.js";
 
-// A villa's prices, weekend price, long-stay discounts, guest limit and stay
-// rules (PLAN P2-1, P2-3), saved with PUT /api/properties/:villaId. Quotes and
-// bookings read these values; the screens show them. Host only
+// A villa's fees, long-stay discounts, guest limit and stay rules (PLAN P2-1,
+// P2-3), saved with PUT /api/properties/:villaId. The weekday and weekend
+// prices moved to the top of the price calendar (BasePriceCard, PLAN P2-9).
+// Quotes and bookings read these values; the screens show them. Host only
 // (AdminContent). Mount it with a key that changes with the villa and once its
 // values have loaded: the draft starts from them.
 
@@ -15,10 +16,8 @@ const PERCENT_FIELDS = { taxPercent: "taxRate", weeklyPercent: "weeklyDiscount",
 
 const SECTIONS = [
   {
-    title: "요금 (USD)",
+    title: "청소비·세금 (USD)",
     fields: [
-      { key: "pricePerNight", label: "기본 1박 요금", step: "0.01", min: "1" },
-      { key: "weekendPrice", label: "주말 1박 요금 (금·토 밤)", step: "0.01", min: "1", optional: true },
       { key: "cleaningFee", label: "청소비 (예약당)", step: "0.01", min: "0" },
       { key: "taxPercent", label: "세금·봉사료 (%)", step: "0.01", min: "0", max: "99.99" },
     ],
@@ -45,8 +44,6 @@ const FIELDS = SECTIONS.flatMap((section) => section.fields);
 const draftOf = (pricing) =>
   pricing
     ? {
-        pricePerNight: String(pricing.pricePerNight),
-        weekendPrice: pricing.weekendPrice === null ? "" : String(pricing.weekendPrice),
         cleaningFee: String(pricing.cleaningFee),
         taxPercent: taxPercent(pricing.taxRate),
         weeklyPercent: taxPercent(pricing.weeklyDiscount),
@@ -58,16 +55,11 @@ const draftOf = (pricing) =>
       }
     : null;
 
-// The fields that differ from what is saved, in the API's terms. An empty
-// weekend price is null: weekends at the base price.
+// The fields that differ from what is saved, in the API's terms.
 const changedFields = (draft, saved) => {
   const changes = {};
   for (const { key } of FIELDS) {
     if (draft[key].trim() === saved[key]) continue;
-    if (key === "weekendPrice" && draft[key].trim() === "") {
-      changes.weekendPrice = null;
-      continue;
-    }
     const value = Number(draft[key]);
     if (PERCENT_FIELDS[key]) changes[PERCENT_FIELDS[key]] = Math.round(value * 100) / 10000;
     else changes[key] = value;
@@ -117,13 +109,12 @@ export default function VillaPricingForm({ villaId }) {
 
   const saved = draftOf(pricing);
   const handleSave = async () => {
-    const missing = FIELDS.some(({ key, optional }) => {
+    const missing = FIELDS.some(({ key }) => {
       const text = draft[key].trim();
-      if (text === "") return !optional;
-      return !Number.isFinite(Number(text));
+      return text === "" || !Number.isFinite(Number(text));
     });
     if (missing) {
-      setMessage({ text: "주말 요금 외의 모든 칸에 숫자를 입력하세요.", error: true });
+      setMessage({ text: "모든 칸에 숫자를 입력하세요.", error: true });
       return;
     }
     if (["weeklyPercent", "monthlyPercent"].some((key) => Number(draft[key]) > MAX_DISCOUNT_PERCENT)) {
@@ -140,7 +131,7 @@ export default function VillaPricingForm({ villaId }) {
     setSaving(false);
     setMessage(
       result.ok
-        ? { text: "요금과 숙박 규칙을 저장했습니다. 새 견적과 예약부터 적용됩니다.", error: false }
+        ? { text: "청소비·세금·할인·숙박 규칙을 저장했습니다. 새 견적과 예약부터 적용됩니다.", error: false }
         : { text: `저장하지 못했습니다: ${result.error}`, error: true },
     );
   };
@@ -158,13 +149,13 @@ export default function VillaPricingForm({ villaId }) {
       style={{ border: "1px solid var(--gray-200)", borderRadius: "12px", padding: "16px" }}
     >
       <label style={{ display: "flex", alignItems: "center", gap: "6px", marginBottom: "12px" }}>
-        <DollarSign size={14} /> 요금·할인·숙박 규칙
+        <DollarSign size={14} /> 청소비·세금·할인·숙박 규칙
       </label>
       {SECTIONS.map((section) => (
         <fieldset key={section.title} style={{ border: "none", padding: 0, margin: "0 0 16px" }}>
           <legend style={{ fontSize: "13px", fontWeight: 700, marginBottom: "8px" }}>{section.title}</legend>
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px" }}>
-            {section.fields.map(({ key, label, step, min, max, optional }) => (
+            {section.fields.map(({ key, label, step, min, max }) => (
               <div key={key} className="form-group" style={{ marginBottom: 0 }}>
                 <label htmlFor={`pricing-${villaId}-${key}`} style={{ fontSize: "12px" }}>
                   {label}
@@ -176,7 +167,6 @@ export default function VillaPricingForm({ villaId }) {
                   step={step}
                   min={min}
                   max={max}
-                  placeholder={optional ? `비우면 기본 요금 (${saved.pricePerNight})` : undefined}
                   value={draft[key]}
                   onChange={(e) => {
                     setDraft((current) => ({ ...current, [key]: e.target.value }));
@@ -204,9 +194,10 @@ export default function VillaPricingForm({ villaId }) {
         </fieldset>
       ))}
       <p style={{ fontSize: "12px", color: "var(--gray-500)", margin: "0 0 12px" }}>
-        세금·봉사료는 할인 뒤 숙박 요금(청소비 제외)에 붙고 달러 단위로 반올림됩니다. 날짜별 가격과 시즌(기간별 요금·최소
-        숙박일)은 위 가격 캘린더에서 정합니다. 우선순위는 날짜별 가격 &gt; 시즌 &gt; 주말 요금 &gt; 기본가입니다. 최대
-        숙박일은 앞으로 남은 시즌의 최소 숙박일보다 짧게 줄일 수 없습니다. 이미 받은 예약의 금액은 바뀌지 않습니다.
+        세금·봉사료는 할인 뒤 숙박 요금(청소비 제외)에 붙고 달러 단위로 반올림됩니다. 1박 기본 요금(평일·주말), 날짜별
+        가격과 시즌(기간별 요금·최소 숙박일)은 위 가격 캘린더에서 정합니다. 우선순위는 날짜별 가격 &gt; 시즌 &gt; 기본
+        요금입니다. 최대 숙박일은 앞으로 남은 시즌의 최소 숙박일보다 짧게 줄일 수 없습니다. 이미 받은 예약의 금액은 바뀌지
+        않습니다.
       </p>
       <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
         <button
@@ -216,7 +207,7 @@ export default function VillaPricingForm({ villaId }) {
           disabled={saving}
           style={{ flexShrink: 0, whiteSpace: "nowrap" }}
         >
-          {saving ? "저장 중..." : "요금·규칙 저장"}
+          {saving ? "저장 중..." : "규칙 저장"}
         </button>
         {message.text && (
           <span

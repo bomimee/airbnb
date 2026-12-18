@@ -26,9 +26,10 @@ export default function PriceSeasons({ seasons, today, villaMinNights, onAdd, on
         </button>
       </div>
       <p style={{ ...hint, margin: "0 0 12px" }}>
-        우선순위: 날짜별 가격 &gt; 시즌 &gt; 주말 요금 &gt; 기본가. % 시즌은 그 밤의 평소 요금(금·토 밤은 주말 요금, 나머지는
-        기본가)에 적용됩니다. 같은 날에 그해 시즌과 매년 시즌이 겹치면 그해 시즌이 이깁니다. 달력에서 이어진 날짜를 고르고
-        &quot;시즌으로 지정&quot;을 누르면 그 기간으로 시작합니다.
+        시즌 기간의 밤은 시즌 요금으로 바뀌고, 나머지 밤은 기본 요금 그대로입니다. 시즌 요금은 평일·주말(금·토 밤)을 따로
+        정하거나(주말을 비우면 평일과 같음), 평소 요금 대비 %로 정합니다(금·토 밤은 주말 요금, 나머지는 평일 요금에 적용).
+        우선순위: 날짜별 가격 &gt; 시즌 &gt; 기본 요금. 같은 날에 그해 시즌과 매년 시즌이 겹치면 그해 시즌이 이깁니다.
+        달력에서 이어진 날짜를 고르고 &quot;시즌으로 지정&quot;을 누르면 그 기간으로 시작합니다.
       </p>
       {seasons.length === 0 ? (
         <p style={{ fontSize: "13px", color: "var(--gray-500)" }}>등록된 시즌이 없습니다.</p>
@@ -147,8 +148,8 @@ export function SeasonForm({ draft, villaMinNights, villaMaxNights, onChange, on
           <label>요금</label>
           <div className="flex gap-2" style={{ marginBottom: "8px", fontSize: "13px" }}>
             {[
+              ["fixed", "평일·주말 1박 요금 (USD)"],
               ["percent", "평소 요금 대비 %"],
-              ["fixed", "1박 고정 요금 (USD)"],
             ].map(([mode, label]) => (
               <label key={mode} style={{ display: "flex", alignItems: "center", gap: "4px", fontWeight: "normal" }}>
                 <input type="radio" name="season-mode" checked={draft.mode === mode} onChange={() => onChange({ mode })} />
@@ -168,18 +169,33 @@ export function SeasonForm({ draft, villaMinNights, villaMaxNights, onChange, on
                 aria-label="평소 요금 대비 %"
                 {...field("percent")}
               />
-              <p style={hint}>-50 ~ +300. 금·토 밤은 주말 요금에, 나머지 밤은 기본가에 적용됩니다.</p>
+              <p style={hint}>-50 ~ +300. 금·토 밤은 주말 요금에, 나머지 밤은 평일 요금에 적용됩니다.</p>
             </>
           ) : (
-            <input
-              type="number"
-              className="form-control"
-              step="0.01"
-              min="1"
-              placeholder="예: 250"
-              aria-label="1박 고정 요금 (USD)"
-              {...field("price")}
-            />
+            <>
+              <div className="flex gap-2">
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <label htmlFor="season-price" style={{ fontSize: "12px", fontWeight: "normal" }}>
+                    평일 1박
+                  </label>
+                  <input type="number" className="form-control" step="0.01" min="1" placeholder="예: 250" {...field("price")} />
+                </div>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <label htmlFor="season-weekendPrice" style={{ fontSize: "12px", fontWeight: "normal" }}>
+                    주말 1박 (금·토 밤)
+                  </label>
+                  <input
+                    type="number"
+                    className="form-control"
+                    step="0.01"
+                    min="1"
+                    placeholder="비우면 평일과 같음"
+                    {...field("weekendPrice")}
+                  />
+                </div>
+              </div>
+              <p style={hint}>이 시즌의 밤에만 적용됩니다. 금요일·토요일에 묵는 밤이 주말입니다(일요일 체크아웃까지).</p>
+            </>
           )}
         </div>
         <div className="form-group" style={{ marginBottom: "20px" }}>

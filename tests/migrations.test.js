@@ -1445,6 +1445,33 @@ test("019: booking status changes are checked and recorded from now on; existing
 // these files (even a comment) makes the production server refuse to boot, so it
 // must fail here, before deploying. Add each new file; change an existing value
 // only if that file was never applied to a shared database (sql/migrations/README.md).
+test("023: seasons may have a weekend price, only with a fixed price; existing seasons get none; no value changes", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("022"), ...quiet });
+    await pool.query("INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('v', 'V', 180, 4)");
+    await pool.query(
+      `INSERT INTO price_seasons (villa_id, name, start_date, end_date, yearly, price_per_night, adjust_rate)
+       VALUES ('v', 'Fixed', '2031-07-01', '2031-07-31', false, 250, NULL),
+              ('v', 'Up', '2031-08-01', '2031-08-31', false, NULL, 0.2)`,
+    );
+    const before = await snapshot(pool);
+
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("023"), ...quiet })).applied, ["023_season_weekend_price.sql"]);
+    const after = await snapshot(pool);
+    for (const table of Object.keys(before)) {
+      assert.deepEqual(sameColumnsAs(after[table], before[table]), before[table], `${table}: no earlier value changes`);
+    }
+    assert.deepEqual(after.price_seasons.map((row) => row.weekend_price), [null, null]);
+
+    const setWeekend = (name, price) => pool.query("UPDATE price_seasons SET weekend_price = $2 WHERE name = $1", [name, price]);
+    await assert.rejects(setWeekend("Up", 300), (error) => error.code === "23514", "not with a percentage");
+    await assert.rejects(setWeekend("Fixed", 0.99), (error) => error.code === "23514", "at least 1 USD");
+    await setWeekend("Fixed", 1);
+    await setWeekend("Fixed", 320.5);
+    await setWeekend("Fixed", null);
+  });
+});
+
 const PINNED_CHECKSUMS = {
   "001_baseline.sql": "73e12ad20e582c79bd64eb6ea1d2e6153f07fcc91d9e684b673caf71fd0a8aea",
   "002_block_ranges.sql": "1549e71ece1a69e926c3448b095571edbc0e8735e7c0ac875fe3112cc1248cc6",
@@ -1468,6 +1495,7 @@ const PINNED_CHECKSUMS = {
   "020_payment_fees.sql": "2c28e483c2ad1c0e33fc77c9d44304a2f66f8b118da97e90b278dd141085e9c6",
   "021_booking_details.sql": "aabff58eca425576cc28a0b0e4bdf0505f7c10338757d6a0181cc0160134a408",
   "022_email_verification.sql": "171b64b411e37377322f51894feb3cdd90d8c97742518fd5f77b464cad75a4e9",
+  "023_season_weekend_price.sql": "1d3db6d772c53cde21277368820ff66d467d9abbef2385bc92380980757d9e02",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Calendar, DollarSign, Lock, Pencil, Tag, Trash2, Unlock, X } from "lucide-react";
 import { useAuth, useBookings, useVillas } from "../context/contexts";
+import BasePriceCard from "./BasePriceCard";
 import PriceSeasons, { SeasonForm } from "./PriceSeasons";
 import { newSeasonDraft, seasonBodyOf, seasonDraftOf } from "../utils/seasonForm";
 import {
@@ -30,8 +31,8 @@ const MAX_PICKED_DATES = 366;
 const SOURCES = {
   rule: { color: "#1D4ED8", label: "날짜별 가격" },
   season: { color: "#B45309", label: "시즌" },
-  weekend: { color: "#7C3AED", label: "주말 요금" },
-  base: { color: "var(--gray-500)", label: "기본가" },
+  weekend: { color: "#7C3AED", label: "기본 주말 요금" },
+  base: { color: "var(--gray-500)", label: "기본 평일 요금" },
 };
 const STATUS_LABELS = { confirmed: "예약", completed: "숙박 완료", pending: "결제 대기" };
 
@@ -245,7 +246,7 @@ export default function HostPriceCalendar({ villaId }) {
       return;
     }
     changed();
-    setNotice({ text: "가격을 삭제했습니다. 그 날짜는 시즌·주말 요금·기본가로 돌아갑니다.", error: false });
+    setNotice({ text: "가격을 삭제했습니다. 그 날짜는 시즌 또는 기본 요금으로 돌아갑니다.", error: false });
   };
 
   // ── Blocks ── one request per run of days in a row.
@@ -350,6 +351,17 @@ export default function HostPriceCalendar({ villaId }) {
         날짜를 누르거나, Shift+클릭하거나, 끌어서 고른 뒤 가격 설정·차단·차단 해제·시즌 지정을 고르세요. 달력의 금액은 새 예약에
         적용되는 1박 요금입니다.
       </p>
+
+      {property && (
+        <BasePriceCard
+          key={villaId}
+          villaId={villaId}
+          rules={priceRules.filter((rule) => rule.end_date >= today)}
+          seasons={seasons.filter((season) => season.price_per_night !== null && (season.yearly || season.end_date >= today))}
+          onRemoveRule={removePriceRule}
+          onEditSeason={(season) => setSeasonDraft(seasonDraftOf(season))}
+        />
+      )}
 
       {/* What the picked days allow */}
       <div

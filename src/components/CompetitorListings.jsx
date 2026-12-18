@@ -47,7 +47,7 @@ const formatDifference = (row) => {
 
 // The pricing form's fields a suggestion can be for (lib/priceAdvice.js).
 const SUGGESTION_LABELS = {
-  pricePerNight: "평일 1박 (기본가)",
+  pricePerNight: "평일 1박 (기본 요금)",
   weekendPrice: "주말 1박 (금·토 밤)",
   weeklyDiscount: "주간 할인 (7박 이상)",
   monthlyDiscount: "월간 할인 (28박 이상)",
@@ -407,7 +407,7 @@ export default function CompetitorListings({ villaId, villaName }) {
                 </div>
               )}
               <p style={{ fontSize: "12px", color: "var(--gray-500)", margin: "8px 0 0" }}>
-                제안일 뿐 요금은 바뀌지 않았습니다. 바꾸려면 아래 요금 폼에서 저장하세요. · 비교 숙소{" "}
+                제안일 뿐 요금은 바뀌지 않았습니다. 평일·주말 1박은 위 가격 캘린더의 기본 요금에서, 할인·청소비는 아래 규칙 폼에서 저장하세요. · 비교 숙소{" "}
                 {shownAdvice.data.basedOn.similarCount}곳
                 {shownAdvice.data.basedOn.staleCount > 0 && ` (오래된 확인 ${shownAdvice.data.basedOn.staleCount}곳 포함)`} ·{" "}
                 {shownAdvice.data.model}
