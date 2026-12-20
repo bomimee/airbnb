@@ -982,14 +982,14 @@ const guestEmailOf = async (client, bookingId) => {
   return typeof email === "string" && email.indexOf("@") > 0 ? email : null;
 };
 
-// The same email to every host account (role host or admin, who manage the
-// villas alike), one row each.
+// The same email to every host account (role host; not admin: the owner's
+// call, 2026-12-21), one row each.
 const queueHostEmails = (client, kind, bookingId, details) =>
   client.query(
     `INSERT INTO email_outbox (kind, booking_id, recipient, dedupe_key, details)
      SELECT $1, $2, email, $3 || lower(email), $4::jsonb
        FROM users
-      WHERE role IN ('host', 'admin') AND position('@' IN email) > 1
+      WHERE role = 'host' AND position('@' IN email) > 1
       ORDER BY id
      ON CONFLICT (dedupe_key) DO NOTHING`,
     [kind, bookingId, `${kind}:${bookingId}:`, JSON.stringify(details)],

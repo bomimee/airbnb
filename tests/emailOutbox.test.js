@@ -17,6 +17,7 @@ let jobs;
 let mailer;
 let paypal;
 let host;
+let secondHost;
 let admin;
 let guest;
 let villaId;
@@ -29,6 +30,7 @@ before(async () => {
   outbox = await import("../lib/emailOutbox.js");
   jobs = await import("../lib/jobs.js");
   host = await env.createUser({ role: "host" });
+  secondHost = await env.createUser({ role: "host" });
   admin = await env.createUser({ role: "admin" });
   mailer = createFakeMailer();
   server.setMailer(mailer);
@@ -91,13 +93,13 @@ const webhook = async (event) => {
   return { status: response.status, json: await response.json() };
 };
 
-test("a payment emails the guest a confirmation (price, policy, address) and a receipt, and each host and admin a notice without guest details", async () => {
+test("a payment emails the guest a confirmation (price, policy, address) and a receipt, and each host (not an admin) a notice without guest details", async () => {
   const booking = await paidStay(20);
   assert.deepEqual(await kindsOf(booking.id), [
     `booking_confirmed ${guest.email}`,
     `payment_receipt ${guest.email}`,
     `host_new_booking ${host.email}`,
-    `host_new_booking ${admin.email}`,
+    `host_new_booking ${secondHost.email}`,
   ]);
   const queued = await outboxOf(booking.id);
   for (const row of queued) {
@@ -138,7 +140,8 @@ test("a payment emails the guest a confirmation (price, policy, address) and a r
   assert.ok(notice.text.includes("A booking was paid and is confirmed."));
   assert.ok(notice.text.includes(`Open the host dashboard: ${FRONTEND}/host`));
   assert.ok(!notice.text.includes(guest.email) && !notice.text.includes("Test User"), "no guest details");
-  assert.equal(mailTo(admin.email, /^New booking/).length, 1);
+  assert.equal(mailTo(secondHost.email, /^New booking/).length, 1);
+  assert.equal(mailer.sent.filter((mail) => mail.to === admin.email).length, 0, "the owner's call: host accounts only");
 });
 
 test("the capture's webhook arriving after the capture call queues no second set of emails", async () => {
@@ -163,7 +166,7 @@ test("a guest's cancel tells the guest where the refund stands and the hosts tha
     [
       ["booking_cancelled", guest.email, "sent"],
       ["host_booking_cancelled", host.email, "sent"],
-      ["host_booking_cancelled", admin.email, "sent"],
+      ["host_booking_cancelled", secondHost.email, "sent"],
       ["refund_sent", guest.email, "skipped"],
     ],
   );
@@ -477,7 +480,7 @@ test("each try sends the email as first drawn up, under the same key; the host's
   }
 });
 
-test("check-in reminders: once per stay, confirmed stays from tomorrow to 3 days ahead, not right after the confirmation, and not if cancelled before sending", async () => {
+test("check-in reminders: once per stay, the day before check-in, not right after the confirmation, and not if cancelled before sending", async () => {
   // Each in its own villa: active stays of one villa never share a night.
   const seed = async (inDays, bookingStatus = "confirmed") =>
     env.seedBooking({
@@ -487,13 +490,13 @@ test("check-in reminders: once per stay, confirmed stays from tomorrow to 3 days
       checkOut: daysFromNow(inDays + 1),
       bookingStatus,
     });
-  const soon = await seed(3);
+  const soon = await seed(1);
   const today = await seed(0);
-  const later = await seed(4);
+  const later = await seed(2);
   const cancelled = await seed(1, "cancelled");
-  const hold = await seed(2, "pending");
-  const justBooked = await paidStay(2);
-  const willCancel = await seed(2);
+  const hold = await seed(1, "pending");
+  const justBooked = await paidStay(1);
+  const willCancel = await seed(1);
 
   const first = await outbox.runPreArrivalEmails();
   assert.ok(first.queued >= 2);
@@ -513,7 +516,7 @@ test("check-in reminders: once per stay, confirmed stays from tomorrow to 3 days
   assert.equal(sent.status, "sent");
   const { booking_number: number, villa_id: soonVilla } = await bookingRow(soon);
   const [mail] = mailTo(guest.email, /starts/).filter((m) => m.text.includes(number));
-  assert.equal(mail.subject, `Your stay at Villa ${soonVilla} starts ${dayText(daysFromNow(3))}`);
+  assert.equal(mail.subject, `Your stay at Villa ${soonVilla} starts ${dayText(daysFromNow(1))}`);
   assert.ok(mail.text.includes(DEFAULT_INTROS.pre_arrival) && mail.text.includes(VILLA_ADDRESS));
   const [skipped] = await reminders(willCancel);
   assert.deepEqual([skipped.status, skipped.last_error], ["skipped", "the booking is cancelled"]);
