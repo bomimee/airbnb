@@ -100,6 +100,9 @@ import {
   addMessageTemplate,
   updateMessageTemplate,
   deleteMessageTemplate,
+  getGuestDetails,
+  getLatestGuestDetails,
+  updateGuestDetails,
 } from "./db.js";
 import {
   listingFromRow,
@@ -134,6 +137,7 @@ import {
   readMessageIds,
   readSavedReply,
 } from "./lib/messages.js";
+import { guestDetailsEditable, readGuestDetails } from "./lib/guestDetails.js";
 import {
   googleSignInConfirms,
   VERIFY_EMAILS_ALL_PER_HOUR,
@@ -2027,6 +2031,14 @@ app.post("/api/bookings", authenticate, async (req, res) => {
   // dropped here (invariant 4).
   const input = validInput(res, bookingRequestSchema, req.body);
   if (!input) return;
+  // Who is coming (PLAN P4-5), when the payment page holds the stay again for
+  // a guest who gave it: the new hold keeps it.
+  let guestDetails = null;
+  if (req.body.guestDetails !== undefined && req.body.guestDetails !== null) {
+    const read = readGuestDetails(req.body.guestDetails);
+    if (read.error) return res.status(400).json({ error: read.error, field: read.field });
+    guestDetails = read.details;
+  }
   // Booking emails go to the account's address, so it is confirmed first (P4-7).
   if (!req.user.email_verified_at) {
     return res.status(403).json({
@@ -2055,6 +2067,7 @@ app.post("/api/bookings", authenticate, async (req, res) => {
       cancellationPolicy,
       priceBreakdown: total,
       actor: actorOf(req.user),
+      guestDetails,
     });
 
     // A hold asked for again comes with the breakdown it was made from (the
@@ -2068,6 +2081,7 @@ app.post("/api/bookings", authenticate, async (req, res) => {
       priceBreakdown: (reused && held.price_breakdown) || total,
       cancellationPolicy: keptPolicyOf(held),
       cancellationTerms: keptTermsOf(held),
+      guestDetails: await getGuestDetails(held.id),
     });
   } catch (error) {
     // 409 HOLD_ENDED and 429 TOO_MANY_HOLDS say when to try again (P1-8).
@@ -2154,7 +2168,7 @@ const bookingFor = async (req, res, { hostToo }) => {
 app.get("/api/bookings/:id", authenticate, async (req, res) => {
   try {
     const booking = await bookingFor(req, res, { hostToo: true });
-    if (booking) res.json({ booking: bookingForGuest(booking) });
+    if (booking) res.json({ booking: { ...bookingForGuest(booking), guest_details: await getGuestDetails(booking.id) } });
   } catch (error) {
     console.error("Failed to fetch booking:", error);
     res.status(500).json({ error: "Failed to fetch booking" });
@@ -2256,7 +2270,13 @@ app.get("/api/bookings/by-number/:bookingNumber", authenticate, async (req, res)
     if (!booking || (!yours && !isHost(req.user))) {
       return res.status(404).json({ error: "Booking not found" });
     }
-    res.json({ booking: await bookingPageOf(booking), yours });
+    // Who is coming (PLAN P4-5): for the signed-in guest and the hosts only,
+    // not on a page opened from an emailed link.
+    const [page, guestDetails] = await Promise.all([bookingPageOf(booking), getGuestDetails(booking.id)]);
+    res.json({
+      booking: { ...page, guestDetails, guestDetailsEditable: yours && guestDetailsEditable(booking, todayInVillaTz()) },
+      yours,
+    });
   } catch (error) {
     console.error("Failed to fetch booking page:", error);
     res.status(500).json({ error: "Failed to fetch booking" });
@@ -2832,6 +2852,47 @@ app.post("/api/email-outbox/:id/retry", authenticate, requireRole("host", "admin
   } catch (error) {
     console.error("Failed to retry an email:", error);
     res.status(500).json({ error: "Failed to retry the email" });
+  }
+});
+
+// ───────────── Guest details (PLAN P4-5) ─────────────
+
+// The booking's own guest gives or changes who is coming (lib/guestDetails.js):
+// while its hold lasts, and once confirmed until the stay is over. The hosts
+// read it (the booking list and page) but do not change it. Nothing of it is
+// logged.
+app.put("/api/bookings/:id/guest-details", authenticate, async (req, res) => {
+  try {
+    const booking = await bookingFor(req, res, { hostToo: false });
+    if (!booking) return;
+    const read = readGuestDetails(req.body?.guestDetails);
+    if (read.error) return res.status(400).json({ error: read.error, field: read.field });
+    if (!guestDetailsEditable(booking, todayInVillaTz())) {
+      // An unpaid hold whose time is up, or that was let go (another hold
+      // replaced it): the payment page holds the dates again with the details.
+      const holdEnded =
+        booking.booking_status === "pending" || (booking.booking_status === "cancelled" && booking.payment_status === "pending");
+      return res.status(409).json(
+        holdEnded
+          ? { error: "Your hold on these dates has ended.", code: "HOLD_NOT_LIVE" }
+          : { error: "The details of this booking can no longer be changed here. Please message your host instead.", code: "DETAILS_CLOSED" },
+      );
+    }
+    res.json({ guestDetails: await updateGuestDetails(booking.id, read.details) });
+  } catch (error) {
+    console.error("[guest details] could not save:", error.message);
+    res.status(500).json({ error: "Your details could not be saved. Please try again." });
+  }
+});
+
+// The details the signed-in guest gave last, so a new booking's form starts
+// from them (null if none). Only their own.
+app.get("/api/account/guest-details", authenticate, async (req, res) => {
+  try {
+    res.json({ guestDetails: await getLatestGuestDetails(req.user.id) });
+  } catch (error) {
+    console.error("[guest details] could not read:", error.message);
+    res.status(500).json({ error: "Could not load your details" });
   }
 });
 

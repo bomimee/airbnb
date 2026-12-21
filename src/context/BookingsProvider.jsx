@@ -15,6 +15,8 @@ const bookingFromServer = (booking, ownEmail) => ({
   guests: booking.guests,
   totalPrice: Number(booking.total_amount),
   userEmail: booking.guest_email || ownEmail || "",
+  // Who is coming (PLAN P4-5), in the host's list; null when not given.
+  guestDetails: booking.guest_details ?? null,
   // A payment hold whose time is up is "Expired" until the server marks it
   // cancelled (PLAN P3-4, #43).
   status:

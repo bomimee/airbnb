@@ -112,6 +112,7 @@ const APP_TABLES = [
   "availability_blocks",
   "booking_access_links",
   "booking_events",
+  "booking_guest_details",
   "booking_messages",
   "bookings",
   "competitor_listings",
@@ -1576,6 +1577,54 @@ test("025: booking messages and saved replies are new tables, and the outbox tak
   });
 });
 
+test("026: guest details are a new table of one row per booking; no value changes", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("025"), ...quiet });
+    const guestId = (await pool.query(`INSERT INTO users (email, name, role) VALUES ('g@example.test', 'G', 'guest') RETURNING id`)).rows[0].id;
+    await pool.query("INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('v', 'V', 180, 4)");
+    const bookingId = (
+      await pool.query(
+        `INSERT INTO bookings (booking_number, villa_id, guest_id, check_in_date, check_out_date, nights,
+           price_per_night, total_amount, payment_status, booking_status)
+         VALUES ('BK-1', 'v', $1, '2031-07-01', '2031-07-03', 2, 180, 360, 'paid', 'confirmed') RETURNING id`,
+        [guestId],
+      )
+    ).rows[0].id;
+    const before = await snapshot(pool);
+
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("026"), ...quiet })).applied, ["026_booking_guest_details.sql"]);
+    const after = await snapshot(pool);
+    for (const table of Object.keys(before)) {
+      assert.deepEqual(sameColumnsAs(after[table], before[table]), before[table], `${table}: no earlier value changes`);
+    }
+
+    const valid = { name: "Ana Guest", phone: "+62 812-3456-7890", nationality: "ID", arrival: "15:30", requests: "A crib" };
+    const give = (change = {}, id = bookingId) => {
+      const row = { ...valid, ...change };
+      return pool.query(
+        `INSERT INTO booking_guest_details (booking_id, lead_guest_name, phone, nationality, arrival_time, special_requests)
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [id, row.name, row.phone, row.nationality, row.arrival, row.requests],
+      );
+    };
+    const refused = (code) => (error) => error.code === code;
+    await assert.rejects(give({ name: " " }), refused("23514"));
+    await assert.rejects(give({ name: "x".repeat(101) }), refused("22001"));
+    await assert.rejects(give({ phone: "0812 3456" }), refused("23514"), "international form");
+    await assert.rejects(give({ phone: "+62 812 CALL" }), refused("23514"));
+    await assert.rejects(give({ nationality: "id" }), refused("23514"));
+    await assert.rejects(give({ arrival: "24:00" }), refused("23514"));
+    await assert.rejects(give({ requests: "  " }), refused("23514"));
+    await assert.rejects(give({ requests: "x".repeat(1001) }), refused("22001"));
+    await assert.rejects(give({}, 999999), refused("23503"), "of a booking");
+    await give({ arrival: null, requests: null });
+    await assert.rejects(give(), refused("23505"), "one row per booking");
+    const [row] = (await pool.query("SELECT * FROM booking_guest_details")).rows;
+    assert.equal(row.arrival_time, null);
+    assert.ok(row.created_at && row.updated_at);
+  });
+});
+
 // Checksums of migrations that may already be applied somewhere. Editing one of
 // these files (even a comment) makes the production server refuse to boot, so it
 // must fail here, before deploying. Add each new file; change an existing value
@@ -1606,6 +1655,7 @@ const PINNED_CHECKSUMS = {
   "023_season_weekend_price.sql": "1d3db6d772c53cde21277368820ff66d467d9abbef2385bc92380980757d9e02",
   "024_email_outbox.sql": "7efc6da2294edd71732f3b29d4634381e429bfe0ae284a0d44567a91b0fcc145",
   "025_booking_messages.sql": "95348dd81b798a01654b72f6e798461239c6db9fe833940ea7d1f350cae86901",
+  "026_booking_guest_details.sql": "8ddcbfc6e0ab8b176e028c3a45f3a3c7cf8d570c6e93bd1671f246f3e120183a",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {

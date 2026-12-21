@@ -3,19 +3,20 @@ import { Link, useParams } from "react-router";
 import { useAuth } from "../context/contexts";
 import { errorOf } from "../api/client";
 import BookingDetails from "../components/BookingDetails";
+import { GuestDetailsCard } from "../components/GuestDetails";
 import MessageThread from "../components/MessageThread";
 import { bookingCalendarPath, checkoutPath, findBookingPath } from "../utils/paths";
 
 // One booking by its number (/bookings/:bookingNumber, PLAN P4-1, P4-2): its
 // guest or the host sees its page (the server answers no one else, invariant
-// 10), with their conversation under it (P4-4). Signed out, the guest signs
-// in or has a link emailed to them.
+// 10), with who is coming (P4-5) and their conversation under it (P4-4).
+// Signed out, the guest signs in or has a link emailed to them.
 
 const pageNote = { padding: "80px 24px", textAlign: "center" };
 
 export default function BookingView({ onOpenAuth }) {
   const { bookingNumber } = useParams();
-  const { authStatus, apiRequest } = useAuth();
+  const { authStatus, apiRequest, currentUser } = useAuth();
   // { phase: "loading" | "ready" | "missing" | "error", booking, yours, error }
   const [page, setPage] = useState({ phase: "loading", for: null });
 
@@ -128,6 +129,16 @@ export default function BookingView({ onOpenAuth }) {
           </p>
         )}
       </BookingDetails>
+      <GuestDetailsCard
+        key={booking.id}
+        booking={booking}
+        yours={yours}
+        apiRequest={apiRequest}
+        accountName={currentUser?.name}
+        onSaved={(guestDetails) =>
+          setPage((current) => (current.booking?.id === booking.id ? { ...current, booking: { ...current.booking, guestDetails } } : current))
+        }
+      />
       <MessageThread bookingId={booking.id} hostView={!yours} />
     </div>
   );

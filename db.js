@@ -262,12 +262,18 @@ export const getBookingsByUserId = async (userId) => {
 export const getAllBookings = async () => {
   const result = await pool.query(
     `SELECT b.id, b.booking_number, b.villa_id, b.guest_id, u.email AS guest_email, b.check_in_date, b.check_out_date, b.guests, b.nights, b.price_per_night, b.total_amount, b.payment_status, b.booking_status,
-            b.hold_expires_at, ${holdLapsed("b.")} AS hold_lapsed, b.created_at
+            b.hold_expires_at, ${holdLapsed("b.")} AS hold_lapsed, b.created_at,
+            d.lead_guest_name, d.phone, d.nationality, d.arrival_time, d.special_requests, d.updated_at
      FROM bookings b
      LEFT JOIN users u ON u.id = b.guest_id
+     LEFT JOIN booking_guest_details d ON d.booking_id = b.id
      ORDER BY b.created_at DESC`,
   );
-  return result.rows;
+  // Who is coming (PLAN P4-5), for the host's list.
+  return result.rows.map(({ lead_guest_name, phone, nationality, arrival_time, special_requests, updated_at, ...booking }) => ({
+    ...booking,
+    guest_details: guestDetailsOf({ lead_guest_name, phone, nationality, arrival_time, special_requests, updated_at }),
+  }));
 };
 
 // The bookings that hold their nights; the one place this is defined.
@@ -799,6 +805,9 @@ export const createBookingHold = ({
   // Who asks (PLAN P3-4, booking_events), e.g. "guest:12"; a host's own hold
   // says "host:3", as the host's cancel does.
   actor = `guest:${guestId}`,
+  // Who is coming (PLAN P4-5, lib/guestDetails.js), when the guest gave it:
+  // kept with the hold, new or asked for again. Null leaves what it has.
+  guestDetails = null,
 }) =>
   withLocks([guestLock(guestId), villaLock(villaId)], async (client) => {
     await cancelHoldsThatLapsed(client, villaId);
@@ -814,7 +823,10 @@ export const createBookingHold = ({
         LIMIT 1`,
       [guestId, villaId, checkInDate, checkOutDate, guests, totalAmount, MIN_MINUTES_LEFT_TO_PAY, JSON.stringify(cancellationPolicy), firstNightAmount],
     );
-    if (existing.rowCount > 0) return { booking: existing.rows[0], reused: true };
+    if (existing.rowCount > 0) {
+      if (guestDetails) await saveGuestDetails(client, existing.rows[0].id, guestDetails);
+      return { booking: existing.rows[0], reused: true };
+    }
 
     const started = await client.query(
       `SELECT COUNT(*)::int AS n,
@@ -908,6 +920,7 @@ export const createBookingHold = ({
     // number is a unique-key error, never a shared booking.
     const bookingNumber = newBookingNumber();
     await actAs(client, actor, STATUS_REASONS.holdCreated);
+    let booking;
     try {
       const result = await client.query(
         `INSERT INTO bookings (
@@ -935,12 +948,75 @@ export const createBookingHold = ({
           priceBreakdown ? JSON.stringify(priceBreakdown) : null,
         ],
       );
-      return { booking: result.rows[0], reused: false };
+      booking = result.rows[0];
     } catch (error) {
       if (error.code === "23P01") throw conflict("Selected dates are no longer available");
       throw error;
     }
+    if (guestDetails) await saveGuestDetails(client, booking.id, guestDetails);
+    return { booking, reused: false };
   });
+
+// ───────────── Guest details (PLAN P4-5) ─────────────
+
+const GUEST_DETAILS_COLUMNS = `lead_guest_name, phone, nationality, arrival_time, special_requests, updated_at`;
+
+// A booking's guest details as the API gives them, or null.
+const guestDetailsOf = (row) =>
+  row && row.lead_guest_name
+    ? {
+        leadGuestName: row.lead_guest_name,
+        phone: row.phone,
+        nationality: row.nationality,
+        arrivalTime: row.arrival_time ?? null,
+        specialRequests: row.special_requests ?? null,
+        updatedAt: row.updated_at ?? null,
+      }
+    : null;
+
+// Keeps `details` (read by lib/guestDetails.js) as the booking's, in the
+// caller's transaction (`db`: a client or the pool).
+// A database error here is passed on without its detail, which quotes the
+// row: guest details are never logged.
+export const saveGuestDetails = async (db, bookingId, details) => {
+  try {
+    const result = await db.query(
+      `INSERT INTO booking_guest_details (booking_id, lead_guest_name, phone, nationality, arrival_time, special_requests)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (booking_id) DO UPDATE SET
+         lead_guest_name = EXCLUDED.lead_guest_name, phone = EXCLUDED.phone, nationality = EXCLUDED.nationality,
+         arrival_time = EXCLUDED.arrival_time, special_requests = EXCLUDED.special_requests, updated_at = NOW()
+       RETURNING ${GUEST_DETAILS_COLUMNS}`,
+      [bookingId, details.leadGuestName, details.phone, details.nationality, details.arrivalTime, details.specialRequests],
+    );
+    return guestDetailsOf(result.rows[0]);
+  } catch (error) {
+    throw Object.assign(new Error(`The guest details of booking ${bookingId} could not be saved (${error.code ?? "no code"})`), {
+      code: error.code,
+    });
+  }
+};
+
+export const updateGuestDetails = (bookingId, details) => saveGuestDetails(pool, bookingId, details);
+
+export const getGuestDetails = async (bookingId) => {
+  const result = await pool.query(`SELECT ${GUEST_DETAILS_COLUMNS} FROM booking_guest_details WHERE booking_id = $1`, [bookingId]);
+  return guestDetailsOf(result.rows[0]);
+};
+
+// The details the guest gave last, with any of their bookings: the booking
+// form starts from them. Null if none.
+export const getLatestGuestDetails = async (guestId) => {
+  const result = await pool.query(
+    `SELECT ${GUEST_DETAILS_COLUMNS.split(", ").map((column) => `d.${column}`).join(", ")}
+       FROM booking_guest_details d JOIN bookings b ON b.id = d.booking_id
+      WHERE b.guest_id = $1
+      ORDER BY d.updated_at DESC, d.booking_id DESC
+      LIMIT 1`,
+    [guestId],
+  );
+  return guestDetailsOf(result.rows[0]);
+};
 
 // ───────────── Booking emails (PLAN P4-3) ─────────────
 
