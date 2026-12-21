@@ -238,6 +238,10 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
 117. (C) DB가 모르는 Cloudinary 사진(이관 중 응답을 못 받은 업로드, 바꾸기 전 `CLOUDINARY_FOLDER`의 사진)은 `photo_deletions`에 들어가지 않아 남는다. Cloudinary 폴더 목록(Admin API)과 `storage_key`를 비교해 지우는 관리 스크립트 → 출시 후 선택 (#109에서 남김)
 118. (T) 요청 수 제한의 메모리(#98)는 서버 인스턴스마다 따로다. IPv6 /64를 여럿 쓰면 주소마다 4개씩 DB 연결(풀 10개)을 기다리게 할 수 있다. 전체 대기 상한(예: 풀의 절반)을 둔다 → 출시 후 선택 (P6-1 리뷰)
 
+**P6-2 중 확인 (2026-12-21)**
+
+119. (C) `db.js`의 연결 풀에 `error` 리스너가 없고 서버에 `uncaughtException` 처리도 없다. 쉬고 있는 연결을 DB가 끊으면(Neon 컴퓨트 재시작·유지보수, 네트워크 끊김) node-postgres가 풀에 `error`를 내고, 듣는 곳이 없어 서버 프로세스가 죽는다(그때 처리 중인 요청도 끊긴다). 첫 CI 실행에서 같은 경로로 드러났다: 테스트가 PostgreSQL을 멈출 때 아직 닫히는 중이던 연결이 "terminating connection due to administrator command"를 받아 테스트 파일 3개가 실패했다(Windows는 서버를 강제 종료해 이 메시지가 오지 않는다). 테스트 쪽은 연결이 다 닫힌 뒤 멈추게 고쳤다. 서버 쪽: 풀에 `error` 리스너(로그만)를 두고, DB가 연결을 끊어도(`pg_terminate_backend`) 서버가 계속 답하는지 테스트한다 → P6-3 전(배포 전 필수) (P6-2 CI에서 발견)
+
 참고: `test` 브랜치에 `createApp({ env, db })` 주입 구조, 인증 복구, 마이그레이션 시도가 남아 있다. main과 갈라져 있어 병합 대상은 아니고, 설계 참고용으로만 본다.
 
 ---
@@ -1055,8 +1059,8 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
     - [.github/workflows/ci.yml](../.github/workflows/ci.yml): pull request, `main` 푸시, 수동 실행 때 ubuntu-latest·Node 24에서 `npm ci` → `npm run verify`. 권한은 저장소 읽기만이고 비밀값을 쓰지 않는다(테스트는 결제사·메일·Claude·사진 저장소를 끄고 임시 PostgreSQL만 쓴다). 같은 브랜치의 이전 실행은 취소하고, 30분이 넘으면 멈춘다. 실패하면 `.test-tools/last-test-run.tap`을 artifact `test-run-tap`(14일)으로 남긴다. 위 관찰처럼 재실행으로 판정하지 않고 그 출력을 본다.
     - #26 해결: 남은 세 파일의 `after`를 `env?.stop()`으로 바꿨다. 새 [tests/testFiles.test.js](../tests/testFiles.test.js)가 다시 생기지 않게 막는다. 고치기 전 `npm test -- --test-name-pattern=...`는 세 파일의 TypeError로 종료 코드 1, 고친 뒤 0.
     - lock 파일에 Linux용 embedded-postgres·rollup·esbuild가 들어 있고 `npm ci`가 lock을 받아들이는 것을 복사본에서 확인했다(`--dry-run`).
-    - verify(로컬, Windows): passed 580 · failed 0 · todo 0 · ESLint 오류 0
-    - CI: 이 커밋을 푸시하면 PR #9에서 처음 돈다(결과는 PR 코멘트와 다음 작업 보고에 남긴다)
+    - verify(로컬, Windows): passed 580 · failed 0 · todo 0 · ESLint 오류 0(종료 수정 뒤에도 같다)
+    - CI: PR #9는 P4-3까지 머지되어 있어 새 PR #10을 열었다. 첫 실행(ubuntu, 약 1분 30초)은 580개 통과, 테스트 파일 3개(booking-details·hostCalendarApi·quotes)가 파일 단위로 실패했다. TAP artifact로 원인을 봤다: PostgreSQL을 멈출 때 아직 닫히는 중이던 풀 연결이 'terminating connection due to administrator command'를 받았고, 풀에 error 리스너가 없어 uncaught exception이 됐다(Windows는 서버를 강제 종료해 이 메시지가 없다). 테스트 헬퍼가 다른 연결이 모두 닫힌 뒤(pg_stat_activity, 최대 5초) PostgreSQL을 멈추게 고쳤다. 같은 경로가 운영 서버를 죽일 수 있어 #119로 남겼다. 다시 실행한 결과는 PR #10에 남긴다
     - 소유자 확인 필요:
       - main 보호는 저장소 설정이라 에이전트가 바꾸지 않았다. GitHub 저장소 Settings → Rules → Rulesets(또는 Branches)에서 `main`에 "Require a pull request before merging", "Require status checks to pass"(검사 이름 `verify`), "Block force pushes"를 켠다. 공개 저장소라 무료 요금제에서 된다.
       - 공개 저장소라 CI 실행 기록과 실패 때의 TAP artifact는 누구나 볼 수 있다. 테스트 출력에는 비밀값이 없다.
@@ -1131,4 +1135,4 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
 - 2026-12-21 · P5-3 · 계정 관리. 비밀번호 요건(8자, 호스트 12자, 흔한 것·주소 거부), 비밀번호 재설정(`/reset-password`, 30분·1회·해시, 같은 답, 답한 뒤 조회·발송, 계정·주소별 한도), 028 마이그레이션(`token_version`, `password_resets`, `lower(email)` 고유 인덱스 #90), 재설정이 그전 로그인을 모두 끝냄, 로그인 제한은 틀린 비밀번호만(확인 전 칸, 성공하면 반환, #97 일부), 호스트 계정 실패 알림 메일, Google 전용 계정 로그인 500 → 401, `npm run create-host`(가린 입력, `--promote`는 확인된 주소·새 비밀번호). verify passed 560 · todo 0, lint 2/2. 보안 리뷰(중요 3·경미 4 반영). #89·#90 해결, #97 일부, #36·#95 미룸. 새 항목 #102–#107. 소유자: 028 전 중복 주소 조회, create-host 실행, 🔶 비밀번호 요건, Resend 설정
 - 2026-12-21 · P5-4 · 사진 저장소 Cloudinary(D15). 서명한 양식으로 브라우저가 Cloudinary에 바로 올리고(`POST /api/photo-uploads`), 사진 경로는 `{ upload }`의 응답 서명·폴더를 확인해 서버가 주소를 만든다(옛 `image_url` 400, 같은 사진 409). 029 마이그레이션(`property_photos.storage_key`). 사진을 지우면 Cloudinary에서도 지운다(지금 폴더만). 화면은 `f_auto,q_auto` 사본. 본문 한도는 모든 경로 1MB, villa-configs는 콘텐츠 필드만 zod 검사(#99 해결). `npm run move-photos`(기본 세기, `--apply` 이관), `dev:local -- --cloudinary`, guard가 create-host·move-photos를 막는다. verify passed 569 · todo 0, lint 2/2. 보안 리뷰(심각 없음, 중하 1·경미 4 반영). 새 항목 #108–#113. 소유자: Cloudinary 계정과 키, Strict transformations, 029 적용, 백업 뒤 move-photos
 - 2026-12-21 · P6-1 · 코드 정리. server.js를 routes/(12개 라우터)와 services/로 나눴다(경로·미들웨어·순서는 스크립트와 두 리뷰로 확인). ESLint 오류 0, verify는 `eslint .`. 패키지 이름 sentilow, README 교체. 넘겨받은 항목: 지난 링크 정리 작업과 탭 간 로그인 동기화(#96·#105), 주소별 제한 메모리(#98), PayPal의 그 밖의 확실한 거절 기록(#100, 먼저 캡처 확인), 느린 캡처 테스트(#93), 방 개수 복사(#63), Cloudinary 삭제 재시도(#109, 030), 홈 배경(#101), 가입 창(#107), 옛 사진 함수(#113), audit fix(#64 일부). 새 항목 #114~#118 · passed 579 · failed 0 · todo 0 · 소유자: 030 적용
-- 2026-12-21 · P6-2 · CI. GitHub Actions `.github/workflows/ci.yml`(PR·main 푸시, ubuntu·Node 24, `npm ci` → `npm run verify`, 읽기 권한·비밀값 없음, 실패하면 TAP artifact). #26 해결(남은 세 파일 `env?.stop()`, `tests/testFiles.test.js`). passed 580 · failed 0 · todo 0 · ESLint 오류 0 · CI는 푸시 뒤 PR #9에서 첫 실행 · 소유자: main 보호 규칙(PR 필수, 검사 `verify`, 강제 푸시 금지)
+- 2026-12-21 · P6-2 · CI. GitHub Actions `.github/workflows/ci.yml`(PR·main 푸시, ubuntu·Node 24, `npm ci` → `npm run verify`, 읽기 권한·비밀값 없음, 실패하면 TAP artifact). #26 해결(남은 세 파일 `env?.stop()`, `tests/testFiles.test.js`). passed 580 · failed 0 · todo 0 · ESLint 오류 0 · CI 첫 실행에서 Linux에서만 나는 테스트 종료 문제(3개 파일)를 찾아 고쳤다(PR #10). 새 항목 #119(서버 풀 오류 리스너, 배포 전 필수) · 소유자: main 보호 규칙(PR 필수, 검사 `verify`, 강제 푸시 금지)

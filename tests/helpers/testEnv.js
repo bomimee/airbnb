@@ -33,6 +33,31 @@ const getFreePort = () =>
     });
   });
 
+// pool.end() resolves once it has asked its connections to close, not once they
+// have. On Linux, stopping PostgreSQL sends "terminating connection due to
+// administrator command" to a connection still closing, and a pool with no
+// 'error' listener turns that into an uncaught exception that fails the test
+// file (first CI run, P6-2). Windows kills the server instead, so it never
+// showed there. Wait until no other connection is left before stopping.
+const waitForConnectionsToClose = async (connectionString, { timeoutMs = 5000 } = {}) => {
+  const client = new pkg.Client({ connectionString });
+  client.on("error", () => {});
+  await client.connect();
+  try {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const { rows } = await client.query(
+        `SELECT count(*)::int AS open FROM pg_stat_activity
+          WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()`,
+      );
+      if (rows[0].open === 0 || Date.now() > deadline) return;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  } finally {
+    await client.end();
+  }
+};
+
 export const startTestEnv = async ({ env: settings = {} } = {}) => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "sentilow-pg-"));
   const port = await getFreePort();
@@ -186,6 +211,7 @@ export const startTestEnv = async ({ env: settings = {} } = {}) => {
     await new Promise((resolve) => server.close(resolve));
     await pool.end();
     await db.closePool();
+    await waitForConnectionsToClose(databaseUrl);
     await postgres.stop();
     // Retried while Windows releases the files; a temp directory left behind
     // must not fail the run.
