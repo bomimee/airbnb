@@ -1,5 +1,5 @@
 {
-  "name": "salesforce",
+  "name": "sentilow",
   "private": true,
   "version": "0.0.0",
   "type": "module",
@@ -13,7 +13,6 @@
     "create-host": "node scripts/create-host.mjs",
     "move-photos": "node scripts/move-photos-to-storage.mjs",
     "test": "node scripts/harness/run-tests.mjs",
-    "lint:ratchet": "node scripts/harness/lint-ratchet.mjs",
     "verify": "node scripts/harness/verify.mjs",
     "dev:local": "node scripts/harness/dev-local.mjs",
     "dev:local:paypal": "node scripts/harness/dev-local.mjs --paypal-sandbox"

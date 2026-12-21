@@ -40,6 +40,9 @@ const SPACE_OPTIONS = [
   { id: "laundry", label: "세탁실" },
 ];
 
+// No gallery photo picked (never changed: a pick makes a new set).
+const NO_SELECTION = new Set();
+
 export default function AdminContent() {
   const {
     villaIds,
@@ -71,8 +74,20 @@ export default function AdminContent() {
   const [statusMessage, setStatusMessage] = useState("");
   const [newAmenity, setNewAmenity] = useState("");
   const [customSpaceName, setCustomSpaceName] = useState("");
+  // The contact email changes only when this page saves the draft.
   const [contactDraft, setContactDraft] = useState(contactEmail);
-  const [selectedGallery, setSelectedGallery] = useState(new Set());
+  // The gallery photos picked for deleting (their indexes), for the villa and
+  // gallery they were picked in: another villa, or a photo added or removed,
+  // starts with none picked, also when the page comes back to this villa.
+  const galleryKey = `${activeVilla}:${(propertyPhotos[activeVilla] || []).length}`;
+  const [gallerySelection, setGallerySelection] = useState({ key: galleryKey, indexes: NO_SELECTION });
+  if (gallerySelection.key !== galleryKey) setGallerySelection({ key: galleryKey, indexes: NO_SELECTION });
+  const selectedGallery = gallerySelection.key === galleryKey ? gallerySelection.indexes : NO_SELECTION;
+  const setSelectedGallery = (update) =>
+    setGallerySelection((current) => {
+      const indexes = current.key === galleryKey ? current.indexes : NO_SELECTION;
+      return { key: galleryKey, indexes: typeof update === "function" ? update(indexes) : update };
+    });
   const coverInputRef = useRef(null);
   const galleryInputRef = useRef(null);
   const spaceInputRefs = useRef({});
@@ -81,14 +96,6 @@ export default function AdminContent() {
   useEffect(() => {
     if (activeVilla) fetchPropertyPhotos(activeVilla);
   }, [activeVilla, fetchPropertyPhotos]);
-
-  useEffect(() => {
-    setSelectedGallery(new Set());
-  }, [activeVilla, (propertyPhotos[activeVilla] || []).length]);
-
-  useEffect(() => {
-    setContactDraft(contactEmail);
-  }, [contactEmail]);
 
   const config = villaConfigs[activeVilla];
   if (!config) {

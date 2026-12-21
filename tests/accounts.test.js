@@ -289,6 +289,22 @@ test("without email a reset cannot be sent, and the answer says so", async () =>
   }
 });
 
+test("a sign-in check the database cannot answer is a 503, not a 401 that signs the page out (P6-1)", async () => {
+  const account = await signUp();
+  const errors = console.error;
+  console.error = () => {};
+  await env.pool.query("ALTER TABLE users RENAME TO users_away");
+  try {
+    const res = await me(account.token);
+    assert.equal(res.status, 503, res.text);
+  } finally {
+    await env.pool.query("ALTER TABLE users_away RENAME TO users");
+    console.error = errors;
+  }
+  assert.equal((await me(account.token)).status, 200);
+  assert.equal((await me("not-a-token")).status, 401);
+});
+
 test("the per-address sign-in limit counts failures only (#97)", async () => {
   const account = await signUp();
   const address = env.newClientAddress();
@@ -304,14 +320,26 @@ test("the per-address sign-in limit counts failures only (#97)", async () => {
   const counted = await env.pool.query("SELECT COUNT(*)::int AS n FROM rate_limit_events WHERE bucket = $1", [LIMITS.login.bucket]);
   assert.ok(counted.rows[0].n >= LIMITS.login.limit);
 
-  // Tries sent all at once from one address: no more than the limit are checked.
+  // Tries sent all at once from one address: no more than the limit are
+  // checked. Four at once wait for the database count (the database lock
+  // decides which two of the last four slots are taken)...
   const burstAddress = env.newClientAddress();
-  const burst = await Promise.all(
-    Array.from({ length: LIMITS.login.limit + 10 }, (_, i) => login(account.email, `wrong-burst-${i}`, burstAddress)),
+  for (let i = 0; i < LIMITS.login.limit - 2; i += 1) {
+    assert.equal((await login(account.email, `wrong-before-${i}`, burstAddress)).status, 401);
+  }
+  const burst = (await Promise.all(Array.from({ length: 4 }, (_, i) => login(account.email, `wrong-burst-${i}`, burstAddress)))).map(
+    (res) => res.status,
   );
-  const statuses = burst.map((res) => res.status);
-  assert.equal(statuses.filter((status) => status === 401).length, LIMITS.login.limit, statuses.join());
-  assert.equal(statuses.filter((status) => status === 429).length, 10);
+  assert.equal(burst.filter((status) => status === 401).length, 2, burst.join());
+  assert.equal(burst.filter((status) => status === 429).length, 2, burst.join());
+  // ...and in a flood the ones past those four are told to try again in a
+  // moment without waiting (503, #98).
+  const floodAddress = env.newClientAddress();
+  const flood = await Promise.all(Array.from({ length: LIMITS.login.limit + 10 }, (_, i) => login(account.email, `wrong-flood-${i}`, floodAddress)));
+  const statuses = flood.map((res) => res.status);
+  assert.ok(statuses.filter((status) => status === 401).length <= LIMITS.login.limit, statuses.join());
+  assert.ok(statuses.every((status) => [401, 429, 503].includes(status)), statuses.join());
+  for (const res of flood.filter((each) => each.status !== 401)) assert.ok(Number(res.headers.get("retry-after")) > 0, "Retry-After");
 });
 
 test("many failed sign-ins to a host account email the host, once an hour (#97)", async () => {

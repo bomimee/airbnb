@@ -174,8 +174,9 @@ test("a server error says nothing of its cause, nor PayPal's answer", async () =
 
   // Capture (P5-2 review): no answer, or a 409 that may mean "still working",
   // is a 502 (the page tells the guest to check before paying again). A
-  // definite no is a 4xx that says nothing was taken, also when the page asks
-  // again with the same order (PayPal repeats the refusal it stored).
+  // definite no is a 4xx that says nothing was taken. The payment is recorded
+  // failed, and asking again with the same order sends PayPal a new request id
+  // (#100), which PayPal here refuses again.
   const capture = (orderId) => env.api(`/api/bookings/${bookingId}/paypal-capture`, { token: guest.token, body: { orderId } });
   const captureAnswers = [
     [{ status: 500, issue: "INTERNAL_SERVICE_ERROR", kind: "unknown" }, 502, "PAYMENT_PROVIDER_ERROR"],
@@ -191,13 +192,41 @@ test("a server error says nothing of its cause, nor PayPal's answer", async () =
     assert.equal(res.json.code, code);
     assert.doesNotMatch(res.text, /fake PayPal|INTERNAL_SERVICE_ERROR|UNPROCESSABLE|MAX_NUMBER/);
     if (status === 422) {
+      const { rows: payments } = await env.pool.query("SELECT status, metadata FROM payments WHERE provider_reference = $1", [order.json.orderId]);
+      assert.equal(payments[0].status, "failed");
+      assert.equal(payments[0].metadata.failure, error.issue);
+      paypal.nextCapture({ error });
       const again = await capture(order.json.orderId);
       assert.equal(again.status, 422, again.text);
       assert.equal(again.json.code, "PAYMENT_NOT_COMPLETED");
+      const ids = paypal.calls.filter((call) => call.method === "captureOrder" && call.orderId === order.json.orderId).map((call) => call.requestId);
+      assert.equal(ids.length, 2);
+      assert.notEqual(ids[0], ids[1], "a new request id after a definite no");
     }
   }
   const { rows } = await env.pool.query("SELECT booking_status, payment_status FROM bookings WHERE id = $1", [bookingId]);
   assert.deepEqual(rows[0], { booking_status: "pending", payment_status: "pending" }, "nothing was captured");
+
+  // A refusal is recorded only once PayPal says the order has no capture
+  // (P6-1 review): PayPal cannot be asked, so it is a 502 and nothing is
+  // recorded...
+  const unsure = await env.api(`/api/bookings/${bookingId}/paypal-order`, { token: guest.token, body: {} });
+  paypal.nextCapture({ error: { status: 422, issue: "UNPROCESSABLE_ENTITY", kind: "rejected" } });
+  paypal.nextGetOrderCapture({ error: { status: 401, issue: "AUTHENTICATION_FAILURE", kind: "rejected" } });
+  const unknown = await capture(unsure.json.orderId);
+  assert.equal(unknown.status, 502, unknown.text);
+  assert.equal(unknown.json.code, "PAYMENT_PROVIDER_ERROR");
+  const paymentOf = async (orderId) =>
+    (await env.pool.query("SELECT status, metadata FROM payments WHERE provider_reference = $1", [orderId])).rows[0];
+  assert.equal((await paymentOf(unsure.json.orderId)).status, "pending");
+  assert.equal((await paymentOf(unsure.json.orderId)).metadata.capture_attempt, undefined);
+  // ...and a refusal sent after PayPal did capture confirms the booking.
+  const taken = await env.api(`/api/bookings/${bookingId}/paypal-order`, { token: guest.token, body: {} });
+  paypal.nextCapture({ error: { status: 422, issue: "UNPROCESSABLE_ENTITY", kind: "rejected" }, afterEffect: true });
+  const confirmed = await capture(taken.json.orderId);
+  assert.equal(confirmed.status, 200, confirmed.text);
+  assert.equal(confirmed.json.outcome, "confirmed");
+  assert.equal((await paymentOf(taken.json.orderId)).status, "succeeded");
   server.setPaymentAdapter(null);
 });
 
@@ -216,6 +245,15 @@ const limitedAfter = async (rule, send, isRefused = (res) => res.status === 429)
   assert.ok(!isRefused(await send(env.newClientAddress())), "another address");
   const counted = await env.pool.query("SELECT COUNT(*)::int AS n FROM rate_limit_events WHERE bucket = $1 AND subject = $2", [rule.bucket, address]);
   assert.equal(counted.rows[0].n, rule.limit, "counted in the database");
+  // The server remembers the refusal (#98): the next request from the address
+  // is refused without asking the database, which here no longer has its count.
+  await env.pool.query("DELETE FROM rate_limit_events WHERE bucket = $1 AND subject = $2", [rule.bucket, address]);
+  const again = await send(address);
+  assert.ok(isRefused(again), `refused from memory: ${again.status}`);
+  // Retry-After is still the wait the database named, not the memory's minute.
+  const retryAfter = Number(again.headers.get("retry-after"));
+  assert.ok(retryAfter > 0 && retryAfter <= rule.windowMinutes * 60, `Retry-After ${retryAfter}`);
+  assert.ok(Math.abs(retryAfter - Number(refused.headers.get("retry-after"))) <= 2, `Retry-After ${retryAfter}`);
   return refused;
 };
 const from = (address, options = {}) => ({ ...options, headers: { ...(options.headers ?? {}), "X-Forwarded-For": address } });

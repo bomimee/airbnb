@@ -101,6 +101,19 @@ test("base price edited by the host is the price guests are charged", async () =
   assert.equal(res.json.priceBreakdown.nightlyTotal, 300);
 });
 
+test("room counts and pool type saved in the content reach the properties row; values that do not fit leave it (#63)", async () => {
+  const villaId = await env.seedVilla();
+  const save = (config) => env.api("/api/villa-configs", { method: "PUT", token: host.token, body: { configs: { [villaId]: config } } });
+  const rooms = async () =>
+    (await env.pool.query("SELECT bedrooms, baths::text AS baths, pool_type FROM properties WHERE villa_id = $1", [villaId])).rows[0];
+  assert.equal((await save({ name: "Villa", bedrooms: "4", baths: 3.5, poolType: "Private infinity pool" })).status, 200);
+  assert.deepEqual(await rooms(), { bedrooms: 4, baths: "3.5", pool_type: "Private infinity pool" });
+  assert.equal((await save({ name: "Villa", bedrooms: "4 + den", baths: "2", poolType: "Private infinity pool" })).status, 200);
+  assert.deepEqual(await rooms(), { bedrooms: 4, baths: "2.0", pool_type: "Private infinity pool" }, "the bedrooms copy keeps 4");
+  const config = (await env.pool.query("SELECT config FROM villa_configs WHERE villa_id = $1", [villaId])).rows[0].config;
+  assert.equal(config.bedrooms, "4 + den", "the content keeps what the host wrote");
+});
+
 test("invalid price rules are rejected", async () => {
   const villaId = await env.seedVilla();
   assert.equal((await addRule(villaId, "2033-01-10", "2033-01-05", 300)).status, 400); // end < start

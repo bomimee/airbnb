@@ -191,20 +191,6 @@ export default function AuthModal({ isOpen, onClose }) {
           onSubmit={handleSubmit}
           style={{ display: "flex", gap: "12px", flexDirection: "column" }}
         >
-          {mode === "register" && (
-            <label style={{ fontSize: "13px", color: "var(--gray-700)" }}>
-              Name
-              <input
-                type="text"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                className="input"
-                placeholder="Your name"
-                style={{ marginTop: "8px" }}
-                required
-              />
-            </label>
-          )}
           <div
             style={{
               display: "grid",
@@ -212,6 +198,28 @@ export default function AuthModal({ isOpen, onClose }) {
               gap: "12px",
             }}
           >
+            {mode === "register" && (
+              <label
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "80px 1fr",
+                  alignItems: "center",
+                  fontSize: "13px",
+                  color: "var(--gray-700)",
+                }}
+              >
+                <span>Name</span>
+                <input
+                  type="text"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  className="form-control"
+                  placeholder="Your name"
+                  autoComplete="name"
+                  required
+                />
+              </label>
+            )}
             <label
               style={{
                 display: "grid",
@@ -226,11 +234,8 @@ export default function AuthModal({ isOpen, onClose }) {
                 type="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                className="input"
+                className="form-control"
                 placeholder="you@example.com"
-                style={{
-                  padding: "12px",
-                }}
                 required
               />
             </label>
@@ -249,13 +254,10 @@ export default function AuthModal({ isOpen, onClose }) {
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                className="input"
+                className="form-control"
                 placeholder={mode === "register" ? "At least 8 characters" : "Password"}
                 autoComplete={mode === "register" ? "new-password" : "current-password"}
                 minLength={mode === "register" ? 8 : undefined}
-                style={{
-                  padding: "12px",
-                }}
                 required
               />
             </label>

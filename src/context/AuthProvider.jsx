@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AuthContext } from "./contexts";
-import { apiFetch, errorOf, readStoredToken, storeToken } from "../api/client";
+import { TOKEN_KEY, apiFetch, errorOf, readStoredToken, storeToken } from "../api/client";
 import { GOOGLE_RESULT_MESSAGE, googleSignInMessage, takeGoogleVerifier } from "../utils/googleSignIn";
 
 // Who is signed in (PLAN P4-1, from AppContext). `authStatus` is "checking"
@@ -24,6 +24,17 @@ export const AuthProvider = ({ children }) => {
 
   const logout = useCallback(() => applyToken(null), [applyToken]);
 
+  // This tab takes the token another tab stored (or removed), without
+  // storing it again.
+  const followStoredToken = useCallback(() => {
+    const token = readStoredToken();
+    if (token === tokenRef.current) return false;
+    tokenRef.current = token;
+    setAuthToken(token);
+    setCurrentUser(null);
+    return true;
+  }, []);
+
   // The signed-in user again from the server, e.g. once they have confirmed
   // their email address (PLAN P4-7). Kept only if still signed in as them.
   // Resolves once it is in.
@@ -34,19 +45,28 @@ export const AuthProvider = ({ children }) => {
     if (res.ok && tokenRef.current === token) setCurrentUser(res.data.user);
   }, []);
 
-  // The stored token's user, or signed out when the server refuses it.
+  // The stored token's user, or signed out when the server refuses the token
+  // (401). With no answer (offline, the server busy) the token is kept and
+  // asked about again shortly: signing out here would sign out every tab.
+  const [checkRound, setCheckRound] = useState(0);
   useEffect(() => {
     if (!authToken) return undefined;
     let current = true;
+    let again = null;
     apiFetch("/api/auth/me", { token: authToken }).then((res) => {
       if (!current || tokenRef.current !== authToken) return;
       if (res.ok) setCurrentUser(res.data.user);
-      else applyToken(null);
+      else if (res.status === 401) {
+        // Another tab may have stored a newer token meanwhile: follow it.
+        if (readStoredToken() === authToken) applyToken(null);
+        else followStoredToken();
+      } else again = setTimeout(() => setCheckRound((round) => round + 1), 5000);
     });
     return () => {
       current = false;
+      clearTimeout(again);
     };
-  }, [authToken, applyToken]);
+  }, [authToken, applyToken, followStoredToken, checkRound]);
 
   // Signing in with Google (PLAN P5-1): the sign-in ends with a one-time code,
   // traded here with this browser's secret for the token. Resolves to
@@ -85,6 +105,21 @@ export const AuthProvider = ({ children }) => {
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
   }, [finishGoogleSignIn]);
+
+  // Signing in or out in another tab of this site changes the stored token
+  // (#96): this tab follows. A Google popup that could not reach this tab
+  // (no window.opener) signs in itself, and this is how this tab learns of it.
+  // The `storage` event fires only in the other tabs, never the one that
+  // stored the token.
+  useEffect(() => {
+    const onStorage = (event) => {
+      if (event.storageArea !== window.localStorage) return;
+      if (event.key !== TOKEN_KEY && event.key !== null) return;
+      if (followStoredToken() && tokenRef.current) setGoogleError(null);
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [followStoredToken]);
 
   const signIn = useCallback(
     async (path, body, failure) => {

@@ -20,21 +20,6 @@ export const mergeVillaConfigs = (stored, defaults = {}) => {
 // by its place in the villa list (VillasProvider's villaIds).
 export const fallbackHueOf = (villaIds, villaId) => 140 + 60 * Math.max(0, villaIds.indexOf(villaId));
 
-export const getVillaImage = (villaConfig, fallbackHue = 140) => {
-  if (villaConfig?.image) return villaConfig.image;
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600" viewBox="0 0 800 600">
-    <defs>
-      <linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%">
-        <stop offset="0%" style="stop-color:hsl(${fallbackHue},35%,25%)"/>
-        <stop offset="100%" style="stop-color:hsl(${fallbackHue + 40},45%,45%)"/>
-      </linearGradient>
-    </defs>
-    <rect width="800" height="600" fill="url(#g)"/>
-    <text x="400" y="300" text-anchor="middle" fill="rgba(255,255,255,0.6)" font-family="Georgia,serif" font-size="28">${villaConfig?.name || "Villa"}</text>
-  </svg>`;
-  return `data:image/svg+xml,${encodeURIComponent(svg)}`;
-};
-
 const CLOUDINARY_UPLOAD = /^(https:\/\/res\.cloudinary\.com\/[A-Za-z0-9_-]+\/image\/upload\/)(v\d+\/.+)$/;
 
 // Widths (in image pixels) the screens ask for: a full-width picture, a card
@@ -81,20 +66,6 @@ export const getSpaceSectionsFromPhotos = (sections) => {
     sectionKey: section.section_key,
     label: section.section_name,
     photos: (section.photos || []).map((p) => photoSrc(p.image_url, PHOTO_WIDTH.card)),
-  }));
-};
-
-export const getGalleryImages = (villaConfig, fallbackHue = 140) => {
-  const main = getVillaImage(villaConfig, fallbackHue);
-  const gallery = villaConfig?.gallery?.length ? villaConfig.gallery : [main];
-  return gallery;
-};
-
-export const getSpaceSections = (villaConfig) => {
-  const sections = villaConfig?.spaceSections || [];
-  return sections.filter(Boolean).map((section) => ({
-    ...section,
-    photos: Array.isArray(section.photos) ? section.photos : [],
   }));
 };
 

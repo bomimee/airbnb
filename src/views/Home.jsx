@@ -164,7 +164,9 @@ export default function Home() {
           position: "relative",
           height: "85vh",
           width: "100%",
-          backgroundImage: `linear-gradient(rgba(19, 46, 39, 0.45), rgba(19, 46, 39, 0.75)), url(${heroImg})`,
+          // Quoted: the placeholder (an SVG data URL) has parentheses, which end
+          // an unquoted url() and drop the whole declaration (#101).
+          backgroundImage: `linear-gradient(rgba(19, 46, 39, 0.45), rgba(19, 46, 39, 0.75)), url("${heroImg}")`,
           backgroundSize: "cover",
           backgroundPosition: "center",
           display: "flex",

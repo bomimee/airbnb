@@ -27,11 +27,13 @@ let guest;
 let villaId;
 let cloud;
 let storage;
+let deletions;
 
 before(async () => {
   env = await startTestEnv();
   server = await import("../server.js");
   db = await import("../db.js");
+  deletions = await import("../lib/photoStorage/deletions.js");
   host = await env.createUser({ role: "host" });
   guest = await env.createUser();
   villaId = await env.seedVilla({ price: 100 });
@@ -58,6 +60,16 @@ const uploaded = async (file = jpeg) => {
 };
 const addPhoto = (body, villa = villaId) => asHost(`/api/properties/${villa}/photos`, { body });
 const propertyIdOf = async (villa) => Number((await env.pool.query("SELECT id FROM properties WHERE villa_id = $1", [villa])).rows[0].id);
+// The queued removal of a stored photo (030, #109), and moving its last try back.
+const queued = async (storageKey) =>
+  (await env.pool.query("SELECT attempts, last_error FROM photo_deletions WHERE storage_key = $1", [storageKey])).rows;
+const sinceLastTry = (storageKey, minutes) =>
+  env.pool.query(
+    `UPDATE photo_deletions SET created_at = NOW() - make_interval(mins => $2),
+            last_tried_at = CASE WHEN last_tried_at IS NULL THEN NULL ELSE NOW() - make_interval(mins => $2) END
+      WHERE storage_key = $1`,
+    [storageKey, minutes],
+  );
 const withoutStorage = async (fn) => {
   server.setPhotoStorage(null);
   try {
@@ -198,6 +210,7 @@ test("a removed photo is removed from Cloudinary too; a failure there leaves the
   await server.mailSettled();
   assert.ok(cloud.destroyed.includes(added.storage_key));
   assert.ok(!cloud.photos.has(added.storage_key));
+  assert.deepEqual(await queued(added.storage_key), [], "nothing left to retry");
 
   // A section photo too.
   const section = (await asHost(`/api/properties/${villaId}/sections`, { body: { section_key: "pool", section_name: "Pool" } })).json;
@@ -229,8 +242,15 @@ test("a removed photo is removed from Cloudinary too; a failure there leaves the
   } finally {
     console.error = original;
   }
-  assert.ok(logged.some((line) => line.includes("removing a photo from the photo storage")), logged.join("\n"));
+  assert.ok(logged.some((line) => line.includes(`${kept.storage_key} could not be removed from the photo storage`)), logged.join("\n"));
   assert.ok(!(await env.api(`/api/properties/${villaId}/photos`)).json.some((photo) => photo.id === kept.id));
+  // ...and it is tried again (#109): not at once, then by the hourly job.
+  assert.equal((await queued(kept.storage_key))[0]?.attempts, 1);
+  assert.deepEqual(await deletions.runPhotoDeletions({ photoStorage: storage }), { removed: 0, failed: 0 }, "not before an hour");
+  await sinceLastTry(kept.storage_key, 61);
+  assert.deepEqual(await deletions.runPhotoDeletions({ photoStorage: storage }), { removed: 1, failed: 0 });
+  assert.ok(cloud.destroyed.includes(kept.storage_key));
+  assert.deepEqual(await queued(kept.storage_key), []);
 
   // A photo of another folder (a local copy of the site's database, used with
   // dev:local --cloudinary) is never removed from Cloudinary.
@@ -252,6 +272,47 @@ test("a removed photo is removed from Cloudinary too; a failure there leaves the
   assert.equal(cloud.destroyed.length, destroyedNow);
   assert.ok(logged.some((line) => line.includes("not a photo of the folder sentilow-test")), logged.join("\n"));
   await assert.rejects(storage.destroy("sentilow-test/../x"), PhotoStorageError);
+  // Its removal stays queued with the reason, and stops after a day of tries.
+  const [foreign] = await queued("sentilow/0123456789abcdef01234567");
+  assert.match(foreign.last_error, /not a photo of the folder sentilow-test/);
+  await env.pool.query("UPDATE photo_deletions SET attempts = $2 WHERE storage_key = $1", [
+    "sentilow/0123456789abcdef01234567",
+    deletions.PHOTO_DELETION_MAX_ATTEMPTS,
+  ]);
+  await sinceLastTry("sentilow/0123456789abcdef01234567", 61);
+  assert.deepEqual(await deletions.runPhotoDeletions({ photoStorage: storage }), { removed: 0, failed: 0 });
+});
+
+test("a photo removed while the photo storage is off is removed from Cloudinary once it is on; an id used again is kept (#109)", async () => {
+  const added = (await addPhoto({ upload: await uploaded() })).json;
+  await withoutStorage(async () => {
+    assert.equal((await asHost(`/api/properties/${villaId}/photos/${added.id}`, { method: "DELETE" })).status, 200);
+    await server.mailSettled();
+    await sinceLastTry(added.storage_key, 61);
+    assert.deepEqual(await deletions.runPhotoDeletions({ photoStorage: null }), { skipped: "photo storage off" });
+  });
+  assert.ok(!cloud.destroyed.includes(added.storage_key), "not removed while off");
+  assert.equal((await queued(added.storage_key))[0]?.attempts, 0);
+  assert.deepEqual(await deletions.runPhotoDeletions({ photoStorage: storage }), { removed: 1, failed: 0 });
+  assert.ok(cloud.destroyed.includes(added.storage_key));
+
+  // Removing a whole villa queues its photos too (the trigger sees every deleted row).
+  const otherVilla = await env.seedVilla({ price: 100 });
+  const photo = (await asHost(`/api/properties/${otherVilla}/photos`, { body: { upload: await uploaded() } })).json;
+  await env.pool.query("DELETE FROM properties WHERE villa_id = $1", [otherVilla]);
+  assert.equal((await queued(photo.storage_key)).length, 1);
+
+  // A queued id that a photo uses again is not removed from Cloudinary.
+  await env.pool.query("INSERT INTO property_photos (property_id, image_url, storage_key) VALUES ($1, $2, $3)", [
+    await propertyIdOf(villaId),
+    `https://res.cloudinary.com/fake-cloud/image/upload/v1/${photo.storage_key}.jpg`,
+    photo.storage_key,
+  ]);
+  await sinceLastTry(photo.storage_key, 61);
+  const destroyedBefore = cloud.destroyed.length;
+  assert.equal(await deletions.removeStoredPhoto(storage, photo.storage_key), true);
+  assert.equal(cloud.destroyed.length, destroyedBefore);
+  assert.deepEqual(await queued(photo.storage_key), []);
 });
 
 test("a body over 1 MB is refused on the photo routes", async () => {

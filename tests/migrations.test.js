@@ -126,6 +126,7 @@ const APP_TABLES = [
   "message_templates",
   "password_resets",
   "payments",
+  "photo_deletions",
   "price_seasons",
   "properties",
   "property_photos",
@@ -1718,6 +1719,39 @@ test("029: photos get a storage id, empty for those stored before, one row per s
   });
 });
 
+test("030: removing a stored photo queues its removal from the storage, once; other rows are not queued; no value changes", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("029"), ...quiet });
+    const propertyId = (
+      await pool.query(`INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('sunrise', 'Sunrise', 180, 4) RETURNING id`)
+    ).rows[0].id;
+    const photo = (key) =>
+      pool.query(`INSERT INTO property_photos (property_id, image_url, storage_key) VALUES ($1, 'https://res.cloudinary.com/c/image/upload/v1/p.jpg', $2) RETURNING id`, [
+        propertyId,
+        key,
+      ]);
+    await photo("sentilow/0123456789abcdef01234567");
+    await photo(null);
+    const before = await snapshot(pool);
+
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("030"), ...quiet })).applied, ["030_photo_deletions.sql"]);
+    const after = await snapshot(pool);
+    for (const table of Object.keys(before)) {
+      assert.deepEqual(sameColumnsAs(after[table], before[table]), before[table], `${table}: no earlier value changes`);
+    }
+    const queue = async () => (await pool.query("SELECT storage_key, attempts FROM photo_deletions ORDER BY id")).rows;
+    assert.deepEqual(await queue(), [], "existing photos are not queued");
+
+    await pool.query("DELETE FROM property_photos WHERE storage_key IS NULL");
+    assert.deepEqual(await queue(), [], "a photo without a storage id is not queued");
+    await pool.query("DELETE FROM property_photos WHERE storage_key = 'sentilow/0123456789abcdef01234567'");
+    await photo("sentilow/0123456789abcdef01234567");
+    await pool.query("DELETE FROM properties WHERE id = $1", [propertyId]);
+    assert.deepEqual(await queue(), [{ storage_key: "sentilow/0123456789abcdef01234567", attempts: 0 }], "once, also when a villa goes");
+    await assert.rejects(pool.query(`INSERT INTO photo_deletions (storage_key) VALUES ('../x')`), (error) => error.code === "23514");
+  });
+});
+
 test("028 stops, changing nothing, when two accounts differ only in letter case (#90)", async () => {
   await withDatabase(async (pool) => {
     await runMigrations(pool, { dir: await migrationsUpTo("027"), ...quiet });
@@ -1764,6 +1798,7 @@ const PINNED_CHECKSUMS = {
   "027_google_sign_in_codes.sql": "23aca09c3a3b3f5650ef2fa54c149a6f8d7dd45f7929fdc02adb67c2b3c64519",
   "028_account_management.sql": "146b425d4e3ef2beacd523ea2def55ece02378de993b67dce2cbe0a355bfedd8",
   "029_photo_storage.sql": "b83bdc0378e18b04e0378c58eb7602cd06f7c66e5c814c797d09674a2010c1bb",
+  "030_photo_deletions.sql": "0988a7b82879e8b03097fab96334863f9bf38c6045a1840b4fdcb40bcd77fb97",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {

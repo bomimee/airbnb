@@ -1,5 +1,5 @@
 // Single gate for "is this task done?":  npm run verify
-//   1. lint ratchet (no new ESLint errors)
+//   1. lint (ESLint, no errors: eslint .)
 //   2. production build of the frontend
 //   3. API tests against an embedded PostgreSQL (never the .env database)
 // Also reports `todo` tests that now pass, so the flag gets removed.
@@ -11,7 +11,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 const TAP_LOG = ".test-tools/last-test-run.tap";
 
 const steps = [
-  ["lint (ratchet)", ["scripts/harness/lint-ratchet.mjs"]],
+  ["lint", ["node_modules/eslint/bin/eslint.js", "."]],
   ["build", ["node_modules/vite/bin/vite.js", "build", "--logLevel", "warn"]],
 ];
 for (const [name, args] of steps) {

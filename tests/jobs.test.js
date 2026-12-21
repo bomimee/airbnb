@@ -359,3 +359,44 @@ test("the schedule runs one of each job at a time, keeps going after a failure, 
     console.log = log;
   }
 });
+
+test("spent link cleanup: sign-in codes and emailed links are deleted a week after they stop working, once (#96, #105)", async () => {
+  const user = await env.createUser();
+  let next = 0;
+  const hex = () => (next += 1).toString(16).padStart(64, "0");
+  // A row that was made `madeDaysAgo` and stops working `endsDaysAgo` (negative: still works).
+  const add = async (table, madeDaysAgo, endsDaysAgo, used = false) => {
+    const created = `NOW() - make_interval(days => ${madeDaysAgo})`;
+    const expires = `NOW() - make_interval(days => ${endsDaysAgo})`;
+    const usedAt = used ? created : "NULL";
+    const sql =
+      table === "google_sign_in_codes"
+        ? `INSERT INTO google_sign_in_codes (user_id, code_hash, challenge, created_at, expires_at, used_at)
+           VALUES ($1, $2, $3, ${created}, ${expires}, ${usedAt}) RETURNING id`
+        : `INSERT INTO ${table} (user_id, email, token_hash, created_at, expires_at, used_at)
+           VALUES ($1, $3, $2, ${created}, ${expires}, ${usedAt}) RETURNING id`;
+    const params = table === "google_sign_in_codes" ? [user.id, hex(), hex()] : [user.id, hex(), user.email];
+    return (await row(sql, params))[0].id;
+  };
+  const tables = ["google_sign_in_codes", "email_verifications", "password_resets"];
+  const kept = [];
+  const gone = [];
+  for (const table of tables) {
+    gone.push([table, await add(table, 9, 8)]);
+    gone.push([table, await add(table, 30, 29, true)]);
+    kept.push([table, await add(table, 7, 6)]);
+    kept.push([table, await add(table, 1, -1)]);
+    kept.push([table, await add(table, 1, -1, true)]);
+  }
+
+  const [first, second] = await Promise.all([jobs.runSpentLinkCleanup(), jobs.runSpentLinkCleanup()]);
+  const total = (counts) => counts.googleCodes + counts.emailLinks + counts.passwordLinks;
+  assert.equal(total(first) + total(second), 6, "each spent row deleted once");
+  const third = await jobs.runSpentLinkCleanup();
+  assert.deepEqual(third, { googleCodes: 0, emailLinks: 0, passwordLinks: 0 });
+  for (const [table, id] of gone) assert.equal((await row(`SELECT id FROM ${table} WHERE id = $1`, [id])).length, 0, `${table} ${id} deleted`);
+  for (const [table, id] of kept) assert.equal((await row(`SELECT id FROM ${table} WHERE id = $1`, [id])).length, 1, `${table} ${id} kept`);
+
+  const entry = jobs.JOB_SCHEDULE.find((job) => job.name === "spent-link-cleanup");
+  assert.equal(entry?.everyMinutes, 24 * 60, "runs once a day");
+});

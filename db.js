@@ -11,7 +11,14 @@ import {
   nextHoldTerms,
   REHOLD_WINDOW_MINUTES,
 } from "./lib/holds.js";
-import { VILLA_CONFIG_PHOTO_KEYS, VILLA_CONTENT_KEYS, checkInput, villaCapacitySchema, villaPriceSchema } from "./lib/validation.js";
+import {
+  VILLA_CONFIG_PHOTO_KEYS,
+  VILLA_CONTENT_KEYS,
+  checkInput,
+  propertyRoomsOf,
+  villaCapacitySchema,
+  villaPriceSchema,
+} from "./lib/validation.js";
 import { PAYPAL_ACTOR, STATUS_REASONS, SYSTEM_ACTOR } from "./lib/bookingStatus.js";
 import { newBookingNumber } from "./lib/bookingNumber.js";
 
@@ -109,6 +116,17 @@ export const upsertVillaConfigs = async (configs) => {
          ON CONFLICT (villa_id)
          DO UPDATE SET config = EXCLUDED.config, updated_at = NOW()`,
         [villaId, config],
+      );
+      // The properties row's copy of the room counts and pool type follows the
+      // content (#63); before, it kept what the first boot copied.
+      const rooms = propertyRoomsOf(config);
+      await client.query(
+        `UPDATE properties
+            SET bedrooms = COALESCE($2, bedrooms), baths = COALESCE($3, baths), pool_type = COALESCE($4, pool_type), updated_at = NOW()
+          WHERE villa_id = $1
+            AND (bedrooms IS DISTINCT FROM COALESCE($2, bedrooms) OR baths IS DISTINCT FROM COALESCE($3, baths)
+                 OR pool_type IS DISTINCT FROM COALESCE($4, pool_type))`,
+        [villaId, rooms.bedrooms, rooms.baths, rooms.poolType],
       );
     }
     await client.query("COMMIT");
@@ -364,6 +382,29 @@ export const confirmEmailOf = async (userId, email) => {
     "UPDATE users SET email_verified_at = COALESCE(email_verified_at, NOW()) WHERE id = $1 AND email = $2",
     [userId, email],
   );
+};
+
+// ───────────── Spent account links (PLAN P6-1, #96, #105) ─────────────
+
+// Deletes Google sign-in codes, address confirmation links and password reset
+// links that stopped working more than `keepDays` ago. A row past its
+// expires_at never works again, used or not, so deleting it changes no
+// answer; the counts that limit how many links go out are kept elsewhere
+// (rate_limit_events). The counts of rows deleted from each table.
+export const deleteSpentAccountLinks = async ({ keepDays }) => {
+  const counts = {};
+  for (const [name, table] of [
+    ["googleCodes", "google_sign_in_codes"],
+    ["emailLinks", "email_verifications"],
+    ["passwordLinks", "password_resets"],
+  ]) {
+    const result = await pool.query(
+      `DELETE FROM ${table} WHERE expires_at < NOW() - make_interval(days => $1)`,
+      [keepDays],
+    );
+    counts[name] = result.rowCount;
+  }
+  return counts;
 };
 
 // ───────────── Rate limits (PLAN P1-8; P5-2 builds on this) ─────────────
@@ -2420,34 +2461,6 @@ export const updatePropertyPricing = async (villaId, fields, { today } = {}) => 
   }
 };
 
-export const upsertProperty = async ({
-  villaId,
-  title,
-  tagline,
-  description,
-  shortDescription,
-  location,
-  pricePerNight,
-  capacity,
-  bedrooms,
-  baths,
-  poolType,
-  amenities,
-}) => {
-  const result = await pool.query(
-    `INSERT INTO properties (villa_id, title, tagline, description, short_description, location, price_per_night, capacity, bedrooms, baths, pool_type, amenities)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-     ON CONFLICT (villa_id)
-     DO UPDATE SET title=EXCLUDED.title, tagline=EXCLUDED.tagline, description=EXCLUDED.description,
-       short_description=EXCLUDED.short_description, location=EXCLUDED.location, price_per_night=EXCLUDED.price_per_night,
-       capacity=EXCLUDED.capacity, bedrooms=EXCLUDED.bedrooms, baths=EXCLUDED.baths,
-       pool_type=EXCLUDED.pool_type, amenities=EXCLUDED.amenities, updated_at=NOW()
-     RETURNING *`,
-    [villaId, title, tagline || "", description || "", shortDescription || "", location || "", pricePerNight || 0, capacity || 2, bedrooms || 1, baths || 1.0, poolType || "", JSON.stringify(amenities || [])],
-  );
-  return result.rows[0];
-};
-
 export const getPropertyPhotos = async (villaId) => {
   const result = await pool.query(
     `SELECT pp.id, pp.image_url, pp.is_cover, pp.section_id, pp.sort_order, pp.created_at
@@ -2630,6 +2643,45 @@ export const deleteSectionPhoto = async (propertyId, sectionId, photoId) => {
   );
   return result.rows[0] || null;
 };
+
+// ───────────── Removing photos from the photo storage (PLAN P6-1, #109) ─────────────
+// A trigger (030) queues the storage id of every deleted photo row in
+// photo_deletions; lib/photoStorage/deletions.js removes them from the storage.
+
+// Queued removals to try now: not tried (or made) in the last `retryAfterMinutes`,
+// fewer than `maxAttempts` tries, and no photo uses the id again. Oldest first.
+export const photoDeletionsDue = async ({ retryAfterMinutes, maxAttempts, limit }) =>
+  (
+    await pool.query(
+      `SELECT d.storage_key, d.attempts
+         FROM photo_deletions d
+        WHERE d.attempts < $2
+          AND COALESCE(d.last_tried_at, d.created_at) < NOW() - make_interval(mins => $1)
+          AND NOT EXISTS (SELECT 1 FROM property_photos p WHERE p.storage_key = d.storage_key)
+        ORDER BY d.id
+        LIMIT $3`,
+      [retryAfterMinutes, maxAttempts, limit],
+    )
+  ).rows;
+
+// Whether a photo row uses the storage id (again): then it is not removed.
+export const storageKeyInUse = async (storageKey) =>
+  (await pool.query("SELECT 1 FROM property_photos WHERE storage_key = $1", [storageKey])).rowCount > 0;
+
+// The storage no longer has the photo: its queued removal is done.
+export const finishPhotoDeletion = async (storageKey) => {
+  await pool.query("DELETE FROM photo_deletions WHERE storage_key = $1", [storageKey]);
+};
+
+// A try that failed, and why: the attempts it has had now.
+export const notePhotoDeletionFailed = async (storageKey, reason) =>
+  (
+    await pool.query(
+      `UPDATE photo_deletions SET attempts = attempts + 1, last_tried_at = NOW(), last_error = $2
+        WHERE storage_key = $1 RETURNING attempts`,
+      [storageKey, String(reason).slice(0, 500)],
+    )
+  ).rows[0]?.attempts ?? null;
 
 // ───────────── Moving photos to the photo storage (PLAN P5-4) ─────────────
 // scripts/move-photos-to-storage.mjs (lib/photoMove.js).

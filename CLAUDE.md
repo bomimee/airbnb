@@ -3,7 +3,7 @@
 발리에서 실제 운영 중인 빌라의 직접 예약 사이트. 게스트의 돈과 숙박 일정이 걸려 있으므로 **중복 예약 0건, 청구·환불 금액 정확**이 다른 모든 것보다 우선한다.
 
 - 프론트: React 19 + Vite ([src/](src/)), 상태는 [src/context/AppContext.jsx](src/context/AppContext.jsx)
-- API: Express 단일 파일 [server.js](server.js), 쿼리는 [db.js](db.js), PostgreSQL(Neon). 결제는 **PayPal을 먼저 붙이고(PLAN P3-3) Xendit을 나중에 추가**한다(P3-5). Stripe는 쓰지 않기로 해 코드를 제거했다(P0-5). P3-3(2026-12-11)부터 PayPal 결제로 예약이 확정되고, P3-2(2026-12-18)부터 결제된 예약을 취소하면 PayPal로 환불한다
+- API: Express. [server.js](server.js)가 앱을 조립하고 엔드포인트는 [routes/](routes/), 여러 라우터가 쓰는 처리(인증, 입력·요청 수 제한, 결제사 등 외부 서비스 핸들)는 [services/](services/)에 있다(P6-1). 쿼리는 [db.js](db.js), PostgreSQL(Neon). 결제는 **PayPal을 먼저 붙이고(PLAN P3-3) Xendit을 나중에 추가**한다(P3-5). Stripe는 쓰지 않기로 해 코드를 제거했다(P0-5). P3-3(2026-12-11)부터 PayPal 결제로 예약이 확정되고, P3-2(2026-12-18)부터 결제된 예약을 취소하면 PayPal로 환불한다
 - 작업 목록과 현재 결함: **[docs/PLAN.md](docs/PLAN.md)** ← 먼저 읽는다
 
 ## 작업 루프
@@ -22,7 +22,7 @@
 
 | 명령 | 용도 |
 |---|---|
-| `npm run verify` | **완료 판정.** lint 래칫 → 빌드 → API 테스트. 이게 통과해야 작업이 끝난 것 |
+| `npm run verify` | **완료 판정.** ESLint(오류 0) → 빌드 → API 테스트. 이게 통과해야 작업이 끝난 것 |
 | `npm test` | 테스트만. 일부만: `npm test -- --test-name-pattern="refund"` |
 | `npm run dev:local` | 로컬 임베디드 DB로 API 서버 실행(4000). 계정 `host@local.test` / `guest@local.test`, 비밀번호 `localdev123` |
 | `npm run dev:local:paypal` | 위와 같지만 `.env`의 PayPal **sandbox** 키를 싣는다(수동 결제 확인용). 기본 `dev:local`은 결제 키를 모두 비운다. `PAYPAL_ENV`가 sandbox가 아니면 시작하지 않는다 |
@@ -33,7 +33,7 @@
 | `npm run create-host -- --email ... --name "..."` | `.env`의 DB에 호스트 계정을 만든다(비밀번호는 실행 중에 가려서 입력, 12자 이상). 주소를 확인한 기존 계정은 `--promote`로 호스트로 바꾸고 새 비밀번호를 정한다(PLAN P5-3). **소유자가 실행한다.** 에이전트는 `.env`의 DB에 접속하지 않으므로 실행하지 않는다(테스트는 [lib/hostAccounts.js](lib/hostAccounts.js)를 임시 DB로 검사한다) |
 | `npm run move-photos` | `.env`의 DB에 data URL로 남은 빌라 사진을 Cloudinary로 옮긴다(PLAN P5-4). 기본은 세기만 하고, `-- --apply`로 옮긴다. **소유자가 DB 백업 뒤 실행한다.** 에이전트는 실행하지 않는다(테스트는 [lib/photoMove.js](lib/photoMove.js)를 임시 DB와 가짜 Cloudinary로 검사한다) |
 
-테스트는 [tests/helpers/testEnv.js](tests/helpers/testEnv.js)가 파일마다 임시 PostgreSQL을 띄우고 마이그레이션을 적용한 뒤 실제 Express 앱을 붙인다. 결제사 호출은 꺼져 있다. 시간대는 발리(`Asia/Makassar`)로 고정된다. `db.js`를 쓰는 모듈(`server.js`, `db.js`, `lib/jobs.js`, `lib/channelSync.js`, `lib/payments/checkout.js`)은 테스트 파일 맨 위에서 import하지 않고 `startTestEnv()` 뒤에 `await import()`로 불러온다. 먼저 불러오면 `.env`의 DB로 연결이 만들어지므로 `db.js`가 시작을 거부한다(PLAN #79).
+테스트는 [tests/helpers/testEnv.js](tests/helpers/testEnv.js)가 파일마다 임시 PostgreSQL을 띄우고 마이그레이션을 적용한 뒤 실제 Express 앱을 붙인다. 결제사 호출은 꺼져 있다. 시간대는 발리(`Asia/Makassar`)로 고정된다. `db.js`를 쓰는 모듈(`server.js`, `db.js`, `routes/`·`services/`의 파일, `lib/jobs.js`, `lib/channelSync.js`, `lib/emailOutbox.js`, `lib/payments/checkout.js`, `lib/photoStorage/deletions.js`)은 테스트 파일 맨 위에서 import하지 않고 `startTestEnv()` 뒤에 `await import()`로 불러온다. 먼저 불러오면 `.env`의 DB로 연결이 만들어지므로 `db.js`가 시작을 거부한다(PLAN #79).
 
 ## 절대 규칙
 
