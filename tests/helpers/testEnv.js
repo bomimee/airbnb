@@ -21,6 +21,7 @@ import { addDays, todayInVillaTz } from "../../lib/dates.js";
 import { PAYMENT_KEY_NAMES } from "../../lib/payments/config.js";
 import { PRICE_ADVISOR_KEY_NAMES } from "../../lib/priceAdvisor/claude.js";
 import { MAIL_KEY_NAMES } from "../../lib/mailer/config.js";
+import { PHOTO_STORAGE_KEY_NAMES } from "../../lib/photoStorage/config.js";
 
 const getFreePort = () =>
   new Promise((resolve, reject) => {
@@ -66,9 +67,9 @@ export const startTestEnv = async ({ env: settings = {} } = {}) => {
   // own X-Forwarded-For address, so the per-address sign-up limit (P1-8)
   // applies per user, as for real guests.
   process.env.TRUST_PROXY = "loopback";
-  // Payment providers, Claude and email stay off: tests never call the network
+  // Payment providers, Claude, email and photo storage stay off: tests never call the network
   // (fake adapters only).
-  for (const key of [...PAYMENT_KEY_NAMES, ...PRICE_ADVISOR_KEY_NAMES, ...MAIL_KEY_NAMES]) {
+  for (const key of [...PAYMENT_KEY_NAMES, ...PRICE_ADVISOR_KEY_NAMES, ...MAIL_KEY_NAMES, ...PHOTO_STORAGE_KEY_NAMES]) {
     process.env[key] = "";
   }
   Object.assign(process.env, settings);

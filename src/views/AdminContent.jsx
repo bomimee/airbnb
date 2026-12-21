@@ -6,7 +6,7 @@ import CompetitorListings from "../components/CompetitorListings";
 import EmailTexts from "../components/EmailTexts";
 import SavedReplies from "../components/SavedReplies";
 import HostPriceCalendar from "../components/HostPriceCalendar";
-import { fallbackHueOf } from "../utils/villaHelpers";
+import { PHOTO_WIDTH, fallbackHueOf, photoSrc } from "../utils/villaHelpers";
 import {
   Save,
   Upload,
@@ -52,9 +52,8 @@ export default function AdminContent() {
     propertyPhotos,
     propertySections,
     fetchPropertyPhotos,
-    addPropertyPhoto,
+    uploadVillaPhoto,
     removePropertyPhoto,
-    addSectionPhoto,
     removeSectionPhoto,
     createPropertySection,
     removePropertySection,
@@ -103,7 +102,7 @@ export default function AdminContent() {
   const photos = propertyPhotos[activeVilla] || [];
   const coverPhoto = photos.find((p) => p.is_cover && !p.section_id) || null;
   const galleryPhotos = photos.filter((p) => !p.is_cover && !p.section_id);
-  const coverSrc = coverPhoto?.image_url || (() => {
+  const coverSrc = photoSrc(coverPhoto?.image_url, PHOTO_WIDTH.card) || (() => {
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600" viewBox="0 0 800 600"><defs><linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" style="stop-color:hsl(${fallbackHue},35%,25%)"/><stop offset="100%" style="stop-color:hsl(${fallbackHue + 40},45%,45%)"/></linearGradient></defs><rect width="800" height="600" fill="url(#g)"/><text x="400" y="300" text-anchor="middle" fill="rgba(255,255,255,0.6)" font-family="Georgia,serif" font-size="28">${config?.name || "Villa"}</text></svg>`;
     return `data:image/svg+xml,${encodeURIComponent(svg)}`;
   })();
@@ -177,76 +176,34 @@ export default function AdminContent() {
     }
   };
 
-  const readFileAsBase64 = (file) =>
-    new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result);
-      reader.onerror = reject;
-      reader.readAsDataURL(file);
-    });
-
-  const compressImage = async (file, maxWidth = 1920, quality = 0.8) => {
-    return new Promise((resolve) => {
-      const img = new window.Image();
-      const url = URL.createObjectURL(file);
-      img.onload = () => {
-        URL.revokeObjectURL(url);
-        let { width, height } = img;
-        if (width > maxWidth) {
-          height = Math.round((height * maxWidth) / width);
-          width = maxWidth;
-        }
-        const canvas = document.createElement("canvas");
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext("2d");
-        ctx.drawImage(img, 0, 0, width, height);
-        resolve(canvas.toDataURL("image/jpeg", quality));
-      };
-      img.onerror = () => {
-        URL.revokeObjectURL(url);
-        readFileAsBase64(file).then(resolve);
-      };
-      img.src = url;
-    });
-  };
-
-  const handleCoverUpload = async (e) => {
-    const files = Array.from(e.target.files || []);
+  // Uploads the chosen photos one by one to the photo storage (PLAN P5-4):
+  // the first as the cover when `coverFirst`, into a section with
+  // `sectionId`. Stops at the first failure and says why.
+  const uploadPhotos = async (e, { what, coverFirst = false, sectionId = null }) => {
+    const input = e.target;
+    const files = Array.from(input.files || []);
+    input.value = "";
     if (!files.length) return;
-
-    const [coverFile, ...extraFiles] = files;
-    setStatusMessage("대표 사진 업로드 중...");
-    const coverBase64 = await compressImage(coverFile);
-    await addPropertyPhoto(activeVilla, coverBase64, true);
-
-    if (extraFiles.length > 0) {
-      setStatusMessage(`갤러리 사진 ${extraFiles.length}장 업로드 중...`);
-      for (const file of extraFiles) {
-        const base64 = await compressImage(file);
-        await addPropertyPhoto(activeVilla, base64, false);
+    let added = 0;
+    for (const [index, file] of files.entries()) {
+      setStatusMessage(`${what} 업로드 중... (${index + 1}/${files.length})`);
+      const result = await uploadVillaPhoto(activeVilla, file, { isCover: coverFirst && index === 0, sectionId });
+      if (!result.ok) {
+        const reason =
+          result.code === "STORAGE_OFF"
+            ? "사진 저장소(Cloudinary)가 서버에 설정되지 않았습니다. CLOUDINARY_* 설정을 확인하세요."
+            : result.error;
+        showSaveError(`${file.name || "사진"} 업로드 실패${added ? ` (${added}장은 올라갔습니다)` : ""}: ${reason}`);
+        return;
       }
+      added += 1;
     }
-
-    await fetchPropertyPhotos(activeVilla);
-    setStatusMessage("");
-    e.target.value = "";
+    showSaved();
   };
 
-  const handleGalleryUpload = async (e) => {
-    const files = Array.from(e.target.files || []);
-    if (!files.length) return;
+  const handleCoverUpload = (e) => uploadPhotos(e, { what: "대표 사진", coverFirst: true });
 
-    setStatusMessage(`갤러리 사진 ${files.length}장 업로드 중...`);
-    for (const file of files) {
-      const base64 = await compressImage(file);
-      await addPropertyPhoto(activeVilla, base64, false);
-    }
-
-    await fetchPropertyPhotos(activeVilla);
-    setStatusMessage("");
-    e.target.value = "";
-  };
+  const handleGalleryUpload = (e) => uploadPhotos(e, { what: "갤러리 사진" });
 
   const moveGalleryPhoto = async (index, direction) => {
     const targetIndex = index + direction;
@@ -334,19 +291,7 @@ export default function AdminContent() {
     }
   };
 
-  const handleSpaceImageUpload = async (sectionId, e) => {
-    const files = Array.from(e.target.files || []);
-    if (!files.length) return;
-
-    setStatusMessage(`공간 사진 ${files.length}장 업로드 중...`);
-    for (const file of files) {
-      const base64 = await compressImage(file);
-      await addSectionPhoto(activeVilla, sectionId, base64);
-    }
-
-    setStatusMessage("");
-    e.target.value = "";
-  };
+  const handleSpaceImageUpload = (sectionId, e) => uploadPhotos(e, { what: "공간 사진", sectionId });
 
   const removeSpacePhoto = async (sectionId, photoId) => {
     await removeSectionPhoto(activeVilla, sectionId, photoId);
@@ -855,7 +800,7 @@ export default function AdminContent() {
                             }}
                           >
                             <img
-                              src={photo.image_url || photo}
+                              src={photoSrc(photo.image_url, PHOTO_WIDTH.thumbnail) || photo}
                               alt={`${section.section_name} ${photoIndex + 1}`}
                               style={{
                                 width: "100%",
@@ -1071,7 +1016,7 @@ export default function AdminContent() {
                       onClick={() => toggleGallerySelection(i)}
                     >
                       <img
-                        src={photo.image_url}
+                        src={photoSrc(photo.image_url, PHOTO_WIDTH.thumbnail)}
                         alt={`Gallery ${i + 1}`}
                         style={{
                           width: "100%",

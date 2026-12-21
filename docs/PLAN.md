@@ -208,7 +208,7 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
 
 97. (S) 로그인 제한은 주소별(15분 20회)뿐이고 계정별은 없다. 계정 잠금은 누구나 호스트를 잠글 수 있어 넣지 않았다. 여러 주소를 쓰는 공격자는 비밀번호 요건이 없는(P5-3) 호스트 계정에 주소마다 시간당 약 80번 시도할 수 있다. 호스트 계정은 환불과 모든 게스트 정보를 다룬다. 계정별 실패 횟수로 잠그지 않고 늦추기(또는 알려진 기기는 예외), 실패가 몰리면 호스트에게 메일, 출시 전 호스트 비밀번호 요건이나 2단계 인증. 주소별 제한도 실패만 세면 같은 와이파이의 게스트가 성공한 로그인으로 막히지 않는다(지금은 확인 전 제한이라 성공도 센다) → P5-3 (P5-2 리뷰) (P5-3에서 일부 해결: 주소별 제한은 비밀번호 확인 전에 칸을 잡고 로그인에 성공하면 돌려준다(틀린 것만 센다), 호스트·관리자 계정에 한 시간 10번 넘게 틀리면 호스트에게 메일(시간당 1통), 호스트가 새로 정하는 비밀번호는 12자 이상. 2단계 인증과 계정별 늦추기는 #102)
 98. (T) 주소별 제한은 요청마다 DB 왕복 약 7번(잠금, 세기, 기록)이고 풀은 10개다. 제한 자체가 지키는 조회보다 비싸서, 몰려오는 요청을 줄이지 못한다. 메모리 안 주소별 사전 필터를 DB 앞에 둔다. 제한을 세는 잠금이 시간 초과되면 503 "The server is busy"를 준다 → P6-1 (P5-2 리뷰)
-99. (C) `PUT /api/villa-configs`의 본문은 빌라 키와 객체 모양, 가격·정원만 검사한다. `config.image`·`gallery`는 사진 경로의 이미지 검사(데이터 URL 형식, https, 따옴표·괄호 없음)를 거치지 않는다(`<img>`로만 보여 스크립트는 돌지 않는다). 사진 주소는 아무 https 호스트나 받으므로 호스트가 남의 서버 이미지를 넣을 수 있다 → P5-4(저장소 URL만 받고 villa-configs 본문 축소와 함께) (P5-2 리뷰)
+99. (C) `PUT /api/villa-configs`의 본문은 빌라 키와 객체 모양, 가격·정원만 검사한다. `config.image`·`gallery`는 사진 경로의 이미지 검사(데이터 URL 형식, https, 따옴표·괄호 없음)를 거치지 않는다(`<img>`로만 보여 스크립트는 돌지 않는다). 사진 주소는 아무 https 호스트나 받으므로 호스트가 남의 서버 이미지를 넣을 수 있다 → P5-4(저장소 URL만 받고 villa-configs 본문 축소와 함께) (P5-2 리뷰) (P5-4에서 해결: villa-configs는 1MB, 정해진 필드만 zod로 검사하고 사진 필드는 무시한다. 사진 주소는 서버가 Cloudinary 응답 서명을 확인한 뒤 직접 만든다)
 100. (C) PayPal capture가 확실한 거절(restart·declined·ORDER_NOT_APPROVED 외의 4xx, 409 제외)로 끝나면 P5-2부터 게스트는 422 "PayPal did not take this payment… not been charged"를 받고 달력으로 돌아간다(전에는 PayPal 문구가 그대로 나갔다). 결제 행의 capture 시도 번호는 올리지 않아, 같은 주문을 다시 확인하면 PayPal이 저장한 같은 거절이 온다. 새로 시작하면 새 주문이라 문제없다. `captureOrderForBooking`이 이 경우에도 `noteCaptureRefused`와 결제 실패 기록을 하게 한다 → P6-1 (P5-2 booking-reviewer)
 101. (C) 사진이 하나도 없는 빌라의 홈 화면 큰 배경이 비어 보인다(어두운 덧칠도 없어 흰 제목이 안 보인다). 대체 이미지인 SVG 데이터 URL에 `(`가 들어 있는데 Home.jsx가 CSS `url(...)`에 따옴표 없이 넣어 선언 전체가 무시된다. 사진이 있는 운영 빌라에는 해당 없다(P5-2 화면 확인 중 로컬 DB에서 봤다). `url("...")`로 감싸면 된다 → P6-1
 
@@ -220,6 +220,15 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
 105. (C) `password_resets`의 쓰였거나 만료된 행을 지우지 않는다(#96의 다른 표들과 같다). 행이 작고 요청 한도가 있다 → P6-1(#96과 함께)
 106. (C) 주소를 바꾸는 화면이 없다. 만들 때는 같은 잠금에서 `email_verified_at`을 NULL로 되돌리고 새 주소로 확인 링크를 보낸다(P4-7 메모). 옛 주소로 보낸 확인 링크와 재설정 링크는 주소를 비교해 거절된다(P4-7, P5-3) → 주소 변경을 만들 때
 107. (C) 가입 창의 Name 칸만 다른 칸보다 얇다(`className="input"`에 CSS가 없고, 다른 칸은 인라인 `padding`을 준다). P5-3 전부터 그렇다 → P6-1(입력 칸 스타일을 한 클래스로)
+
+**P5-4 중 확인 (2026-12-21)**
+
+108. (C) 서명한 업로드 양식은 한 시간 동안 다시 쓸 수 있고, `resource_type`(주소의 `image/`)은 서명되지 않는다. 같은 id에는 처음 올린 사진만 남지만(`overwrite=false`), 양식을 가진 호스트 브라우저가 raw·video 경로로 같은 id를 올릴 수는 있다. Cloudinary의 업로드 응답 서명은 만료가 없어, 지운 사진의 응답을 다시 보내면 없는 사진을 가리키는 행이 생긴다. 모두 호스트 자신만 할 수 있다 → 출시 후 선택(서버가 낸 양식 id를 만료와 함께 기록하고 한 번만 받기) (P5-4 리뷰)
+109. (C) Cloudinary에 주인 없는 사진이 남을 수 있다: 사진을 지운 뒤 Cloudinary 삭제가 실패하면 로그만 남고 다시 하지 않는다. 저장소 설정이 꺼진 동안 지운 사진, `CLOUDINARY_FOLDER`를 바꾼 뒤 지운 옛 폴더 사진(삭제는 지금 폴더의 사진만 한다), 이관 중 응답을 못 받은 업로드도 남는다. 사이트에는 보이지 않고 저장 용량만 쓴다 → P6-1(Cloudinary 폴더 목록과 `storage_key`를 비교해 남은 것을 지우는 관리 스크립트, 또는 삭제 대기 표) (P5-4 리뷰)
+110. (C) 누구나 사진 주소의 변환 부분을 바꿔 다른 크기의 사본을 만들게 할 수 있다(Cloudinary 무료 요금제의 변환 한도를 쓴다) → 소유자: Cloudinary 설정(Security)에서 "Strict transformations"를 켜고 화면이 쓰는 세 가지(`f_auto,q_auto,c_limit,w_2560`·`w_1200`·`w_480`)만 허용한다(`PHOTO_WIDTH`, src/utils/villaHelpers.js) (P5-4 리뷰)
+111. (C) 예전에 GIF 데이터 URL로 올린 사진은 옮겨지지 않는다(받는 형식은 jpg·png·webp·avif·heic). `npm run move-photos`가 실행할 때마다 실패로 보고하고 1로 끝난다. 사진은 DB에 남아 계속 보인다 → 소유자가 dry run 결과를 보고, 있으면 관리 화면에서 그 사진을 지우고 JPEG로 다시 올린다 (P5-4 리뷰)
+112. (T) 이관이 끝나면 `property_photos.image_url`에 데이터 URL을 막는 CHECK를 새 마이그레이션으로 넣는다(지금은 이관 전 행이 있어 넣을 수 없다). 같이 villa_configs의 옛 사진 필드(`image`·`gallery`·`spaceSections`, 사이트는 더는 읽지 않는다)를 비울지 정한다 → 소유자가 운영에서 move-photos를 끝낸 뒤
+113. (C) 화면이 쓰지 않는 옛 설정 기반 사진 함수(`getVillaImage`·`getGalleryImages`·`getSpaceSections`, src/utils/villaHelpers.js)가 남아 있다 → P6-1(정리)
 
 참고: `test` 브랜치에 `createApp({ env, db })` 주입 구조, 인증 복구, 마이그레이션 시도가 남아 있다. main과 갈라져 있어 병합 대상은 아니고, 설계 참고용으로만 본다.
 
@@ -243,6 +252,7 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
 | D12 | ✅ 결정(2026-12-14): **주말은 금·토 밤, 장기 숙박 할인은 주간 할인(7박 이상)과 월간 할인(28박 이상), 할인율 상한은 20%.** | 주말 요금은 고정가(비우면 기본가). 둘 다 해당하면 큰 쪽 하나만 적용하고, 숙박 요금에서만 뺀다(청소비 할인 없음). 세금은 할인 뒤 숙박 요금에 붙는다. 상한은 API 검사와 `010_discount_cap.sql`(CHECK)에 있다. 기본값은 주말 요금 없음·할인 0%라 호스트가 정하기 전에는 금액이 바뀌지 않는다 |
 | D13 | ✅ 결정(2026-12-14): **비슷한 숙소의 가격은 호스트가 링크와 함께 직접 적는다**(P2-6). 다른 채널 페이지를 자동으로 읽지 않는다. Airbnb·Booking.com 약관이 자동 수집을 금지하고, 가격은 날짜·인원을 넣어야 나온다. | 유료 시장 데이터(AirDNA·PriceLabs 등) 연동은 필요해지면 다시 정한다. Claude 요약(P2-7)은 호스트가 적은 비교 결과만 보내고, 가격을 바꾸지 않고 제안만 한다. 2026-12-18 보완(P2-10, 소유자 선택): 서버는 여전히 페이지를 열지 않고, 호스트가 직접 연 페이지의 글을 복사해 붙여 넣으면 Claude가 입력 칸을 채운다. 붙여 넣은 글만 보내고 저장은 호스트가 확인한 뒤 한다 |
 | D14 | 결제되지 않은 홀드(만료·교체·취소)에 게스트가 남긴 정보(이름·전화·국적·도착 시간·요청, P4-5)를 얼마나 보관할까? 호스트 목록에 계속 보여 줄까?(#94) | 결정 전까지 기한 없이 보관하고 호스트 목록에도 그대로 보인다. 정하면 작업 코드(`lib/jobs.js`)로 비운다(마이그레이션에는 DELETE를 넣지 않는다) |
+| D15 | ✅ 결정(2026-12-21): **빌라 사진 저장소는 Cloudinary.** | 호스트 브라우저가 서버가 서명한 양식으로 Cloudinary에 바로 올리고, DB에는 주소와 저장소 id만 둔다(P5-4). 화면은 Cloudinary가 줄이고 형식을 고른 사본(`f_auto,q_auto`)을 보인다. 무료 요금제로 시작하고, 넘치면 요금제를 정한다 |
 
 ---
 
@@ -996,7 +1006,24 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
       - 🔶 비밀번호 요건 기본값(8자, 호스트 12자)을 확인한다.
       - 재설정 메일은 Resend 설정(`RESEND_API_KEY`, `MAIL_FROM`)이 있어야 간다. 없으면 페이지가 지금은 메일을 보낼 수 없다고 답한다.
       - 작업 사본의 `.env.example`에 실제 Claude·Resend 키가 들어 있다. 커밋하지 않았다. 키는 `.env`에만 두고 `.env.example`은 빈 값으로 되돌리기를 권한다(공유되거나 커밋되면 키를 바꿔야 한다).
-- [ ] **P5-4 이미지 저장소.** base64를 DB에 넣는 방식을 객체 저장소(Cloudflare R2/S3/Cloudinary 중 소유자 선택) 직접 업로드로 교체. DB에는 URL만. 기존 데이터 이관 스크립트(실행은 소유자 승인 후). `/api/villa-configs`의 MB 단위 로그와 응답 축소. (P5-2 이후: 사진 경로 25MB·villa-configs 100MB 본문 한도를 1MB로 줄이고, 사진 주소는 저장소 URL만 받으며, villa-configs 본문을 zod로 검사한다, #99)
+- [x] **P5-4 이미지 저장소.** base64를 DB에 넣는 방식을 객체 저장소(Cloudflare R2/S3/Cloudinary 중 소유자 선택) 직접 업로드로 교체. DB에는 URL만. 기존 데이터 이관 스크립트(실행은 소유자 승인 후). `/api/villa-configs`의 MB 단위 로그와 응답 축소. (P5-2 이후: 사진 경로 25MB·villa-configs 100MB 본문 한도를 1MB로 줄이고, 사진 주소는 저장소 URL만 받으며, villa-configs 본문을 zod로 검사한다, #99)
+  - 결과(2026-12-21):
+    - 저장소는 Cloudinary(소유자 선택, D15). 설정은 `CLOUDINARY_CLOUD_NAME`·`CLOUDINARY_API_KEY`·`CLOUDINARY_API_SECRET`(+ `CLOUDINARY_FOLDER`, 기본 `sentilow`), [lib/photoStorage/config.js](../lib/photoStorage/config.js). 없으면 사진 추가는 503 `STORAGE_OFF`이고 있는 사진은 그대로 보인다. 서버는 시작할 때 `[photos]` 한 줄로 상태를 알린다.
+    - 올리는 흐름: 관리 화면이 사진을 긴 변 2560px JPEG로 줄이고(못 읽는 HEIC 등은 그대로), `POST /api/photo-uploads`(호스트·관리자)로 서명된 양식을 받아 Cloudinary에 바로 올린다([src/utils/photos.js](../src/utils/photos.js)). 사진은 서버를 거치지 않는다. 양식의 id(`<폴더>/<24자 hex>`), 시각, 받는 형식(jpg·png·webp·avif·heic), `overwrite=false`는 서버가 정해 서명하고, API secret은 서버 밖으로 나가지 않는다. 브라우저는 Cloudinary 응답(`public_id`, `version`, `format`, `signature`)을 사진 경로에 `{ upload }`로 보낸다. 서버는 응답 서명(`sha1("public_id=…&version=…" + secret)`, 타이밍 안전 비교)과 id가 자기 폴더의 형식인지 확인하고, 주소(`https://res.cloudinary.com/<cloud>/image/upload/v<version>/<id>.<format>`)를 직접 만든다. 같은 사진은 한 번만(409). `image_url`을 직접 보내는 옛 방식은 400.
+    - 029 마이그레이션: `property_photos.storage_key`(형식 CHECK, 고유 인덱스). 사진·섹션 사진을 지우면 답한 뒤 Cloudinary에서도 지운다(`invalidate`). 실패는 로그만 남고 사진은 사이트에서 빠진다(#109). 삭제는 지금 폴더의 사진만 한다(리뷰: 운영 DB를 복사한 로컬에서 `--cloudinary`로 지우면 운영 사진이 지워질 수 있었다).
+    - 화면은 Cloudinary가 줄이고 브라우저에 맞는 형식·화질을 고른 사본을 쓴다(`photoSrc`, `f_auto,q_auto,c_limit,w_N`: 큰 배경·상세 2560, 카드·공간 1200, 관리 화면 썸네일 480). DB에 남은 데이터 URL 사진은 그대로 보인다.
+    - 본문 한도: 모든 경로 1MB(사진 25MB·villa-configs 100MB 파서와 압축 거부 처리를 지웠다). villa-configs(#99): GET은 콘텐츠 필드만(이름·소개·위치·침실·욕실·편의시설 등) 주고 MB 로그를 지웠다. PUT은 빌라 20개까지, 필드별 zod 검사(모르는 필드는 "is not a villa field", 길이 제한), 옛 사진 필드(`image`·`gallery`·`spaceSections`)는 무시하고 저장된 값을 그대로 둔다. 빈 값(null)은 빼고 저장한다(리뷰: 옛 화면이 남긴 null 하나가 모든 빌라 저장을 막을 수 있었다). 빌라 id `__proto__`는 거절한다(리뷰).
+    - 이관: `npm run move-photos`([scripts/move-photos-to-storage.mjs](../scripts/move-photos-to-storage.mjs), [lib/photoMove.js](../lib/photoMove.js))는 기본으로 DB 주소(비밀번호 없이)와 옮길 사진 수·크기만 보이고, `-- --apply`면 데이터 URL 사진을 하나씩 올린 뒤 그 행이 그대로일 때만 주소와 `storage_key`로 바꾼다(그사이 바뀐 행은 두고 올린 사본을 지운다). Cloudinary가 거절하거나 닿지 않는 사진은 그대로 두고 보고하며, 다시 실행하면 남은 것만 옮긴다. villa_configs의 옛 사진 필드 수도 알리지만 건드리지 않는다(#112). guard 훅이 에이전트의 create-host·move-photos 실행을 원격 DB일 때 막는다.
+    - `dev:local`은 사진 업로드가 꺼진 채 뜬다. `npm run dev:local -- --cloudinary`는 `.env`의 키를 폴더 `<폴더>-dev`로 쓴다.
+    - 테스트: `tests/photoStorage.test.js` 8개(서명 문서 예시와 손으로 계산한 응답 서명, 설정, 양식 권한·1시간·변조·재사용, 추가·중복·위조 4종·옛 방식·저장소 꺼짐, 삭제와 Cloudinary 삭제·실패·옛 사진·다른 폴더, 1MB, villa-configs, 이관), `tests/basicDefense.test.js` 사진 검사 3개를 새 흐름으로, `tests/migrations.test.js` 029. Cloudinary는 가짜([lib/photoStorage/fakeCloudinary.js](../lib/photoStorage/fakeCloudinary.js))로만 부른다. verify passed 569 · todo 0, lint 2/2.
+    - 화면 확인(`dev:local` + `dev`): 저장소가 꺼진 상태에서 대표 사진을 고르면 "사진 저장소(Cloudinary)가 서버에 설정되지 않았습니다" 안내. 지어낸 키로 띄운 API와 페이지 안에서 흉내 낸 Cloudinary 응답(실제 Cloudinary에는 아무것도 보내지 않았다)으로: 3000×2000 PNG가 26KB JPEG로 줄어 `sentilow-dev/<hex>` 양식으로 올라가고, 대표 사진으로 저장되며, 관리 화면 1200·홈 배경 2560·카드 1200·상세 2560 사본 주소로 보인다. 콘텐츠 저장은 사진 필드 없이 200. 콘솔 오류 없음. 확인 뒤 그 사진은 저장소를 끈 서버로 지웠다.
+    - 리뷰(보안, 일반 에이전트): 심각 없음. 반영: 다른 폴더 사진 삭제 거절(중하), `overwrite=false` 서명, null 필드가 저장을 막던 문제, `__proto__` 빌라 id, Cloudinary 호출 30초 제한, 손으로 계산한 응답 서명 테스트. 넘긴 것: 양식 재사용·응답 재전송(#108), 주인 없는 사진(#109), 변환 한도(#110, 소유자 설정), GIF(#111). 주소의 확장자(`format`)는 응답 서명에 들어가지 않지만 화면은 모두 `f_auto`로 받아 영향이 없어 그대로 뒀다. Cloudinary 계정을 SHA-256 서명으로 바꾸면 사진 추가가 400으로 막힌다(기본은 SHA-1).
+    - 소유자 확인 필요:
+      - Cloudinary 계정을 만들고(무료 요금제로 시작) Settings > API Keys의 cloud name·API key·API secret을 `.env`와 운영 환경변수에 넣는다(`CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET`, 필요하면 `CLOUDINARY_FOLDER`). secret은 `.env`에만 둔다.
+      - Cloudinary Settings > Security에서 "Strict transformations"를 켜고 세 변환만 허용한다(#110).
+      - 배포 때 029를 적용한다.
+      - 운영 DB의 사진 이관: Neon에서 백업 브랜치를 만든 뒤 `npm run move-photos`(세기만)로 수를 보고, `npm run move-photos -- --apply`. 실패가 있으면 다시 실행한다. GIF가 있으면 #111.
+      - 배포 직후 열려 있던 관리 화면은 새로고침한다(옛 화면은 사진을 옛 방식으로 보내 400을 받는다).
 
 ### P6 — 운영 준비
 
@@ -1073,3 +1100,4 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
 - 2026-12-21 · P5-1 · 인증 누수 수정. 가입·로그인·me 응답에서 `password_hash`·`google_id` 제거. Google 로그인: `GOOGLE_REDIRECT_URI` 사용, state를 HttpOnly 쿠키와 맞춰 보고, 콜백은 JWT 대신 일회용 코드를 fragment로 넘긴다(027 마이그레이션 `google_sign_in_codes`, 2분·1회·로그인을 시작한 브라우저의 verifier로만 교환). tokeninfo의 aud·iss 확인, Google이 확인하지 않은 주소는 쓰지 않고, 비밀번호 계정에는 연결하지 않는다. `/signin/google` 페이지, 옛 `/?token=` 처리 삭제. verify passed 528 · todo 0, lint 2/2. 보안 리뷰(일반 에이전트, 치명 0, 중요 1: 확인된 비밀번호 계정 연결로 계정 선점 → 비밀번호 계정은 연결 안 함. 경미 8 중 6 반영). 화면 확인: 같은 탭 교환, 실패 페이지, 팝업 메시지로 로그인·오류 표시, Google 버튼이 팝업을 Google로 보냄(실제 Google 로그인은 하지 않음). 새 항목 #95, #96. 소유자: 배포 때 027 적용, 운영 `GOOGLE_REDIRECT_URI`와 Google 콘솔 등록
 - 2026-12-21 · P5-2 · 기본 방어. `helmet`(COOP만 끔: Google 팝업), `CORS_ORIGIN` 쉼표 목록·형식 검사, JSON 1MB(사진 25MB·villa-configs 100MB는 로그인 뒤에 읽고 압축 거부), 주소별 요청 수 제한(로그인·가입 시도·Google 시작·교환·메일 링크·예약 링크·달력 내보내기 #57), 로그인·가입·Google 교환·사진·섹션·후기 zod 검증, 앱이 낸 오류만 그대로 답하고 PayPal·Claude·내부 오류는 일반 문구(PayPal 확실한 거절은 422 "청구 안 됨"), #69 사진·섹션 빌라 한정, https 배포는 `TRUST_PROXY` 필수, `npm audit fix`(남은 7건은 bcrypt 6·qs → P6-1). 마이그레이션 없음. verify passed 542 · todo 0, lint 2/2. booking-reviewer(치명 0, 중요 1: capture 거절이 502로 "확인" 반복 → 422, 반영)·보안 리뷰(중요 4 중 3, 경미 5 중 4 반영). 새 항목 #97–#100. 소유자: 운영 `CORS_ORIGIN`에 사이트 주소, `TRUST_PROXY`(프록시 1개면 1, 없으면 0)
 - 2026-12-21 · P5-3 · 계정 관리. 비밀번호 요건(8자, 호스트 12자, 흔한 것·주소 거부), 비밀번호 재설정(`/reset-password`, 30분·1회·해시, 같은 답, 답한 뒤 조회·발송, 계정·주소별 한도), 028 마이그레이션(`token_version`, `password_resets`, `lower(email)` 고유 인덱스 #90), 재설정이 그전 로그인을 모두 끝냄, 로그인 제한은 틀린 비밀번호만(확인 전 칸, 성공하면 반환, #97 일부), 호스트 계정 실패 알림 메일, Google 전용 계정 로그인 500 → 401, `npm run create-host`(가린 입력, `--promote`는 확인된 주소·새 비밀번호). verify passed 560 · todo 0, lint 2/2. 보안 리뷰(중요 3·경미 4 반영). #89·#90 해결, #97 일부, #36·#95 미룸. 새 항목 #102–#107. 소유자: 028 전 중복 주소 조회, create-host 실행, 🔶 비밀번호 요건, Resend 설정
+- 2026-12-21 · P5-4 · 사진 저장소 Cloudinary(D15). 서명한 양식으로 브라우저가 Cloudinary에 바로 올리고(`POST /api/photo-uploads`), 사진 경로는 `{ upload }`의 응답 서명·폴더를 확인해 서버가 주소를 만든다(옛 `image_url` 400, 같은 사진 409). 029 마이그레이션(`property_photos.storage_key`). 사진을 지우면 Cloudinary에서도 지운다(지금 폴더만). 화면은 `f_auto,q_auto` 사본. 본문 한도는 모든 경로 1MB, villa-configs는 콘텐츠 필드만 zod 검사(#99 해결). `npm run move-photos`(기본 세기, `--apply` 이관), `dev:local -- --cloudinary`, guard가 create-host·move-photos를 막는다. verify passed 569 · todo 0, lint 2/2. 보안 리뷰(심각 없음, 중하 1·경미 4 반영). 새 항목 #108–#113. 소유자: Cloudinary 계정과 키, Strict transformations, 029 적용, 백업 뒤 move-photos

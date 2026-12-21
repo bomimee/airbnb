@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { VillasContext, useAuth } from "./contexts";
 import { apiFetch, errorOf } from "../api/client";
 import { mergeVillaConfigs, villaPricingOf } from "../utils/villaHelpers";
+import { uploadPhoto } from "../utils/photos";
 
 const mapServerReview = (r) => ({
   id: r.id,
@@ -102,7 +103,7 @@ export const VillasProvider = ({ children }) => {
         console.error(
           "[saveVillaConfigs] failed:",
           res.status === 413
-            ? "파일 크기가 너무 큽니다. 이미지 수를 줄이거나 페이지를 새로고침 후 다시 시도하세요."
+            ? "내용이 너무 깁니다. 소개 글을 줄여 다시 시도하세요."
             : `서버 응답 오류 (${res.status}): ${res.data.error || ""}`,
         );
         return false;
@@ -163,14 +164,6 @@ export const VillasProvider = ({ children }) => {
     [send, fetchPropertyPhotos],
   );
 
-  const addPropertyPhoto = useCallback(
-    (villaId, imageUrl, isCover = false) =>
-      changePhotos(villaId, "", { method: "POST", body: { image_url: imageUrl, is_cover: isCover } }, "addPropertyPhoto", {
-        result: (photo) => photo,
-        failed: null,
-      }),
-    [changePhotos],
-  );
   const removePropertyPhoto = useCallback(
     (villaId, photoId) => changePhotos(villaId, `/${photoId}`, { method: "DELETE" }, "removePropertyPhoto"),
     [changePhotos],
@@ -199,13 +192,23 @@ export const VillasProvider = ({ children }) => {
     [send, reloadSections],
   );
 
-  const addSectionPhoto = useCallback(
-    (villaId, sectionId, imageUrl) =>
-      changeSections(villaId, `/${sectionId}/photos`, { method: "POST", body: { image_url: imageUrl } }, "addSectionPhoto", {
-        result: (photo) => photo,
-        failed: null,
-      }),
-    [changeSections],
+  // Uploads a photo to the photo storage and adds it to the villa (PLAN P5-4):
+  // to its gallery, as its cover (isCover), or to one of its sections
+  // (sectionId). { ok: true, photo } or { ok: false, error, code }; code
+  // "STORAGE_OFF" when the server has no photo storage set up.
+  const uploadVillaPhoto = useCallback(
+    async (villaId, file, { isCover = false, sectionId = null } = {}) => {
+      const stored = await uploadPhoto(file, { token: getToken() });
+      if (!stored.ok) return stored;
+      const res = sectionId
+        ? await send(`/api/properties/${villaId}/sections/${sectionId}/photos`, { method: "POST", body: { upload: stored.upload } })
+        : await send(`/api/properties/${villaId}/photos`, { method: "POST", body: { upload: stored.upload, is_cover: isCover } });
+      if (!res.ok) return { ok: false, code: res.data.code, error: errorOf(res, `Adding the photo failed (${res.status})`) };
+      if (sectionId) await reloadSections(villaId);
+      else await fetchPropertyPhotos(villaId);
+      return { ok: true, photo: res.data };
+    },
+    [getToken, send, reloadSections, fetchPropertyPhotos],
   );
   const removeSectionPhoto = useCallback(
     (villaId, sectionId, photoId) =>
@@ -331,11 +334,10 @@ export const VillasProvider = ({ children }) => {
       propertyPhotos,
       propertySections,
       fetchPropertyPhotos,
-      addPropertyPhoto,
+      uploadVillaPhoto,
       removePropertyPhoto,
       setPropertyCover,
       reorderPropertyPhotos,
-      addSectionPhoto,
       removeSectionPhoto,
       createPropertySection,
       removePropertySection,
@@ -364,11 +366,10 @@ export const VillasProvider = ({ children }) => {
       propertyPhotos,
       propertySections,
       fetchPropertyPhotos,
-      addPropertyPhoto,
+      uploadVillaPhoto,
       removePropertyPhoto,
       setPropertyCover,
       reorderPropertyPhotos,
-      addSectionPhoto,
       removeSectionPhoto,
       createPropertySection,
       removePropertySection,

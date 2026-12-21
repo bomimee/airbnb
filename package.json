@@ -11,6 +11,7 @@
     "server": "node server.js",
     "migrate": "node scripts/migrate.mjs",
     "create-host": "node scripts/create-host.mjs",
+    "move-photos": "node scripts/move-photos-to-storage.mjs",
     "test": "node scripts/harness/run-tests.mjs",
     "lint:ratchet": "node scripts/harness/lint-ratchet.mjs",
     "verify": "node scripts/harness/verify.mjs",

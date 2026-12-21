@@ -1690,6 +1690,34 @@ test("028: token versions start at 0, reset links hold only hashes, and addresse
   });
 });
 
+test("029: photos get a storage id, empty for those stored before, one row per stored photo; no value changes", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("028"), ...quiet });
+    const propertyId = (
+      await pool.query(`INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('sunrise', 'Sunrise', 180, 4) RETURNING id`)
+    ).rows[0].id;
+    await pool.query(`INSERT INTO property_photos (property_id, image_url, is_cover) VALUES ($1, 'data:image/png;base64,AA', TRUE)`, [propertyId]);
+    const before = await snapshot(pool);
+
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("029"), ...quiet })).applied, ["029_photo_storage.sql"]);
+    const after = await snapshot(pool);
+    for (const table of Object.keys(before)) {
+      assert.deepEqual(sameColumnsAs(after[table], before[table]), before[table], `${table}: no earlier value changes`);
+    }
+    assert.deepEqual((await pool.query("SELECT DISTINCT storage_key FROM property_photos")).rows, [{ storage_key: null }]);
+
+    const refused = (code) => (error) => error.code === code;
+    const stored = (key) =>
+      pool.query(`INSERT INTO property_photos (property_id, image_url, storage_key) VALUES ($1, 'https://res.cloudinary.com/c/image/upload/v1/p.jpg', $2)`, [
+        propertyId,
+        key,
+      ]);
+    await stored("sentilow/0123456789abcdef01234567");
+    await assert.rejects(stored("sentilow/0123456789abcdef01234567"), refused("23505"), "one row per stored photo");
+    for (const key of ["../photo", "a b", "/leading", "trailing/", ""]) await assert.rejects(stored(key), refused("23514"), key);
+  });
+});
+
 test("028 stops, changing nothing, when two accounts differ only in letter case (#90)", async () => {
   await withDatabase(async (pool) => {
     await runMigrations(pool, { dir: await migrationsUpTo("027"), ...quiet });
@@ -1735,6 +1763,7 @@ const PINNED_CHECKSUMS = {
   "026_booking_guest_details.sql": "8ddcbfc6e0ab8b176e028c3a45f3a3c7cf8d570c6e93bd1671f246f3e120183a",
   "027_google_sign_in_codes.sql": "23aca09c3a3b3f5650ef2fa54c149a6f8d7dd45f7929fdc02adb67c2b3c64519",
   "028_account_management.sql": "146b425d4e3ef2beacd523ea2def55ece02378de993b67dce2cbe0a355bfedd8",
+  "029_photo_storage.sql": "b83bdc0378e18b04e0378c58eb7602cd06f7c66e5c814c797d09674a2010c1bb",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {

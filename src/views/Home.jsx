@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router";
 import { useBookings, useVillas } from "../context/contexts";
-import { fallbackHueOf, formatUsd, getCoverFromPhotos } from "../utils/villaHelpers";
+import { PHOTO_WIDTH, fallbackHueOf, formatUsd, getCoverFromPhotos } from "../utils/villaHelpers";
 import { bookingCalendarPath, villaPath } from "../utils/paths";
 import { isDateString, todayInVillaTz } from "../../lib/dates.js";
 import {
@@ -510,7 +510,7 @@ export default function Home() {
             const config = villaConfigs[villaId];
             if (!config) return null;
             const stats = getReviewStats(villaId);
-            const img = getCoverFromPhotos(propertyPhotos[villaId] || [], fallbackHueOf(villaIds, villaId), config);
+            const img = getCoverFromPhotos(propertyPhotos[villaId] || [], fallbackHueOf(villaIds, villaId), config, PHOTO_WIDTH.card);
 
             return (
               <div

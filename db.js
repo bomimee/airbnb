@@ -11,7 +11,7 @@ import {
   nextHoldTerms,
   REHOLD_WINDOW_MINUTES,
 } from "./lib/holds.js";
-import { checkInput, villaCapacitySchema, villaPriceSchema } from "./lib/validation.js";
+import { VILLA_CONFIG_PHOTO_KEYS, VILLA_CONTENT_KEYS, checkInput, villaCapacitySchema, villaPriceSchema } from "./lib/validation.js";
 import { PAYPAL_ACTOR, STATUS_REASONS, SYSTEM_ACTOR } from "./lib/bookingStatus.js";
 import { newBookingNumber } from "./lib/bookingNumber.js";
 
@@ -57,17 +57,7 @@ export const getSchemaStatus = () => getMigrationStatus(pool);
 
 export const getAllVillaConfigs = async () => {
   const result = await pool.query("SELECT villa_id, config FROM villa_configs");
-  const configs = {};
-  for (const row of result.rows) {
-    const configSize = JSON.stringify(row.config).length;
-    console.log(
-      `[DB getAll] villaId=${row.villa_id} ` +
-      `configSize=${(configSize / 1024 / 1024).toFixed(2)}MB ` +
-      `hasImage=${!!row.config.image} galleryCount=${(row.config.gallery || []).length}`
-    );
-    configs[row.villa_id] = row.config;
-  }
-  return configs;
+  return Object.fromEntries(result.rows.map((row) => [row.villa_id, row.config]));
 };
 
 // PLAN P2-1: a villa's price and guest limit live in properties, which is what
@@ -83,6 +73,13 @@ const CONFIG_FIELDS_IN_PROPERTIES = [
   { key: "capacity", column: "capacity", schema: villaCapacitySchema },
 ];
 
+// What a save keeps of the stored config besides the content it sends (PLAN
+// P5-4): the old photo fields (photos live in property_photos; the page no
+// longer sees or sends these) and fields earlier screens wrote that the page
+// no longer shows.
+const keptOnSave = (stored) =>
+  Object.fromEntries(Object.entries(stored ?? {}).filter(([key]) => !VILLA_CONTENT_KEYS.includes(key)));
+
 export const upsertVillaConfigs = async (configs) => {
   const client = await pool.connect();
   try {
@@ -91,7 +88,8 @@ export const upsertVillaConfigs = async (configs) => {
       const stored = (
         await client.query("SELECT config FROM villa_configs WHERE villa_id = $1 FOR UPDATE", [villaId])
       ).rows[0]?.config;
-      const config = { ...incoming };
+      const content = Object.fromEntries(Object.entries(incoming).filter(([key]) => !VILLA_CONFIG_PHOTO_KEYS.includes(key)));
+      const config = { ...keptOnSave(stored), ...content };
       for (const { key, column, schema } of CONFIG_FIELDS_IN_PROPERTIES) {
         if (!(key in incoming)) {
           if (stored && key in stored) config[key] = stored[key];
@@ -105,11 +103,6 @@ export const upsertVillaConfigs = async (configs) => {
           [villaId, data],
         );
       }
-      const configJson = JSON.stringify(config);
-      console.log(
-        `[DB upsert] villaId=${villaId} jsonLength=${configJson.length} ` +
-        `hasImage=${!!config.image} galleryCount=${(config.gallery || []).length}`
-      );
       await client.query(
         `INSERT INTO villa_configs (villa_id, config)
          VALUES ($1, $2)
@@ -117,13 +110,10 @@ export const upsertVillaConfigs = async (configs) => {
          DO UPDATE SET config = EXCLUDED.config, updated_at = NOW()`,
         [villaId, config],
       );
-      console.log(`[DB upsert] villaId=${villaId} saved OK`);
     }
     await client.query("COMMIT");
-    console.log("[DB upsert] COMMIT OK");
   } catch (error) {
     await client.query("ROLLBACK");
-    console.error("[DB upsert] ROLLBACK:", error.message);
     throw error;
   } finally {
     client.release();
@@ -2470,7 +2460,8 @@ export const getPropertyPhotos = async (villaId) => {
   return result.rows;
 };
 
-export const addPropertyPhoto = async ({ propertyId, sectionId, imageUrl, isCover }) => {
+// storageKey: the photo's id in the photo storage (PLAN P5-4).
+export const addPropertyPhoto = async ({ propertyId, sectionId, imageUrl, storageKey = null, isCover }) => {
   const maxOrder = await pool.query(
     "SELECT COALESCE(MAX(sort_order), 0) + 1 AS next_order FROM property_photos WHERE property_id = $1 AND section_id IS NOT DISTINCT FROM $2",
     [propertyId, sectionId || null],
@@ -2486,10 +2477,10 @@ export const addPropertyPhoto = async ({ propertyId, sectionId, imageUrl, isCove
       );
     }
     const result = await client.query(
-      `INSERT INTO property_photos (property_id, section_id, image_url, is_cover, sort_order)
-       VALUES ($1, $2, $3, $4, $5)
+      `INSERT INTO property_photos (property_id, section_id, image_url, storage_key, is_cover, sort_order)
+       VALUES ($1, $2, $3, $4, $5, $6)
        RETURNING *`,
-      [propertyId, sectionId || null, imageUrl, isCover || false, sortOrder],
+      [propertyId, sectionId || null, imageUrl, storageKey, isCover || false, sortOrder],
     );
     await client.query("COMMIT");
     return result.rows[0];
@@ -2616,17 +2607,17 @@ export const propertySectionExists = async (propertyId, sectionId) =>
 
 export const reorderPropertySections = (propertyId, sectionIds) => reorderRows("property_sections", propertyId, sectionIds);
 
-export const addSectionPhoto = async ({ propertyId, sectionId, imageUrl }) => {
+export const addSectionPhoto = async ({ propertyId, sectionId, imageUrl, storageKey = null }) => {
   const maxOrder = await pool.query(
     "SELECT COALESCE(MAX(sort_order), 0) + 1 AS next_order FROM property_photos WHERE section_id = $1",
     [sectionId],
   );
   const sortOrder = maxOrder.rows[0].next_order;
   const result = await pool.query(
-    `INSERT INTO property_photos (property_id, section_id, image_url, is_cover, sort_order)
-     VALUES ($1, $2, $3, FALSE, $4)
+    `INSERT INTO property_photos (property_id, section_id, image_url, storage_key, is_cover, sort_order)
+     VALUES ($1, $2, $3, $4, FALSE, $5)
      RETURNING *`,
-    [propertyId, sectionId, imageUrl, sortOrder],
+    [propertyId, sectionId, imageUrl, storageKey, sortOrder],
   );
   return result.rows[0];
 };
@@ -2639,6 +2630,29 @@ export const deleteSectionPhoto = async (propertyId, sectionId, photoId) => {
   );
   return result.rows[0] || null;
 };
+
+// ───────────── Moving photos to the photo storage (PLAN P5-4) ─────────────
+// scripts/move-photos-to-storage.mjs (lib/photoMove.js).
+
+// The photos the database still holds as data URLs: [{ id, chars }].
+export const photosHeldAsDataUrls = async () =>
+  (await pool.query("SELECT id, length(image_url) AS chars FROM property_photos WHERE image_url LIKE 'data:%' ORDER BY id")).rows;
+
+// A photo's data URL, or null when it holds one no longer.
+export const photoDataUrlOf = async (id) =>
+  (await pool.query("SELECT image_url FROM property_photos WHERE id = $1 AND image_url LIKE 'data:%'", [id])).rows[0]?.image_url ?? null;
+
+// Points the photo at its copy in the storage, if it still holds `dataUrl`:
+// false (changing nothing) when it was changed or removed meanwhile.
+export const pointPhotoAtStorage = async ({ id, dataUrl, imageUrl, storageKey }) =>
+  (
+    await pool.query("UPDATE property_photos SET image_url = $3, storage_key = $4 WHERE id = $1 AND image_url = $2", [
+      id,
+      dataUrl,
+      imageUrl,
+      storageKey,
+    ])
+  ).rowCount === 1;
 
 // Villas in villa_configs but not yet in properties get a properties row, and
 // their photos and space sections from the config (once). Runs on every boot

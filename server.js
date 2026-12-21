@@ -131,6 +131,8 @@ import {
 import { claudePriceAdvisorFromEnv, PriceAdvisorError } from "./lib/priceAdvisor/claude.js";
 import { mailSettings } from "./lib/mailer/config.js";
 import { mailerFromEnv } from "./lib/mailer/resend.js";
+import { photoStorageSettings } from "./lib/photoStorage/config.js";
+import { photoStorageFromEnv } from "./lib/photoStorage/cloudinary.js";
 import { bookingAccessEmail, emailVerificationEmail, hostSignInAlertEmail, passwordResetEmail } from "./lib/mailer/templates.js";
 import { HOST_PASSWORD_MIN, PASSWORD_MIN, passwordProblem } from "./lib/passwords.js";
 import { DEFAULT_INTROS, EMAIL_INTRO_MAX, GUEST_EMAIL_KINDS, HOST_EMAIL_KINDS, readEmailIntro } from "./lib/mailer/bookingEmails.js";
@@ -253,6 +255,9 @@ import {
   propertyPricingSchema,
   unblockQuerySchema,
   villaParamSchema,
+  villaContentSchema,
+  VILLA_CONFIG_PHOTO_KEYS,
+  VILLA_CONTENT_KEYS,
 } from "./lib/validation.js";
 
 dotenv.config();
@@ -320,6 +325,17 @@ export const setMailer = (next) => {
   setEmailQueueOn(Boolean(next));
 };
 
+// Villa photos (PLAN P5-4): Cloudinary when CLOUDINARY_* are set
+// (lib/photoStorage/config.js), otherwise none: new photos cannot be added,
+// and the photos the site has still show.
+let photoStorage = photoStorageFromEnv(process.env);
+
+// Tests swap in the Cloudinary adapter on lib/photoStorage/fakeCloudinary.js
+// (or null: storage off); nothing else calls this.
+export const setPhotoStorage = (next) => {
+  photoStorage = next;
+};
+
 // Work done after the request is answered (making and emailing a booking
 // link), so a guest's request takes as long whether or not it finds anything:
 // the booking lookup says nothing about whether it found a booking, not even
@@ -328,7 +344,7 @@ const mailsInFlight = new Set();
 const afterAnswering = (label, work) => {
   const running = Promise.resolve()
     .then(work)
-    .catch((error) => console.error(`[mail] ${label} failed:`, error.message))
+    .catch((error) => console.error(`[after answering] ${label} failed:`, error.message))
     .finally(() => mailsInFlight.delete(running));
   mailsInFlight.add(running);
 };
@@ -420,24 +436,10 @@ app.post("/api/webhooks/paypal", express.raw({ type: () => true, limit: "1mb" })
   }
 });
 
-// JSON bodies up to 1 MB (PLAN P5-2). Photos still come as data URLs until
-// P5-4 moves them to storage, so the photo uploads take up to 25 MB and the
-// villa configs (which may hold photos) keep the old 100 MB. Those routes read
-// their own body after sign-in and the host check, and never inflate a
-// compressed one: a small gzip body would otherwise grow to the limit before
-// anyone is signed in (P5-2 review). A body over its limit is a 413; a
-// compressed body on those routes is a 415.
-const villaConfigJson = express.json({ limit: "100mb", inflate: false });
-const photoJson = express.json({ limit: "25mb", inflate: false });
-const BIG_BODY_ROUTES = [
-  ["PUT", /^\/api\/villa-configs\/?$/i],
-  ["POST", /^\/api\/properties\/[^/]+\/photos\/?$/i],
-  ["POST", /^\/api\/properties\/[^/]+\/sections\/[^/]+\/photos\/?$/i],
-];
-const smallJson = express.json({ limit: "1mb" });
-app.use((req, res, next) =>
-  BIG_BODY_ROUTES.some(([method, path]) => req.method === method && path.test(req.path)) ? next() : smallJson(req, res, next),
-);
+// JSON bodies up to 1 MB (PLAN P5-2), on every route: photos no longer come
+// in a body, the host's browser uploads them to the photo storage (P5-4). A
+// body over the limit is a 413.
+app.use(express.json({ limit: "1mb" }));
 
 // A 429 with Retry-After, in seconds.
 const sendTooMany = (res, retryAfterSeconds, body) => {
@@ -1245,58 +1247,58 @@ app.post("/api/auth/password-reset", limitRequests(LIMITS.resetLink), async (req
   }
 });
 
+// The villas' content as the pages use it (PLAN P5-4): only the fields the
+// content page edits. Photos come from /api/properties; the old photo fields
+// and fields earlier screens wrote stay in the database, unsent.
+const villaContentOf = (config) =>
+  Object.fromEntries(Object.entries(config ?? {}).filter(([key]) => VILLA_CONTENT_KEYS.includes(key)));
+
 app.get("/api/villa-configs", async (req, res) => {
   try {
     const configs = await getAllVillaConfigs();
-    for (const [villaId, config] of Object.entries(configs)) {
-      const configSize = JSON.stringify(config).length;
-      const hasImage = !!config.image;
-      const galleryCount = (config.gallery || []).length;
-      console.log(
-        `[GET villa-configs] villaId=${villaId} ` +
-        `configSize=${(configSize / 1024 / 1024).toFixed(2)}MB ` +
-        `hasImage=${hasImage} gallery=${galleryCount}`
-      );
-    }
-    res.json(configs);
+    res.json(Object.fromEntries(Object.entries(configs).map(([villaId, config]) => [villaId, villaContentOf(config)])));
   } catch (error) {
     console.error("[GET villa-configs] FAILED:", error.message);
     res.status(500).json({ error: "Failed to fetch villa configs" });
   }
 });
 
-app.put("/api/villa-configs", authenticate, requireRole("host", "admin"), villaConfigJson, async (req, res) => {
+const MAX_VILLAS_SAVED = 20;
+app.put("/api/villa-configs", authenticate, requireRole("host", "admin"), async (req, res) => {
   const { configs } = req.body || {};
-  if (!configs || typeof configs !== "object") {
+  if (!configs || typeof configs !== "object" || Array.isArray(configs)) {
     return res.status(400).json({ error: "Invalid config payload" });
+  }
+  if (Object.keys(configs).length > MAX_VILLAS_SAVED) {
+    return res.status(400).json({ error: `configs: at most ${MAX_VILLAS_SAVED} villas` });
   }
   // A villa is created here, so its id must be one the :villaId routes accept
   // (P1-5); otherwise its photos, calendar and bookings could never be reached.
+  // Its content is checked field by field (P5-4, #99).
+  const content = {};
   for (const [villaId, config] of Object.entries(configs)) {
     if (!validInput(res, villaParamSchema, { villaId })) return;
-    if (!config || typeof config !== "object" || Array.isArray(config)) {
-      return res.status(400).json({ error: `${villaId}: must be a villa config object` });
+    // Would set the object's prototype below instead of saving a villa.
+    if (villaId === "__proto__") return res.status(400).json({ error: "configs: __proto__ is not a villa id" });
+    // A page opened before photos moved to storage still sends the old photo
+    // fields: they are ignored (photos are added on the photo routes). An
+    // empty field (null, as older screens stored some) is left out.
+    const sent =
+      config && typeof config === "object" && !Array.isArray(config)
+        ? Object.fromEntries(Object.entries(config).filter(([key, value]) => !VILLA_CONFIG_PHOTO_KEYS.includes(key) && value !== null))
+        : config;
+    const checked = villaContentSchema.safeParse(sent);
+    if (!checked.success) {
+      const [issue] = checked.error.issues;
+      const field = issue.path.join(".");
+      return res.status(400).json({ error: `${villaId}${field ? `.${field}` : ""}: ${issue.message}` });
     }
+    content[villaId] = checked.data;
   }
 
   try {
-    for (const [villaId, config] of Object.entries(configs)) {
-      const configSize = JSON.stringify(config).length;
-      const hasImage = !!config.image;
-      const galleryCount = (config.gallery || []).length;
-      const spacePhotoCount = (config.spaceSections || []).reduce(
-        (sum, s) => sum + (s.photos || []).length, 0
-      );
-      console.log(
-        `[PUT villa-configs] villaId=${villaId} ` +
-        `configSize=${(configSize / 1024 / 1024).toFixed(2)}MB ` +
-        `hasImage=${hasImage} gallery=${galleryCount} spacePhotos=${spacePhotoCount}`
-      );
-    }
-
     // A price or guest limit edited here also goes to properties (P2-1).
-    await upsertVillaConfigs(configs);
-    console.log("[PUT villa-configs] SUCCESS");
+    await upsertVillaConfigs(content);
     res.json({ success: true });
   } catch (error) {
     if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
@@ -1362,7 +1364,51 @@ const propertyFor = async (req, res) => {
   return property;
 };
 
-app.post("/api/properties/:villaId/photos", authenticate, requireRole("host", "admin"), photoJson, async (req, res) => {
+// ───────────── Villa photos in the photo storage (PLAN P5-4) ─────────────
+// The host's browser asks for a signed upload form, uploads the photo straight
+// to Cloudinary with it, and adds the photo here with what Cloudinary answered
+// ({ upload }). Photos never pass through this server.
+
+const STORAGE_OFF = {
+  error: "Photo storage is not set up on the server (CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET).",
+  code: "STORAGE_OFF",
+};
+const UPLOAD_NOT_OURS = {
+  error: "upload: this is not a photo uploaded with this site's form. Upload it again.",
+  code: "UPLOAD_NOT_OURS",
+};
+const PHOTO_ADDED_ALREADY = { error: "This photo has been added already.", code: "PHOTO_ADDED_ALREADY" };
+
+// A signed form for uploading one photo (good for an hour).
+app.post("/api/photo-uploads", authenticate, requireRole("host", "admin"), (req, res) => {
+  if (!photoStorage) return res.status(503).json(STORAGE_OFF);
+  res.json(photoStorage.uploadForm());
+});
+
+// The address and storage id of an uploaded photo, or null after answering:
+// 503 without storage, 400 unless the storage's answer is genuine and the
+// photo was uploaded with a form this server signed.
+const storedPhotoOf = (res, upload) => {
+  if (!photoStorage) {
+    res.status(503).json(STORAGE_OFF);
+    return null;
+  }
+  if (!photoStorage.isOwnUpload(upload)) {
+    res.status(400).json(UPLOAD_NOT_OURS);
+    return null;
+  }
+  return { imageUrl: photoStorage.photoUrl(upload), storageKey: upload.public_id };
+};
+
+// A removed photo goes from the storage too, after the answer. A failure is
+// logged; the photo is off the site either way.
+const removeFromStorage = (photo) => {
+  const storage = photoStorage;
+  if (!storage || !photo?.storage_key) return;
+  afterAnswering("removing a photo from the photo storage", () => storage.destroy(photo.storage_key));
+};
+
+app.post("/api/properties/:villaId/photos", authenticate, requireRole("host", "admin"), async (req, res) => {
   const input = validInput(res, photoUploadSchema, req.body);
   if (!input) return;
   try {
@@ -1371,14 +1417,18 @@ app.post("/api/properties/:villaId/photos", authenticate, requireRole("host", "a
     if (input.section_id && !(await propertySectionExists(property.id, input.section_id))) {
       return res.status(400).json({ error: "section_id: must be a section of this villa" });
     }
+    const stored = storedPhotoOf(res, input.upload);
+    if (!stored) return;
     const photo = await addPropertyPhoto({
       propertyId: property.id,
       sectionId: input.section_id ?? null,
-      imageUrl: input.image_url,
+      imageUrl: stored.imageUrl,
+      storageKey: stored.storageKey,
       isCover: input.is_cover ?? false,
     });
     res.status(201).json(photo);
   } catch (error) {
+    if (error.code === "23505") return res.status(409).json(PHOTO_ADDED_ALREADY);
     console.error("[POST /api/properties/:villaId/photos] FAILED:", error.message);
     res.status(500).json({ error: "Failed to add photo" });
   }
@@ -1395,6 +1445,7 @@ app.delete("/api/properties/:villaId/photos/:photoId", authenticate, requireRole
       return res.status(404).json({ error: "Photo not found" });
     }
     res.json({ success: true, photo });
+    removeFromStorage(photo);
   } catch (error) {
     console.error("[DELETE /api/properties/:villaId/photos/:photoId] FAILED:", error.message);
     res.status(500).json({ error: "Failed to delete photo" });
@@ -1499,7 +1550,7 @@ app.put("/api/properties/:villaId/sections/reorder", authenticate, requireRole("
   }
 });
 
-app.post("/api/properties/:villaId/sections/:sectionId/photos", authenticate, requireRole("host", "admin"), photoJson, async (req, res) => {
+app.post("/api/properties/:villaId/sections/:sectionId/photos", authenticate, requireRole("host", "admin"), async (req, res) => {
   const params = validInput(res, sectionParamSchema, req.params);
   if (!params) return;
   const input = validInput(res, sectionPhotoUploadSchema, req.body);
@@ -1510,13 +1561,17 @@ app.post("/api/properties/:villaId/sections/:sectionId/photos", authenticate, re
     if (!(await propertySectionExists(property.id, params.sectionId))) {
       return res.status(404).json({ error: "Section not found" });
     }
+    const stored = storedPhotoOf(res, input.upload);
+    if (!stored) return;
     const photo = await addSectionPhoto({
       propertyId: property.id,
       sectionId: params.sectionId,
-      imageUrl: input.image_url,
+      imageUrl: stored.imageUrl,
+      storageKey: stored.storageKey,
     });
     res.status(201).json(photo);
   } catch (error) {
+    if (error.code === "23505") return res.status(409).json(PHOTO_ADDED_ALREADY);
     console.error("[POST /api/properties/:villaId/sections/:sectionId/photos] FAILED:", error.message);
     res.status(500).json({ error: "Failed to add section photo" });
   }
@@ -1533,6 +1588,7 @@ app.delete("/api/properties/:villaId/sections/:sectionId/photos/:photoId", authe
       return res.status(404).json({ error: "Photo not found" });
     }
     res.json({ success: true, photo });
+    removeFromStorage(photo);
   } catch (error) {
     console.error("[DELETE .../photos/:photoId] FAILED:", error.message);
     res.status(500).json({ error: "Failed to delete section photo" });
@@ -3534,6 +3590,9 @@ export const startServer = async (port = PORT) => {
   console.log(`[price-advice] ${priceAdvisor ? `on (${priceAdvisor.model})` : "off: ANTHROPIC_API_KEY is not set"}`);
   console.log(
     `[mail] ${mailer ? mailer.provider : `off: ${mailSettings(process.env).problem}; guests cannot find a booking by email, and new guests cannot confirm their email address, so they cannot book`}`,
+  );
+  console.log(
+    `[photos] ${photoStorage ? `Cloudinary, folder ${photoStorage.folder}` : `uploads off: ${photoStorageSettings(process.env).problem}`}`,
   );
   const server = app.listen(port, () => {
     console.log(`Server listening on http://localhost:${server.address().port}`);

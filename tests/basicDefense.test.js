@@ -3,8 +3,8 @@
 //     would cut the Google sign-in popup off from the tab that opened it;
 //   - CORS answers only the origins in CORS_ORIGIN (a list; bad values stop
 //     the server at start);
-//   - JSON bodies over 1 MB are refused (413), except photo uploads (25 MB)
-//     until P5-4 moves photos to storage;
+//   - JSON bodies over 1 MB are refused (413), on every route (since P5-4
+//     photos go to the photo storage, not in a body);
 //   - a server error never tells the guest its cause, nor a provider's answer;
 //   - sign-in, emailed links and the exported calendar are limited per
 //     network address (429 with Retry-After), counted in the database;
@@ -22,6 +22,8 @@ import { trustProxyFromEnv } from "../lib/clientAddress.js";
 import { PaymentProviderError } from "../lib/payments/paypal.js";
 import { PriceAdvisorError } from "../lib/priceAdvisor/claude.js";
 import { createFakePayPal } from "../lib/payments/fake.js";
+import { createFakeCloudinary } from "../lib/photoStorage/fakeCloudinary.js";
+import { createCloudinaryStorage } from "../lib/photoStorage/cloudinary.js";
 
 const SITE = "https://sentilow.test";
 const WWW = "https://www.sentilow.test";
@@ -31,6 +33,7 @@ let server;
 let host;
 let villaId;
 let otherVillaId;
+let cloud;
 
 before(async () => {
   env = await startTestEnv({ env: { CORS_ORIGIN: `${SITE}, ${WWW}/` } });
@@ -38,6 +41,8 @@ before(async () => {
   host = await env.createUser({ role: "host" });
   villaId = await env.seedVilla({ price: 100 });
   otherVillaId = await env.seedVilla({ price: 100 });
+  cloud = createFakeCloudinary();
+  server.setPhotoStorage(createCloudinaryStorage(cloud.settings, { fetch: cloud.fetch, now: cloud.now }));
 });
 after(() => env?.stop());
 
@@ -47,6 +52,15 @@ const asHost = (path, options = {}) => env.api(path, { token: host.token, ...opt
 const addPhoto = (villa, body) => asHost(`/api/properties/${villa}/photos`, { body });
 const addSection = (villa, body) => asHost(`/api/properties/${villa}/sections`, { body });
 const photosOf = async (villa) => (await env.api(`/api/properties/${villa}/photos`)).json;
+// A photo uploaded as the host's browser does (PLAN P5-4): a signed form from
+// the server, the photo to (fake) Cloudinary, and Cloudinary's answer.
+const uploaded = async () => {
+  const form = await asHost("/api/photo-uploads", { method: "POST" });
+  assert.equal(form.status, 200, form.text);
+  const { status, body } = cloud.receiveUpload({ ...form.json.fields, file: jpeg(1000) });
+  assert.equal(status, 200, JSON.stringify(body));
+  return body;
+};
 
 test("security headers come with every answer, but no opener policy (the Google sign-in popup must reach its tab)", async () => {
   for (const path of ["/api/health", "/auth/google", "/api/no-such-route"]) {
@@ -81,26 +95,19 @@ test("CORS answers only the site's own origins", async () => {
   }
 });
 
-test("JSON bodies over 1 MB are refused; a photo upload may be up to 25 MB", async () => {
+test("JSON bodies over 1 MB are refused on every route, photo and villa content routes too (P5-4)", async () => {
   const big = await env.api("/api/quotes", { body: { villaId, padding: "x".repeat(1_100_000) } });
   assert.equal(big.status, 413);
   assert.ok(big.json.error);
 
-  const photo = await addPhoto(villaId, { image_url: jpeg(2_000_000) });
+  // Photos go to the photo storage: their routes take a small body like any other.
+  const photo = await addPhoto(villaId, { upload: await uploaded() });
   assert.equal(photo.status, 201, photo.text.slice(0, 200));
-  // Under the 25 MB body limit but over the image limit: the schema says so.
-  const overImage = await addPhoto(villaId, { image_url: jpeg(16_000_000) });
-  assert.equal(overImage.status, 400);
-  assert.match(overImage.json.error, /image_url/);
-  // 25 MB is 26,214,400 bytes: the parser refuses the body.
-  const tooBig = await addPhoto(villaId, { image_url: jpeg(27_000_000) });
-  assert.equal(tooBig.status, 413);
-
-  // The big bodies are read only after sign-in and the host check, and never
-  // inflated: a small gzip body could grow to 100 MB (P5-2 review).
-  const anonymous = await env.api(`/api/properties/${villaId}/photos`, { body: { image_url: jpeg(2_000_000) } });
+  assert.equal((await addPhoto(villaId, { image_url: jpeg(2_000_000) })).status, 413);
+  assert.equal((await asHost("/api/villa-configs", { method: "PUT", body: { configs: { [villaId]: { name: "x".repeat(1_100_000) } } } })).status, 413);
+  const anonymous = await env.api(`/api/properties/${villaId}/photos`, { body: { upload: await uploaded() } });
   assert.equal(anonymous.status, 401);
-  const asGuest = await env.api(`/api/properties/${villaId}/photos`, { token: (await env.createUser()).token, body: { image_url: jpeg() } });
+  const asGuest = await env.api(`/api/properties/${villaId}/photos`, { token: (await env.createUser()).token, body: { upload: await uploaded() } });
   assert.equal(asGuest.status, 403);
   const gzipped = (path, method, body, token) =>
     fetch(`${env.baseUrl}${path}`, {
@@ -108,10 +115,7 @@ test("JSON bodies over 1 MB are refused; a photo upload may be up to 25 MB", asy
       headers: { "Content-Type": "application/json", "Content-Encoding": "gzip", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       body: gzipSync(JSON.stringify(body)),
     });
-  assert.equal((await gzipped(`/api/properties/${villaId}/photos`, "POST", { image_url: jpeg() }, host.token)).status, 415);
-  assert.equal((await gzipped(`/api/properties/${villaId}/sections/1/photos`, "POST", { image_url: jpeg() }, host.token)).status, 415);
-  assert.equal((await gzipped("/api/villa-configs", "PUT", { configs: {} }, host.token)).status, 415);
-  // Elsewhere a small compressed body is still read, up to 1 MB inflated.
+  // A small compressed body is read, up to 1 MB inflated.
   const quoted = await gzipped("/api/quotes", "POST", { villaId, checkInDate: daysFromNow(60), checkOutDate: daysFromNow(62), guests: 2 });
   assert.equal(quoted.status, 200, await quoted.text());
   const inflatedTooBig = await gzipped("/api/quotes", "POST", { villaId, padding: "x".repeat(1_100_000) });
@@ -302,37 +306,38 @@ test("sign-up and sign-in check their input", async () => {
   assert.equal(named.json.user.name, "Ana");
 });
 
-test("photo uploads check the image and the section; only the villa's own section", async () => {
+test("photo uploads check the upload and the section; only the villa's own section", async () => {
+  const upload = await uploaded();
   for (const [what, body] of [
-    ["no image", {}],
-    ["script", { image_url: "javascript:alert(1)" }],
-    ["svg", { image_url: "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=" }],
-    ["http", { image_url: "http://photos.example.test/a.jpg" }],
-    ["html in the address", { image_url: 'https://photos.example.test/a.jpg"><script>' }],
-    ["parentheses (it goes into CSS url())", { image_url: "https://photos.example.test/a(1).jpg" }],
-    ["cover not a boolean", { image_url: jpeg(), is_cover: "yes" }],
-    ["section not an id", { image_url: jpeg(), section_id: "pool" }],
+    ["no upload", {}],
+    ["a photo itself (P5-4: never in a body)", { image_url: jpeg() }],
+    ["an address", { image_url: "https://photos.example.test/a.jpg" }],
+    ["svg", { upload: { ...upload, format: "svg" } }],
+    ["not a signature", { upload: { ...upload, signature: "nope" } }],
+    ["an id with a path in it", { upload: { ...upload, public_id: "../a" } }],
+    ["cover not a boolean", { upload, is_cover: "yes" }],
+    ["section not an id", { upload, section_id: "pool" }],
   ]) {
     const res = await addPhoto(villaId, body);
     assert.equal(res.status, 400, `${what}: ${res.text.slice(0, 120)}`);
   }
   const otherSection = await addSection(otherVillaId, { section_key: "pool", section_name: "Pool" });
   assert.equal(otherSection.status, 201, otherSection.text);
-  const intoOther = await addPhoto(villaId, { image_url: jpeg(), section_id: otherSection.json.id });
+  const intoOther = await addPhoto(villaId, { upload, section_id: otherSection.json.id });
   assert.equal(intoOther.status, 400, "another villa's section");
-  assert.equal((await addPhoto(villaId, { image_url: "https://photos.example.test/b.jpg", is_cover: true })).status, 201);
+  assert.equal((await addPhoto(villaId, { upload, is_cover: true })).status, 201);
 
   // A section photo goes only into this villa's section.
   const sectionPhoto = (villa, sectionId, body) => asHost(`/api/properties/${villa}/sections/${sectionId}/photos`, { body });
-  assert.equal((await sectionPhoto(villaId, otherSection.json.id, { image_url: jpeg() })).status, 404);
+  assert.equal((await sectionPhoto(villaId, otherSection.json.id, { upload: await uploaded() })).status, 404);
   assert.equal((await sectionPhoto(otherVillaId, otherSection.json.id, { image_url: "nope" })).status, 400);
-  assert.equal((await sectionPhoto(otherVillaId, "pool", { image_url: jpeg() })).status, 400);
-  assert.equal((await sectionPhoto(otherVillaId, otherSection.json.id, { image_url: jpeg() })).status, 201);
+  assert.equal((await sectionPhoto(otherVillaId, "pool", { upload: await uploaded() })).status, 400);
+  assert.equal((await sectionPhoto(otherVillaId, otherSection.json.id, { upload: await uploaded() })).status, 201);
 });
 
 test("photo and section changes act only on the villa in the path (#69)", async () => {
-  const mine = (await addPhoto(villaId, { image_url: "https://photos.example.test/mine.jpg" })).json;
-  const theirs = (await addPhoto(otherVillaId, { image_url: "https://photos.example.test/theirs.jpg" })).json;
+  const mine = (await addPhoto(villaId, { upload: await uploaded() })).json;
+  const theirs = (await addPhoto(otherVillaId, { upload: await uploaded() })).json;
   const base = `/api/properties/${villaId}/photos`;
 
   assert.equal((await asHost(`${base}/${theirs.id}`, { method: "DELETE" })).status, 404, "another villa's photo");
@@ -364,7 +369,7 @@ test("photo and section changes act only on the villa in the path (#69)", async 
   for (const body of [{ section_key: "../x", section_name: "X" }, { section_key: "x", section_name: " " }, { section_key: "x" }]) {
     assert.equal((await addSection(villaId, body)).status, 400, JSON.stringify(body));
   }
-  const theirSectionPhoto = (await asHost(`/api/properties/${otherVillaId}/sections/${theirSection.id}/photos`, { body: { image_url: jpeg() } })).json;
+  const theirSectionPhoto = (await asHost(`/api/properties/${otherVillaId}/sections/${theirSection.id}/photos`, { body: { upload: await uploaded() } })).json;
   assert.equal(
     (await asHost(`/api/properties/${villaId}/sections/${theirSection.id}/photos/${theirSectionPhoto.id}`, { method: "DELETE" })).status,
     404,
