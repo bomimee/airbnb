@@ -54,6 +54,7 @@ const GOOGLE_SIGN_IN_MESSAGES = {
   GOOGLE_OTHER_ACCOUNT:
     "Your account here is connected to a different Google account. Please sign in with that Google account.",
   TOO_MANY_SIGNUPS: "Too many accounts were created from your network in the last hour. Please try again later.",
+  TOO_MANY_REQUESTS: "Too many sign-in attempts from your network. Please wait a few minutes and try again.",
   GOOGLE_CODE_INVALID: "This sign-in has expired or was already used. Please sign in with Google again.",
   GOOGLE_FAILED: "Google sign-in did not work. Please try again.",
 };

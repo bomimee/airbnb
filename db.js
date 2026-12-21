@@ -2386,8 +2386,13 @@ export const setPropertyCover = async (propertyId, photoId) => {
       "UPDATE property_photos SET is_cover = TRUE WHERE id = $1 AND property_id = $2 RETURNING *",
       [photoId, propertyId],
     );
+    // Not this villa's photo: keep the cover it has (P5-2 review).
+    if (!result.rows[0]) {
+      await client.query("ROLLBACK");
+      return null;
+    }
     await client.query("COMMIT");
-    return result.rows[0] || null;
+    return result.rows[0];
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;
@@ -2396,25 +2401,30 @@ export const setPropertyCover = async (propertyId, photoId) => {
   }
 };
 
-export const deletePropertyPhoto = async (photoId) => {
+// A photo of this villa only (#69): null when it has no such photo.
+export const deletePropertyPhoto = async (propertyId, photoId) => {
   const result = await pool.query(
-    "DELETE FROM property_photos WHERE id = $1 RETURNING *",
-    [photoId],
+    "DELETE FROM property_photos WHERE id = $1 AND property_id = $2 RETURNING *",
+    [photoId, propertyId],
   );
   return result.rows[0] || null;
 };
 
-export const reorderPropertyPhotos = async (photoIds) => {
+// Sets the order of a villa's photos (#69): false, changing nothing, when an
+// id is not one of this villa's photos.
+const reorderRows = async (table, propertyId, ids) => {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    for (let i = 0; i < photoIds.length; i++) {
-      await client.query(
-        "UPDATE property_photos SET sort_order = $1 WHERE id = $2",
-        [i, photoIds[i]],
-      );
+    for (let i = 0; i < ids.length; i++) {
+      const updated = await client.query(`UPDATE ${table} SET sort_order = $1 WHERE id = $2 AND property_id = $3`, [i, ids[i], propertyId]);
+      if (updated.rowCount !== 1) {
+        await client.query("ROLLBACK");
+        return false;
+      }
     }
     await client.query("COMMIT");
+    return true;
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;
@@ -2422,6 +2432,8 @@ export const reorderPropertyPhotos = async (photoIds) => {
     client.release();
   }
 };
+
+export const reorderPropertyPhotos = (propertyId, photoIds) => reorderRows("property_photos", propertyId, photoIds);
 
 export const getPropertySections = async (villaId) => {
   const sectionsResult = await pool.query(
@@ -2462,32 +2474,20 @@ export const createPropertySection = async ({ propertyId, sectionKey, sectionNam
   return result.rows[0];
 };
 
-export const deletePropertySection = async (sectionId) => {
+// A section of this villa only (#69): null when it has no such section.
+export const deletePropertySection = async (propertyId, sectionId) => {
   const result = await pool.query(
-    "DELETE FROM property_sections WHERE id = $1 RETURNING *",
-    [sectionId],
+    "DELETE FROM property_sections WHERE id = $1 AND property_id = $2 RETURNING *",
+    [sectionId, propertyId],
   );
   return result.rows[0] || null;
 };
 
-export const reorderPropertySections = async (sectionIds) => {
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-    for (let i = 0; i < sectionIds.length; i++) {
-      await client.query(
-        "UPDATE property_sections SET sort_order = $1 WHERE id = $2",
-        [i, sectionIds[i]],
-      );
-    }
-    await client.query("COMMIT");
-  } catch (error) {
-    await client.query("ROLLBACK");
-    throw error;
-  } finally {
-    client.release();
-  }
-};
+// True when the section is one of this villa's (#69).
+export const propertySectionExists = async (propertyId, sectionId) =>
+  (await pool.query("SELECT 1 FROM property_sections WHERE id = $1 AND property_id = $2", [sectionId, propertyId])).rowCount === 1;
+
+export const reorderPropertySections = (propertyId, sectionIds) => reorderRows("property_sections", propertyId, sectionIds);
 
 export const addSectionPhoto = async ({ propertyId, sectionId, imageUrl }) => {
   const maxOrder = await pool.query(
@@ -2504,10 +2504,11 @@ export const addSectionPhoto = async ({ propertyId, sectionId, imageUrl }) => {
   return result.rows[0];
 };
 
-export const deleteSectionPhoto = async (photoId) => {
+// A photo of this villa's section only (#69): null when there is no such photo.
+export const deleteSectionPhoto = async (propertyId, sectionId, photoId) => {
   const result = await pool.query(
-    "DELETE FROM property_photos WHERE id = $1 RETURNING *",
-    [photoId],
+    "DELETE FROM property_photos WHERE id = $1 AND property_id = $2 AND section_id = $3 RETURNING *",
+    [photoId, propertyId, sectionId],
   );
   return result.rows[0] || null;
 };

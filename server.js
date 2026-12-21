@@ -3,6 +3,7 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypt
 import { fileURLToPath } from "node:url";
 import express from "express";
 import cors from "cors";
+import helmet from "helmet";
 import dotenv from "dotenv";
 import bcrypt from "bcrypt";
 import jwt from "jsonwebtoken";
@@ -45,6 +46,7 @@ import {
   reorderPropertySections,
   addSectionPhoto,
   deleteSectionPhoto,
+  propertySectionExists,
   migrateVillaConfigsToNewTables,
   getDatePricingByVillaId,
   createPriceRules,
@@ -156,7 +158,6 @@ import {
   GOOGLE_STATE_MINUTES,
   googleSignInDecision,
   googleStateCookieOptions,
-  isSecret,
   newGoogleState,
   newSecret,
   readCookie,
@@ -164,8 +165,10 @@ import {
   sha256Hex,
 } from "./lib/googleSignIn.js";
 import { requireJwtSecret } from "./lib/secrets.js";
-import { limitSubjectOf, trustProxySetting } from "./lib/clientAddress.js";
-import { MAX_SIGNUPS_PER_IP_PER_HOUR } from "./lib/holds.js";
+import { LIMITS, TOO_MANY_REQUESTS } from "./lib/rateLimits.js";
+import { isAnswerError, unhandledErrorAnswer } from "./lib/httpErrors.js";
+import { corsOriginsFrom } from "./lib/corsOrigins.js";
+import { limitSubjectOf, trustProxyFromEnv } from "./lib/clientAddress.js";
 import { describeSchemaProblems } from "./lib/migrations.js";
 import { consecutiveRuns, eachNight, todayInVillaTz } from "./lib/dates.js";
 import { calendarDays } from "./lib/availability.js";
@@ -182,6 +185,7 @@ import {
   createOrderForBooking,
   handleWebhookEvent,
   REFUNDABLE_PROVIDERS,
+  refusedOutright,
   retryRefund,
   retryUnsentRefunds,
   sendRefunds,
@@ -212,6 +216,18 @@ import {
   externalCalendarSchema,
   paypalCaptureSchema,
   registrationSchema,
+  loginSchema,
+  googleExchangeSchema,
+  photoParamSchema,
+  photoUploadSchema,
+  photoOrderSchema,
+  sectionParamSchema,
+  sectionPhotoParamSchema,
+  sectionPhotoUploadSchema,
+  sectionSchema,
+  sectionOrderSchema,
+  reviewParamSchema,
+  reviewSchema,
   priceDatesSchema,
   priceRuleEditSchema,
   priceRuleParamSchema,
@@ -229,19 +245,23 @@ dotenv.config();
 const app = express();
 // req.ip is the guest's address behind TRUST_PROXY proxies (P1-8). Throws at
 // import for a setting that would let guests choose their own address.
-app.set("trust proxy", trustProxySetting(process.env.TRUST_PROXY));
+// A deployed site (https FRONTEND_ORIGIN) must set it, 0 for no proxy (P5-2).
+app.set("trust proxy", trustProxyFromEnv(process.env));
+const trustProxyGiven = String(process.env.TRUST_PROXY ?? "").trim() !== "";
 // Behind a proxy without TRUST_PROXY every guest has the proxy's address and
-// they all share one sign-up limit: said once in the log.
+// they all share every limit per address: said once in the log.
 let proxyWarningLogged = false;
 app.use((req, res, next) => {
-  if (!proxyWarningLogged && req.headers["x-forwarded-for"] && !app.get("trust proxy")) {
+  if (!proxyWarningLogged && req.headers["x-forwarded-for"] && !trustProxyGiven) {
     proxyWarningLogged = true;
     console.warn("[proxy] Requests arrive through a proxy (X-Forwarded-For) but TRUST_PROXY is not set: every guest shares the proxy's address. Set TRUST_PROXY (see .env.example).");
   }
   next();
 });
 const PORT = process.env.PORT || 4000;
-const ORIGIN = process.env.CORS_ORIGIN || "http://localhost:5173";
+// The sites whose pages may call the API (PLAN P5-2). Throws at import on a
+// value that is not a list of origins, so the server never boots open to all.
+const CORS_ORIGINS = corsOriginsFrom(process.env.CORS_ORIGIN);
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "http://localhost:5173";
 // Throws at import, so the server never boots without a real secret.
 const JWT_SECRET = requireJwtSecret(process.env);
@@ -331,7 +351,12 @@ const deliverEmailsSoon = () => {
 // cannot be turned back into links.
 const tokenHashOf = (token) => createHash("sha256").update(token, "utf8").digest("hex");
 
-app.use(cors({ origin: ORIGIN }));
+// Security headers (PLAN P5-2). No Cross-Origin-Opener-Policy: Google
+// sign-in's popup passes through /auth/google, and that header on its way
+// would cut the popup off from the tab that opened it (P5-1).
+app.use(helmet({ crossOriginOpenerPolicy: false }));
+// Only CORS_ORIGINS get the header that lets a page read the answer.
+app.use(cors({ origin: CORS_ORIGINS }));
 
 const parseJsonOrNull = (text) => {
   try {
@@ -380,7 +405,24 @@ app.post("/api/webhooks/paypal", express.raw({ type: () => true, limit: "1mb" })
   }
 });
 
-app.use(express.json({ limit: "100mb" }));
+// JSON bodies up to 1 MB (PLAN P5-2). Photos still come as data URLs until
+// P5-4 moves them to storage, so the photo uploads take up to 25 MB and the
+// villa configs (which may hold photos) keep the old 100 MB. Those routes read
+// their own body after sign-in and the host check, and never inflate a
+// compressed one: a small gzip body would otherwise grow to the limit before
+// anyone is signed in (P5-2 review). A body over its limit is a 413; a
+// compressed body on those routes is a 415.
+const villaConfigJson = express.json({ limit: "100mb", inflate: false });
+const photoJson = express.json({ limit: "25mb", inflate: false });
+const BIG_BODY_ROUTES = [
+  ["PUT", /^\/api\/villa-configs\/?$/i],
+  ["POST", /^\/api\/properties\/[^/]+\/photos\/?$/i],
+  ["POST", /^\/api\/properties\/[^/]+\/sections\/[^/]+\/photos\/?$/i],
+];
+const smallJson = express.json({ limit: "1mb" });
+app.use((req, res, next) =>
+  BIG_BODY_ROUTES.some(([method, path]) => req.method === method && path.test(req.path)) ? next() : smallJson(req, res, next),
+);
 
 // A 429 with Retry-After, in seconds.
 const sendTooMany = (res, retryAfterSeconds, body) => {
@@ -388,21 +430,39 @@ const sendTooMany = (res, retryAfterSeconds, body) => {
   return res.status(429).json({ ...body, retryAfterSeconds });
 };
 
-// One account created from this request's address (P1-8). Taken just before
-// the account is made; null when allowed, else the seconds until it would be.
+// A request of this one's network address against a limit (lib/rateLimits.js,
+// P1-8, P5-2): { allowed } or { allowed: false, retryAfterSeconds }.
 let unknownAddressLogged = false;
-const signupRefusedFor = async (req) => {
+const takeAddressSlot = (req, rule) => {
   const subject = limitSubjectOf(req.ip);
   if (subject === "unknown" && !unknownAddressLogged) {
     unknownAddressLogged = true;
-    console.warn("[proxy] A guest's address could not be read; such guests share one sign-up limit. Check TRUST_PROXY and the proxy's X-Forwarded-For.");
+    console.warn("[proxy] A guest's address could not be read; such guests share one limit. Check TRUST_PROXY and the proxy's X-Forwarded-For.");
   }
-  const slot = await takeRateLimitSlot({
-    bucket: "signup-ip",
-    subject,
-    limit: MAX_SIGNUPS_PER_IP_PER_HOUR,
-    windowMinutes: 60,
-  });
+  return takeRateLimitSlot({ ...rule, subject });
+};
+
+// Middleware: past `rule`'s limit for this address, `refuse` answers (a 429
+// in JSON unless the route is one a browser opens) with Retry-After set.
+const tooManyJson = (req, res, retryAfterSeconds) =>
+  sendTooMany(res, retryAfterSeconds, { error: TOO_MANY_REQUESTS, code: "TOO_MANY_REQUESTS" });
+const limitRequests = (rule, refuse = tooManyJson) => async (req, res, next) => {
+  try {
+    const slot = await takeAddressSlot(req, rule);
+    if (slot.allowed) return next();
+    res.set("Retry-After", String(slot.retryAfterSeconds));
+    return refuse(req, res, slot.retryAfterSeconds);
+  } catch (error) {
+    console.error(`[limits] ${rule.bucket} could not be counted:`, error.message);
+    return res.status(503).json({ error: "The server is busy. Please try again in a moment." });
+  }
+};
+
+// One account created from this request's address (P1-8). Taken just before
+// the account is made, so a refused or mistaken sign-up uses no slot; null
+// when allowed, else the seconds until it would be.
+const signupRefusedFor = async (req) => {
+  const slot = await takeAddressSlot(req, LIMITS.signup);
   return slot.allowed ? null : slot.retryAfterSeconds;
 };
 const TOO_MANY_SIGNUPS = "Too many accounts were created from your network in the last hour. Please try again later.";
@@ -759,13 +819,9 @@ app.get("/api/health", (req, res) => {
   res.json({ status: "ok" });
 });
 
-app.post("/api/auth/register", async (req, res) => {
-  const { name, email, password } = req.body;
-  if (!name || !email || !password) {
-    return res.status(400).json({ error: "Missing registration fields" });
-  }
+app.post("/api/auth/register", limitRequests(LIMITS.register), async (req, res) => {
   // The site emails this address (P4-7): one plain address only.
-  const checked = validInput(res, registrationSchema, { email });
+  const checked = validInput(res, registrationSchema, req.body);
   if (!checked) return;
 
   try {
@@ -778,8 +834,8 @@ app.post("/api/auth/register", async (req, res) => {
       return sendTooMany(res, retryAfterSeconds, { error: TOO_MANY_SIGNUPS, code: "TOO_MANY_SIGNUPS" });
     }
 
-    const passwordHash = await bcrypt.hash(password, SALT_ROUNDS);
-    const user = await createUser({ name, email: checked.email, password_hash: passwordHash });
+    const passwordHash = await bcrypt.hash(checked.password, SALT_ROUNDS);
+    const user = await createUser({ name: checked.name, email: checked.email, password_hash: passwordHash });
     const token = createToken(user);
     // The link that confirms the address goes out after the answer (P4-7).
     const verificationEmailSent = await sendEmailConfirmation(user);
@@ -790,11 +846,10 @@ app.post("/api/auth/register", async (req, res) => {
   }
 });
 
-app.post("/api/auth/login", async (req, res) => {
-  const { email, password } = req.body;
-  if (!email || !password) {
-    return res.status(400).json({ error: "Missing login credentials" });
-  }
+app.post("/api/auth/login", limitRequests(LIMITS.login), async (req, res) => {
+  const input = validInput(res, loginSchema, req.body);
+  if (!input) return;
+  const { email, password } = input;
 
   try {
     const user = await getUserByEmail(email);
@@ -828,7 +883,10 @@ const googleSignInEnded = (res, outcome) =>
   res.redirect(`${FRONTEND_ORIGIN}/signin/google#${new URLSearchParams(outcome).toString()}`);
 
 // Google OAuth: send the guest to Google's consent screen.
-app.get("/auth/google", (req, res) => {
+// Past its limit, a sign-in ends on the site's page, which says why.
+const googleSignInLimit = limitRequests(LIMITS.googleSignIn, (req, res) => googleSignInEnded(res, { error: "TOO_MANY_REQUESTS" }));
+
+app.get("/auth/google", googleSignInLimit, (req, res) => {
   if (!GOOGLE_CLIENT_ID) return res.status(500).send("Google OAuth is not configured.");
   const state = newGoogleState(req.query.challenge);
   if (!state) return res.status(400).send("Please start Google sign-in from the site.");
@@ -847,7 +905,7 @@ app.get("/auth/google", (req, res) => {
 // Google OAuth callback: only for the sign-in this browser started (state),
 // then trade Google's code for an id token, ask Google what it says, find,
 // link or make the account, and end on the site with a one-time code.
-app.get("/auth/google/callback", async (req, res) => {
+app.get("/auth/google/callback", googleSignInLimit, async (req, res) => {
   if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) return res.status(500).send("Google OAuth not configured");
   const { state, code } = req.query;
   // A link to here from elsewhere does not end a sign-in under way: the cookie
@@ -921,11 +979,10 @@ const GOOGLE_CODE_GONE = "This sign-in has expired or was already used. Please s
 
 // Trades the one-time code a Google sign-in ended with, and the secret of the
 // browser that started it, for the sign-in token. A code works once.
-app.post("/api/auth/google/exchange", async (req, res) => {
-  const { code, verifier } = req.body ?? {};
-  if (!isSecret(code) || !isSecret(verifier)) {
-    return res.status(400).json({ error: GOOGLE_CODE_GONE, code: "GOOGLE_CODE_INVALID" });
-  }
+app.post("/api/auth/google/exchange", limitRequests(LIMITS.googleExchange), async (req, res) => {
+  const { data: input } = checkInput(googleExchangeSchema, req.body);
+  if (!input) return res.status(400).json({ error: GOOGLE_CODE_GONE, code: "GOOGLE_CODE_INVALID" });
+  const { code, verifier } = input;
   try {
     const user = await redeemGoogleSignInCode({ codeHash: sha256Hex(code), challenge: sha256Hex(verifier) });
     if (!user) return res.status(400).json({ error: GOOGLE_CODE_GONE, code: "GOOGLE_CODE_INVALID" });
@@ -980,7 +1037,7 @@ const sendEmailConfirmation = async (user) => {
 
 // Opens a confirmation link: once, before it expires, and only for the
 // address it was sent to. It does not sign in.
-app.post("/api/auth/verify-email", async (req, res) => {
+app.post("/api/auth/verify-email", limitRequests(LIMITS.verifyLink), async (req, res) => {
   const input = validInput(res, emailVerificationSchema, req.body);
   if (!input) return;
   try {
@@ -1056,7 +1113,7 @@ app.get("/api/villa-configs", async (req, res) => {
   }
 });
 
-app.put("/api/villa-configs", authenticate, requireRole("host", "admin"), async (req, res) => {
+app.put("/api/villa-configs", authenticate, requireRole("host", "admin"), villaConfigJson, async (req, res) => {
   const { configs } = req.body || {};
   if (!configs || typeof configs !== "object") {
     return res.status(400).json({ error: "Invalid config payload" });
@@ -1090,7 +1147,7 @@ app.put("/api/villa-configs", authenticate, requireRole("host", "admin"), async 
     console.log("[PUT villa-configs] SUCCESS");
     res.json({ success: true });
   } catch (error) {
-    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
     console.error("[PUT villa-configs] FAILED:", error.message);
     res.status(500).json({ error: "Failed to save villa configs" });
   }
@@ -1125,7 +1182,7 @@ app.put("/api/properties/:villaId", authenticate, requireRole("host", "admin"), 
     if (!property) return res.status(404).json({ error: "Property not found" });
     res.json({ property });
   } catch (error) {
-    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
     console.error("[PUT /api/properties/:villaId] FAILED:", error.message);
     res.status(500).json({ error: "Failed to save prices" });
   }
@@ -1145,21 +1202,28 @@ app.get("/api/properties/:villaId/photos", async (req, res) => {
   }
 });
 
-app.post("/api/properties/:villaId/photos", authenticate, requireRole("host", "admin"), async (req, res) => {
+// The villa in the path, or null after answering 404. Photo and section
+// changes act only on it (#69).
+const propertyFor = async (req, res) => {
+  const property = await getPropertyByVillaId(req.params.villaId);
+  if (!property) res.status(404).json({ error: "Property not found" });
+  return property;
+};
+
+app.post("/api/properties/:villaId/photos", authenticate, requireRole("host", "admin"), photoJson, async (req, res) => {
+  const input = validInput(res, photoUploadSchema, req.body);
+  if (!input) return;
   try {
-    const property = await getPropertyByVillaId(req.params.villaId);
-    if (!property) {
-      return res.status(404).json({ error: "Property not found" });
-    }
-    const { image_url, is_cover, section_id } = req.body;
-    if (!image_url) {
-      return res.status(400).json({ error: "image_url is required" });
+    const property = await propertyFor(req, res);
+    if (!property) return;
+    if (input.section_id && !(await propertySectionExists(property.id, input.section_id))) {
+      return res.status(400).json({ error: "section_id: must be a section of this villa" });
     }
     const photo = await addPropertyPhoto({
       propertyId: property.id,
-      sectionId: section_id || null,
-      imageUrl: image_url,
-      isCover: is_cover || false,
+      sectionId: input.section_id ?? null,
+      imageUrl: input.image_url,
+      isCover: input.is_cover ?? false,
     });
     res.status(201).json(photo);
   } catch (error) {
@@ -1169,8 +1233,12 @@ app.post("/api/properties/:villaId/photos", authenticate, requireRole("host", "a
 });
 
 app.delete("/api/properties/:villaId/photos/:photoId", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const params = validInput(res, photoParamSchema, req.params);
+  if (!params) return;
   try {
-    const photo = await deletePropertyPhoto(parseInt(req.params.photoId));
+    const property = await propertyFor(req, res);
+    if (!property) return;
+    const photo = await deletePropertyPhoto(property.id, params.photoId);
     if (!photo) {
       return res.status(404).json({ error: "Photo not found" });
     }
@@ -1182,12 +1250,12 @@ app.delete("/api/properties/:villaId/photos/:photoId", authenticate, requireRole
 });
 
 app.post("/api/properties/:villaId/photos/:photoId/set-cover", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const params = validInput(res, photoParamSchema, req.params);
+  if (!params) return;
   try {
-    const property = await getPropertyByVillaId(req.params.villaId);
-    if (!property) {
-      return res.status(404).json({ error: "Property not found" });
-    }
-    const photo = await setPropertyCover(property.id, parseInt(req.params.photoId));
+    const property = await propertyFor(req, res);
+    if (!property) return;
+    const photo = await setPropertyCover(property.id, params.photoId);
     if (!photo) {
       return res.status(404).json({ error: "Photo not found" });
     }
@@ -1199,12 +1267,14 @@ app.post("/api/properties/:villaId/photos/:photoId/set-cover", authenticate, req
 });
 
 app.put("/api/properties/:villaId/photos/reorder", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const input = validInput(res, photoOrderSchema, req.body);
+  if (!input) return;
   try {
-    const { photo_ids } = req.body;
-    if (!Array.isArray(photo_ids)) {
-      return res.status(400).json({ error: "photo_ids array is required" });
+    const property = await propertyFor(req, res);
+    if (!property) return;
+    if (!(await reorderPropertyPhotos(property.id, input.photo_ids))) {
+      return res.status(400).json({ error: "photo_ids: must be this villa's photos" });
     }
-    await reorderPropertyPhotos(photo_ids);
     res.json({ success: true });
   } catch (error) {
     console.error("[PUT /api/properties/:villaId/photos/reorder] FAILED:", error.message);
@@ -1227,19 +1297,15 @@ app.get("/api/properties/:villaId/sections", async (req, res) => {
 });
 
 app.post("/api/properties/:villaId/sections", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const input = validInput(res, sectionSchema, req.body);
+  if (!input) return;
   try {
-    const property = await getPropertyByVillaId(req.params.villaId);
-    if (!property) {
-      return res.status(404).json({ error: "Property not found" });
-    }
-    const { section_key, section_name } = req.body;
-    if (!section_key || !section_name) {
-      return res.status(400).json({ error: "section_key and section_name are required" });
-    }
+    const property = await propertyFor(req, res);
+    if (!property) return;
     const section = await createPropertySection({
       propertyId: property.id,
-      sectionKey: section_key,
-      sectionName: section_name,
+      sectionKey: input.section_key,
+      sectionName: input.section_name,
     });
     res.status(201).json(section);
   } catch (error) {
@@ -1249,8 +1315,12 @@ app.post("/api/properties/:villaId/sections", authenticate, requireRole("host", 
 });
 
 app.delete("/api/properties/:villaId/sections/:sectionId", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const params = validInput(res, sectionParamSchema, req.params);
+  if (!params) return;
   try {
-    const section = await deletePropertySection(parseInt(req.params.sectionId));
+    const property = await propertyFor(req, res);
+    if (!property) return;
+    const section = await deletePropertySection(property.id, params.sectionId);
     if (!section) {
       return res.status(404).json({ error: "Section not found" });
     }
@@ -1262,12 +1332,14 @@ app.delete("/api/properties/:villaId/sections/:sectionId", authenticate, require
 });
 
 app.put("/api/properties/:villaId/sections/reorder", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const input = validInput(res, sectionOrderSchema, req.body);
+  if (!input) return;
   try {
-    const { section_ids } = req.body;
-    if (!Array.isArray(section_ids)) {
-      return res.status(400).json({ error: "section_ids array is required" });
+    const property = await propertyFor(req, res);
+    if (!property) return;
+    if (!(await reorderPropertySections(property.id, input.section_ids))) {
+      return res.status(400).json({ error: "section_ids: must be this villa's sections" });
     }
-    await reorderPropertySections(section_ids);
     res.json({ success: true });
   } catch (error) {
     console.error("[PUT /api/properties/:villaId/sections/reorder] FAILED:", error.message);
@@ -1275,20 +1347,21 @@ app.put("/api/properties/:villaId/sections/reorder", authenticate, requireRole("
   }
 });
 
-app.post("/api/properties/:villaId/sections/:sectionId/photos", authenticate, requireRole("host", "admin"), async (req, res) => {
+app.post("/api/properties/:villaId/sections/:sectionId/photos", authenticate, requireRole("host", "admin"), photoJson, async (req, res) => {
+  const params = validInput(res, sectionParamSchema, req.params);
+  if (!params) return;
+  const input = validInput(res, sectionPhotoUploadSchema, req.body);
+  if (!input) return;
   try {
-    const property = await getPropertyByVillaId(req.params.villaId);
-    if (!property) {
-      return res.status(404).json({ error: "Property not found" });
-    }
-    const { image_url } = req.body;
-    if (!image_url) {
-      return res.status(400).json({ error: "image_url is required" });
+    const property = await propertyFor(req, res);
+    if (!property) return;
+    if (!(await propertySectionExists(property.id, params.sectionId))) {
+      return res.status(404).json({ error: "Section not found" });
     }
     const photo = await addSectionPhoto({
       propertyId: property.id,
-      sectionId: parseInt(req.params.sectionId),
-      imageUrl: image_url,
+      sectionId: params.sectionId,
+      imageUrl: input.image_url,
     });
     res.status(201).json(photo);
   } catch (error) {
@@ -1298,8 +1371,12 @@ app.post("/api/properties/:villaId/sections/:sectionId/photos", authenticate, re
 });
 
 app.delete("/api/properties/:villaId/sections/:sectionId/photos/:photoId", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const params = validInput(res, sectionPhotoParamSchema, req.params);
+  if (!params) return;
   try {
-    const photo = await deleteSectionPhoto(parseInt(req.params.photoId));
+    const property = await propertyFor(req, res);
+    if (!property) return;
+    const photo = await deleteSectionPhoto(property.id, params.sectionId, params.photoId);
     if (!photo) {
       return res.status(404).json({ error: "Photo not found" });
     }
@@ -1426,7 +1503,10 @@ const notFoundText = (res) => res.status(404).type("text/plain").send("Not found
 // host's own blocks as all-day "Not available" events. Nothing about guests or
 // bookings (invariant 10). The token is the only key; a wrong one is the same
 // 404 as an unknown villa.
-app.get("/ical/:villaId/:token.ics", async (req, res) => {
+app.get(
+  "/ical/:villaId/:token.ics",
+  limitRequests(LIMITS.calendarExport, (req, res) => res.status(429).type("text/plain").send(TOO_MANY_REQUESTS)),
+  async (req, res) => {
   const { villaId, token } = req.params;
   res.set("Cache-Control", "no-store");
   res.set("X-Robots-Tag", "noindex");
@@ -1548,7 +1628,7 @@ app.post("/api/properties/:villaId/ical/calendars", authenticate, requireRole("h
     const sync = syncOutcomeView(await syncExternalCalendar(await getExternalCalendar(villaId, calendarId)));
     res.status(201).json({ calendar: calendarView(await getExternalCalendar(villaId, calendarId)), sync });
   } catch (error) {
-    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
     console.error("Failed to add a channel calendar:", error.message);
     res.status(500).json({ error: "Failed to add the channel calendar" });
   }
@@ -1563,7 +1643,7 @@ app.delete("/api/properties/:villaId/ical/calendars/:calendarId", authenticate, 
     if (!removed) return res.status(404).json({ error: "Channel calendar not found" });
     res.json({ success: true, removedStays: removed.removedStays });
   } catch (error) {
-    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
     console.error("Failed to remove a channel calendar:", error.message);
     res.status(500).json({ error: "Failed to remove the channel calendar" });
   }
@@ -1586,7 +1666,7 @@ app.post("/api/properties/:villaId/ical/calendars/:calendarId/sync", authenticat
     const status = outcome.ok ? 200 : outcome.needsConfirmation ? 409 : 502;
     res.status(status).json({ ...outcome, calendar: after && calendarView(after) });
   } catch (error) {
-    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
     console.error("Channel calendar sync failed:", error.message);
     res.status(500).json({ error: "Failed to sync the channel calendar" });
   }
@@ -1629,7 +1709,7 @@ app.get("/api/properties/:villaId/competitors", authenticate, requireRole("host"
   try {
     res.json(await competitorReport(req.params.villaId));
   } catch (error) {
-    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
     console.error("Failed to load comparable listings:", error.message);
     res.status(500).json({ error: "Failed to load comparable listings" });
   }
@@ -1644,7 +1724,7 @@ app.post("/api/properties/:villaId/competitors", authenticate, requireRole("host
     const row = await createCompetitorListing(villaId, fields, MAX_COMPETITORS_PER_VILLA);
     res.status(201).json(withListing(await competitorReport(villaId), row.id));
   } catch (error) {
-    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
     console.error("Failed to add a comparable listing:", error.message);
     res.status(500).json({ error: "Failed to add the listing" });
   }
@@ -1661,7 +1741,7 @@ app.put("/api/properties/:villaId/competitors/:listingId", authenticate, require
     if (!row) return res.status(404).json(LISTING_NOT_FOUND);
     res.json(withListing(await competitorReport(villaId), row.id));
   } catch (error) {
-    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
     console.error("Failed to save a comparable listing:", error.message);
     res.status(500).json({ error: "Failed to save the listing" });
   }
@@ -1675,7 +1755,7 @@ app.delete("/api/properties/:villaId/competitors/:listingId", authenticate, requ
     if (!(await deleteCompetitorListing(villaId, param.listingId))) return res.status(404).json(LISTING_NOT_FOUND);
     res.json(await competitorReport(villaId));
   } catch (error) {
-    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
     console.error("Failed to remove a comparable listing:", error.message);
     res.status(500).json({ error: "Failed to remove the listing" });
   }
@@ -1735,7 +1815,7 @@ app.post("/api/properties/:villaId/competitors/advice", authenticate, requireRol
       basedOn: { similarCount: report.comparison.similarCount, staleCount: report.comparison.staleCount },
     });
   } catch (error) {
-    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
     console.error("Price summary failed:", error.message);
     res.status(500).json({ error: "Failed to write the price summary" });
   } finally {
@@ -1794,7 +1874,7 @@ app.post("/api/properties/:villaId/competitors/extract", authenticate, requireRo
     }
     res.json({ ...extracted, model: answer.model });
   } catch (error) {
-    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
     console.error("Reading a listing failed:", error.message);
     res.status(500).json({ error: "Failed to read the listing" });
   } finally {
@@ -1838,7 +1918,7 @@ app.get("/api/properties/:villaId/calendar", async (req, res) => {
       })),
     });
   } catch (error) {
-    if (error.status) {
+    if (isAnswerError(error)) {
       return res.status(error.status).json({ error: error.message });
     }
     console.error("Calendar failed:", error);
@@ -1889,7 +1969,7 @@ app.get("/api/properties/:villaId/host-calendar", authenticate, requireRole("hos
       })),
     });
   } catch (error) {
-    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
     console.error("Host calendar failed:", error.message);
     res.status(500).json({ error: "Failed to load the calendar" });
   }
@@ -1952,7 +2032,7 @@ app.post("/api/properties/:villaId/pricing", authenticate, requireRole("host", "
     }
     res.status(201).json(byDates ? { rules: saved.rules } : saved.rules[0]);
   } catch (error) {
-    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
     console.error("Failed to save a price rule:", error.message);
     res.status(500).json({ error: "Failed to save the price" });
   }
@@ -1970,7 +2050,7 @@ app.put("/api/properties/:villaId/pricing/:pricingId", authenticate, requireRole
     if (saved.conflicts) return priceRuleConflict(res, daysOfRange(fields.startDate, fields.endDate), saved.conflicts);
     res.json(saved.rule);
   } catch (error) {
-    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
     console.error("Failed to edit a price rule:", error.message);
     res.status(500).json({ error: "Failed to save the price" });
   }
@@ -1983,7 +2063,7 @@ app.delete("/api/properties/:villaId/pricing/:pricingId", authenticate, requireR
     if (!(await deletePriceRule(req.params.villaId, param.pricingId))) return res.status(404).json(PRICE_RULE_NOT_FOUND);
     res.json({ success: true });
   } catch (error) {
-    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
     console.error("Failed to remove a price rule:", error.message);
     res.status(500).json({ error: "Failed to remove the price" });
   }
@@ -2026,7 +2106,7 @@ app.post("/api/properties/:villaId/seasons", authenticate, requireRole("host", "
     if (saved.conflicts) return seasonConflict(res, saved.conflicts);
     res.status(201).json(saved.season);
   } catch (error) {
-    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
     console.error("Failed to save a season:", error.message);
     res.status(500).json({ error: "Failed to save the season" });
   }
@@ -2045,7 +2125,7 @@ app.put("/api/properties/:villaId/seasons/:seasonId", authenticate, requireRole(
     if (saved.conflicts) return seasonConflict(res, saved.conflicts);
     res.json(saved.season);
   } catch (error) {
-    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
     console.error("Failed to edit a season:", error.message);
     res.status(500).json({ error: "Failed to save the season" });
   }
@@ -2058,7 +2138,7 @@ app.delete("/api/properties/:villaId/seasons/:seasonId", authenticate, requireRo
     if (!(await deleteSeason(req.params.villaId, param.seasonId))) return res.status(404).json(SEASON_NOT_FOUND);
     res.json({ success: true });
   } catch (error) {
-    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
     console.error("Failed to remove a season:", error.message);
     res.status(500).json({ error: "Failed to remove the season" });
   }
@@ -2086,7 +2166,7 @@ app.post("/api/quotes", async (req, res) => {
       },
     });
   } catch (error) {
-    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
     console.error("Failed to quote:", error);
     res.status(500).json({ error: "Failed to quote" });
   }
@@ -2152,7 +2232,7 @@ app.post("/api/bookings", authenticate, async (req, res) => {
   } catch (error) {
     // 409 HOLD_ENDED and 429 TOO_MANY_HOLDS say when to try again (P1-8).
     if (error.retryAfterSeconds) res.set("Retry-After", String(error.retryAfterSeconds));
-    if (error.status) {
+    if (isAnswerError(error)) {
       return res.status(error.status).json({
         error: error.message,
         ...(error.code ? { code: error.code } : {}),
@@ -2422,7 +2502,7 @@ const bookingIdOfViewToken = (req) => {
 // Opens an emailed link: once, before it expires. Gives the booking's page
 // and a view token that shows it again for an hour (GET /api/booking-view);
 // it does not sign in, so paying or cancelling still needs the guest's account.
-app.post("/api/booking-access", async (req, res) => {
+app.post("/api/booking-access", limitRequests(LIMITS.bookingLink), async (req, res) => {
   const input = validInput(res, bookingAccessSchema, req.body);
   if (!input) return;
   const gone = () =>
@@ -2468,6 +2548,18 @@ const PROVIDER_UNREACHABLE = {
   error: "We could not get an answer from PayPal. Please try again in a moment; you will not be charged twice.",
   code: "PAYMENT_PROVIDER_ERROR",
 };
+// PayPal said a definite no (refusedOutright), so nothing was taken. Never
+// PayPal's own words or status (P5-2). A capture refusal is a 4xx, so the
+// payment page does not tell the guest to check for a charge that never
+// happened and resend the same refused capture (P5-2 review).
+const ORDER_REFUSED = {
+  error: "PayPal could not start this payment, and you have not been charged. Please try again later or contact the host.",
+  code: "PAYMENT_NOT_STARTED",
+};
+const CAPTURE_REFUSED = {
+  error: "PayPal did not take this payment, so you have not been charged. Please go back to the calendar and try again.",
+  code: "PAYMENT_NOT_COMPLETED",
+};
 
 // Creates a PayPal order for the booking's stored total (PLAN P3-3). Only its
 // guest may pay; anything the client sends about amounts is ignored
@@ -2490,9 +2582,10 @@ app.post("/api/bookings/:id/paypal-order", authenticate, async (req, res) => {
     }
     res.status(201).json({ orderId: result.orderId });
   } catch (error) {
-    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
     if (error instanceof PaymentProviderError) {
       console.error("[payments] PayPal order failed:", error.message, error.debugId ?? "");
+      if (refusedOutright(error)) return res.status(422).json(ORDER_REFUSED);
       return res.status(502).json(PROVIDER_UNREACHABLE);
     }
     console.error("Failed to create PayPal order:", error);
@@ -2532,8 +2625,12 @@ app.post("/api/bookings/:id/paypal-capture", authenticate, async (req, res) => {
     deliverEmailsSoon();
   } catch (error) {
     // 503 when the villa's locks were busy: nothing was captured, try again.
-    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
     if (error instanceof PaymentProviderError) {
+      if (refusedOutright(error)) {
+        console.error("[payments] PayPal refused the capture:", error.message, error.debugId ?? "");
+        return res.status(422).json(CAPTURE_REFUSED);
+      }
       console.error("[payments] PayPal capture got no answer:", error.message, error.debugId ?? "");
       return res.status(502).json(PROVIDER_UNREACHABLE);
     }
@@ -2662,7 +2759,7 @@ app.post("/api/bookings/:id/cancel", authenticate, async (req, res) => {
     deliverEmailsSoon();
   } catch (error) {
     // 503 when the booking stayed locked too long (a slow capture): nothing changed.
-    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
     console.error("Failed to cancel booking:", error);
     res.status(500).json({ error: "Failed to cancel booking" });
   }
@@ -2831,7 +2928,7 @@ app.post("/api/refunds/:id/retry", authenticate, requireRole("host", "admin"), a
     res.json({ refund: refundView(result.refund) });
     deliverEmailsSoon();
   } catch (error) {
-    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
     console.error("Failed to retry a refund:", error);
     res.status(500).json({ error: "Failed to retry the refund" });
   }
@@ -3027,7 +3124,7 @@ app.post("/api/bookings/:id/messages", authenticate, async (req, res) => {
     res.status(201).json({ message: messageView(message) });
     if (mailer) deliverEmailsLater();
   } catch (error) {
-    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
     console.error("Failed to send a message:", error);
     res.status(500).json({ error: "Failed to send the message" });
   }
@@ -3107,7 +3204,7 @@ app.post("/api/message-templates", authenticate, requireRole("host", "admin"), a
     if (!saved) return res.status(409).json({ error: `You can keep up to ${SAVED_REPLIES_MAX} saved replies. Delete one first.` });
     res.status(201).json({ template: savedReplyView(saved) });
   } catch (error) {
-    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
     console.error("Failed to add a saved reply:", error);
     res.status(500).json({ error: "Failed to save the reply" });
   }
@@ -3190,10 +3287,8 @@ app.get("/api/properties/:villaId/reviews", async (req, res) => {
 });
 
 app.post("/api/properties/:villaId/reviews", authenticate, async (req, res) => {
-  const { rating, comment } = req.body;
-  if (!rating || rating < 1 || rating > 5 || !comment || !comment.trim()) {
-    return res.status(400).json({ error: "Valid rating (1-5) and comment are required" });
-  }
+  const input = validInput(res, reviewSchema, req.body);
+  if (!input) return;
   try {
     const stayed = await hasCompletedBooking(req.params.villaId, req.user.id);
     if (!stayed) {
@@ -3203,8 +3298,8 @@ app.post("/api/properties/:villaId/reviews", authenticate, async (req, res) => {
       villaId: req.params.villaId,
       guestId: req.user.id,
       guestName: req.user.name,
-      rating: Number(rating),
-      comment: comment.trim(),
+      rating: input.rating,
+      comment: input.comment,
     });
     res.status(201).json({ review });
   } catch (error) {
@@ -3214,16 +3309,12 @@ app.post("/api/properties/:villaId/reviews", authenticate, async (req, res) => {
 });
 
 app.put("/api/reviews/:reviewId", authenticate, async (req, res) => {
-  const { rating, comment } = req.body;
-  if (!rating || rating < 1 || rating > 5 || !comment || !comment.trim()) {
-    return res.status(400).json({ error: "Valid rating (1-5) and comment are required" });
-  }
+  const params = validInput(res, reviewParamSchema, req.params);
+  if (!params) return;
+  const input = validInput(res, reviewSchema, req.body);
+  if (!input) return;
   try {
-    const review = await updateVillaReview(
-      parseInt(req.params.reviewId),
-      req.user.id,
-      { rating: Number(rating), comment: comment.trim() },
-    );
+    const review = await updateVillaReview(params.reviewId, req.user.id, input);
     if (!review) {
       return res.status(404).json({ error: "Review not found or not yours to edit" });
     }
@@ -3235,11 +3326,10 @@ app.put("/api/reviews/:reviewId", authenticate, async (req, res) => {
 });
 
 app.delete("/api/reviews/:reviewId", authenticate, async (req, res) => {
+  const params = validInput(res, reviewParamSchema, req.params);
+  if (!params) return;
   try {
-    const review = await deleteVillaReview(
-      parseInt(req.params.reviewId),
-      req.user.id,
-    );
+    const review = await deleteVillaReview(params.reviewId, req.user.id);
     if (!review) {
       return res.status(404).json({ error: "Review not found or not yours to delete" });
     }
@@ -3256,11 +3346,10 @@ app.use((err, req, res, _next) => {
   // Express and its body parser mark bad requests with a 4xx status: a path
   // whose percent-encoding cannot be decoded, a body that is not JSON. They
   // are the client's mistake, not a server error (P1-5).
-  if (Number.isInteger(err.status) && err.status >= 400 && err.status < 500) {
-    return res.status(err.status).json({ error: err.expose ? err.message : "Invalid request" });
-  }
-  console.error("Unhandled error:", err);
-  res.status(500).json({ error: err.message || "Internal server error" });
+  // A server error tells the guest nothing of its cause; the log has it (P5-2).
+  const { status, body } = unhandledErrorAnswer(err);
+  if (status >= 500) console.error("Unhandled error:", err);
+  res.status(status).json(body);
 });
 
 // Checks that the database schema matches sql/migrations (read-only: booting
