@@ -34,7 +34,7 @@ before(async () => {
   server.setMailer(mailer);
   hostAccounts = await import("../lib/hostAccounts.js");
 });
-after(() => env.stop());
+after(() => env?.stop());
 
 const GOOD_PASSWORD = "plumeria-sunset-42";
 const from = (address, options = {}) => ({ ...options, headers: { ...(options.headers ?? {}), "X-Forwarded-For": address } });

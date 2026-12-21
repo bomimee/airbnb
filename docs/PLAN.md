@@ -71,7 +71,7 @@ P0-1로 예약 생성이 동작하면서 그동안 500 뒤에 가려져 있던 �
 23. (C) 결제 엔드포인트가 클라이언트가 보낸 `currency`를 청구 통화로 썼다(USD 센트 금액에 `krw`를 붙이면 $1,000 숙박이 약 $70로 청구). Stripe 제거(P0-5)로 해소. PayPal은 서버 견적의 통화만 쓴다 → P3-3
 24. (C) 가용성 엔드포인트는 입력을 검증하지 않는다. 뒤집힌 구간(체크아웃 < 체크인)은 확정 예약과 겹쳐도 `available:true`다. 없는 빌라, 과거 날짜, PG만 해석하는 형식(`today`, `20310708`)도 받는다. 프론트는 현재 이 엔드포인트를 쓰지 않는다. → P1-3, P1-5 (P1-3에서 해소: 잘못된 형식·뒤집힌 구간은 400, 없는 빌라는 404, 과거 체크인은 `available:false`)
 25. (C) 결제 화면이 이중 제출을 막지 않아 결제 요청 두 개와 pending 두 건이 생길 수 있었다. Stripe 결제 화면과 함께 제거(P0-5). PayPal 버튼도 첫 클릭에 잠근다 → P3-3
-26. (T) `npm test -- --test-name-pattern=...`로 부분 실행하면 걸러진 테스트 파일이 `after(() => env.stop())`에서 `TypeError`로 실패하고 종료 코드가 1이 된다(`before`가 실행되지 않아 `env`가 없음). → P6-2
+26. (T) `npm test -- --test-name-pattern=...`로 부분 실행하면 걸러진 테스트 파일이 `after(() => env.stop())`에서 `TypeError`로 실패하고 종료 코드가 1이 된다(`before`가 실행되지 않아 `env`가 없음). → P6-2 (2026-12-21 해결: P6-2. 남은 세 파일(accounts·booking-details·email-verification)도 `env?.stop()`으로 바꿨고, [tests/testFiles.test.js](../tests/testFiles.test.js)가 `env.stop(`을 쓰는 테스트 파일을 막는다)
 
 **P0-2 리뷰에서 추가로 확인 (2026-12-10)**
 
@@ -1048,9 +1048,18 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
     - 소유자 확인 필요:
       - 배포 때 030을 적용한다(029 다음). 서버는 적용 전에는 부팅하지 않는다.
       - 패키지 이름이 바뀌어 `package-lock.json`도 바뀌었다. 배포 환경은 `npm ci`로 설치한다.
-- [ ] **P6-2 CI.** GitHub Actions: `npm ci` → `npm run verify`. main 보호.
+- [x] **P6-2 CI.** GitHub Actions: `npm ci` → `npm run verify`. main 보호.
   - 관찰(2026-12-10, P0-1 중): Windows에서 `npm run verify` 1회가 `smoke.test.js` **파일 단위** `not ok`로 실패했다. 파일 안의 테스트 4개는 모두 통과했고 재실행 2회에서는 재현되지 않았다. 임베디드 PG 기동·종료(`--test-force-exit`, io worker) 쪽 간헐 문제로 추정. CI에서 재현되면 원인을 조사하고, 그 전에는 재실행으로 판정하지 말고 실패 출력을 남긴다.
   - 테스트 파일의 `after(() => env.stop())`를 `env?.stop()`으로 바꿔 부분 실행(`--test-name-pattern`)이 걸러진 파일 때문에 실패하지 않게 한다(결함 #26). CI 전에 끝내야 하고, 작업 루프에서 자주 쓰는 명령이라 더 일찍 해도 된다.
+  - 결과(2026-12-21):
+    - [.github/workflows/ci.yml](../.github/workflows/ci.yml): pull request, `main` 푸시, 수동 실행 때 ubuntu-latest·Node 24에서 `npm ci` → `npm run verify`. 권한은 저장소 읽기만이고 비밀값을 쓰지 않는다(테스트는 결제사·메일·Claude·사진 저장소를 끄고 임시 PostgreSQL만 쓴다). 같은 브랜치의 이전 실행은 취소하고, 30분이 넘으면 멈춘다. 실패하면 `.test-tools/last-test-run.tap`을 artifact `test-run-tap`(14일)으로 남긴다. 위 관찰처럼 재실행으로 판정하지 않고 그 출력을 본다.
+    - #26 해결: 남은 세 파일의 `after`를 `env?.stop()`으로 바꿨다. 새 [tests/testFiles.test.js](../tests/testFiles.test.js)가 다시 생기지 않게 막는다. 고치기 전 `npm test -- --test-name-pattern=...`는 세 파일의 TypeError로 종료 코드 1, 고친 뒤 0.
+    - lock 파일에 Linux용 embedded-postgres·rollup·esbuild가 들어 있고 `npm ci`가 lock을 받아들이는 것을 복사본에서 확인했다(`--dry-run`).
+    - verify(로컬, Windows): passed 580 · failed 0 · todo 0 · ESLint 오류 0
+    - CI: 이 커밋을 푸시하면 PR #9에서 처음 돈다(결과는 PR 코멘트와 다음 작업 보고에 남긴다)
+    - 소유자 확인 필요:
+      - main 보호는 저장소 설정이라 에이전트가 바꾸지 않았다. GitHub 저장소 Settings → Rules → Rulesets(또는 Branches)에서 `main`에 "Require a pull request before merging", "Require status checks to pass"(검사 이름 `verify`), "Block force pushes"를 켠다. 공개 저장소라 무료 요금제에서 된다.
+      - 공개 저장소라 CI 실행 기록과 실패 때의 TAP artifact는 누구나 볼 수 있다. 테스트 출력에는 비밀값이 없다.
 - [ ] **P6-3 배포.** **출시 전 DB 초기화(D1)**: 사진이 DB에 들어 있는 동안 전체 포맷은 빌라 콘텐츠까지 지운다. 빌라 정보·사진·요금 설정은 남기고 테스트 예약·결제·계정만 지우는 스크립트를 만들고, 실행 전 백업하며, 실행은 소유자가 직접 한다. 초기화 후 `.claude/allow-remote-db` 파일을 지우고 실결제 키로 교체한다. **남기는 시즌 요금(`date_pricing`)과 차단일은 출시 전에 소유자가 호스트 화면에서 날짜를 하나씩 확인하고, 다르면 다시 입력한다.** P1-1 이전 화면에서 입력한 행은 하루 앞당겨 저장됐을 수 있다(#32). 스크립트로 일괄 보정하지 않는다. 호스팅 결정(🔶), 환경변수 목록, HTTPS, DB 연결까지 확인하는 `/api/health`, 구조화 로그, Sentry, Neon 백업·복구 절차 문서, 마이그레이션 배포 순서(P1-2 이후: 새 코드 배포 전 `npm run migrate`. 서버는 적용 안 된 마이그레이션이 있으면 부팅을 거부한다. 마이그레이션은 이전 버전 코드와도 함께 돌 수 있게 추가형으로 쓴다. 서버가 부팅 때 `sql/migrations/`를 읽으므로 배포물에 이 폴더를 포함한다). (P5-2 이후 환경변수: `CORS_ORIGIN`은 사이트 origin 목록(쉼표), `TRUST_PROXY`는 https 배포에서 필수(프록시가 없으면 `0`, #60))
   - P3-3 이후: `refunds`와 `webhook_events`는 예약·결제를 `ON DELETE CASCADE` 없이 참조한다. 결제 기록을 지키기 위해서다. 초기화 스크립트는 테스트 결제의 이 행들을 먼저 지운다. live 전환 때는 `PAYPAL_ENV=live`, live 키, `PAYPAL_WEBHOOK_ID`를 함께 넣는다. 웹훅 ID가 없으면 결제가 켜지지 않는다. PayPal 대시보드의 웹훅 URL은 `https://<도메인>/api/webhooks/paypal`이다.
   - P1-8 이후: 프록시·CDN 뒤라면 `TRUST_PROXY`를 프록시 수(또는 주소)로 설정하고, 원본 서버에는 프록시를 거쳐서만 접속되게 한다(#60). 설정 없이 배포하면 사이트 전체 가입이 시간당 5건으로 막힌다.
@@ -1122,3 +1131,4 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
 - 2026-12-21 · P5-3 · 계정 관리. 비밀번호 요건(8자, 호스트 12자, 흔한 것·주소 거부), 비밀번호 재설정(`/reset-password`, 30분·1회·해시, 같은 답, 답한 뒤 조회·발송, 계정·주소별 한도), 028 마이그레이션(`token_version`, `password_resets`, `lower(email)` 고유 인덱스 #90), 재설정이 그전 로그인을 모두 끝냄, 로그인 제한은 틀린 비밀번호만(확인 전 칸, 성공하면 반환, #97 일부), 호스트 계정 실패 알림 메일, Google 전용 계정 로그인 500 → 401, `npm run create-host`(가린 입력, `--promote`는 확인된 주소·새 비밀번호). verify passed 560 · todo 0, lint 2/2. 보안 리뷰(중요 3·경미 4 반영). #89·#90 해결, #97 일부, #36·#95 미룸. 새 항목 #102–#107. 소유자: 028 전 중복 주소 조회, create-host 실행, 🔶 비밀번호 요건, Resend 설정
 - 2026-12-21 · P5-4 · 사진 저장소 Cloudinary(D15). 서명한 양식으로 브라우저가 Cloudinary에 바로 올리고(`POST /api/photo-uploads`), 사진 경로는 `{ upload }`의 응답 서명·폴더를 확인해 서버가 주소를 만든다(옛 `image_url` 400, 같은 사진 409). 029 마이그레이션(`property_photos.storage_key`). 사진을 지우면 Cloudinary에서도 지운다(지금 폴더만). 화면은 `f_auto,q_auto` 사본. 본문 한도는 모든 경로 1MB, villa-configs는 콘텐츠 필드만 zod 검사(#99 해결). `npm run move-photos`(기본 세기, `--apply` 이관), `dev:local -- --cloudinary`, guard가 create-host·move-photos를 막는다. verify passed 569 · todo 0, lint 2/2. 보안 리뷰(심각 없음, 중하 1·경미 4 반영). 새 항목 #108–#113. 소유자: Cloudinary 계정과 키, Strict transformations, 029 적용, 백업 뒤 move-photos
 - 2026-12-21 · P6-1 · 코드 정리. server.js를 routes/(12개 라우터)와 services/로 나눴다(경로·미들웨어·순서는 스크립트와 두 리뷰로 확인). ESLint 오류 0, verify는 `eslint .`. 패키지 이름 sentilow, README 교체. 넘겨받은 항목: 지난 링크 정리 작업과 탭 간 로그인 동기화(#96·#105), 주소별 제한 메모리(#98), PayPal의 그 밖의 확실한 거절 기록(#100, 먼저 캡처 확인), 느린 캡처 테스트(#93), 방 개수 복사(#63), Cloudinary 삭제 재시도(#109, 030), 홈 배경(#101), 가입 창(#107), 옛 사진 함수(#113), audit fix(#64 일부). 새 항목 #114~#118 · passed 579 · failed 0 · todo 0 · 소유자: 030 적용
+- 2026-12-21 · P6-2 · CI. GitHub Actions `.github/workflows/ci.yml`(PR·main 푸시, ubuntu·Node 24, `npm ci` → `npm run verify`, 읽기 권한·비밀값 없음, 실패하면 TAP artifact). #26 해결(남은 세 파일 `env?.stop()`, `tests/testFiles.test.js`). passed 580 · failed 0 · todo 0 · ESLint 오류 0 · CI는 푸시 뒤 PR #9에서 첫 실행 · 소유자: main 보호 규칙(PR 필수, 검사 `verify`, 강제 푸시 금지)

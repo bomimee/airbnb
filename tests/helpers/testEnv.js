@@ -4,7 +4,7 @@
 //
 // Usage (one env per test file):
 //   const env = await startTestEnv();
-//   after(() => env.stop());
+//   after(() => env?.stop());   // env is unset when a filtered run skips this file (PLAN #26)
 //   const guest = await env.createUser();            // { id, email, token }
 //   const res = await env.api("/api/bookings", { token: guest.token, body: {...} });
 //

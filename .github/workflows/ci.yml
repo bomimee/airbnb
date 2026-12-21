@@ -1,0 +1,42 @@
+# CI (PLAN P6-2): the same gate as locally, `npm run verify`
+# (ESLint with no errors → production build → API tests on an embedded PostgreSQL).
+# No secrets: payment providers, Claude, email and photo storage stay off in the
+# tests, and the tests never use a `.env` database (there is none here).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run verify
+      # A test file can fail with no failing subtest (PLAN #48); its TAP output
+      # is the clue. Keep it instead of re-running until it passes.
+      - name: Keep the test output
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-run-tap
+          path: .test-tools/last-test-run.tap
+          if-no-files-found: ignore
+          retention-days: 14

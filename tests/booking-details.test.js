@@ -30,7 +30,7 @@ before(async () => {
   server.setMailer(fakeMailer);
   villaId = await env.seedVilla({ price: 100, capacity: 4 });
 });
-after(() => env.stop());
+after(() => env?.stop());
 
 // The email goes out after the answer; mailSettled waits for it.
 const lookup = async (body, address = env.newClientAddress()) => {

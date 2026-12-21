@@ -38,6 +38,8 @@ npm run lint     # ESLint만
 
 테스트는 파일마다 임시 PostgreSQL을 띄우고 실제 Express 앱에 요청한다. 결제사·메일·Cloudinary는 가짜 구현을 쓰고, 시간대는 발리(`Asia/Makassar`)로 고정된다.
 
+GitHub Actions([.github/workflows/ci.yml](.github/workflows/ci.yml))가 pull request와 `main` 푸시마다 Linux, Node 24에서 `npm ci` → `npm run verify`를 돌린다. 비밀값은 쓰지 않는다. 테스트가 실패하면 TAP 출력(`last-test-run.tap`)을 실행 기록의 artifact로 남긴다.
+
 ## 설정(환경변수)
 
 목록과 설명은 [.env.example](.env.example)에 있다. 운영에 필요한 것:
