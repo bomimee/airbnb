@@ -4,6 +4,7 @@ import VillaPricingForm from "../components/VillaPricingForm";
 import CancellationPolicyForm from "../components/CancellationPolicyForm";
 import CompetitorListings from "../components/CompetitorListings";
 import EmailTexts from "../components/EmailTexts";
+import SavedReplies from "../components/SavedReplies";
 import HostPriceCalendar from "../components/HostPriceCalendar";
 import { fallbackHueOf } from "../utils/villaHelpers";
 import {
@@ -1315,6 +1316,8 @@ export default function AdminContent() {
 
       {/* The guest emails' opening paragraphs (PLAN P4-3), for every villa. */}
       <EmailTexts />
+      {/* The host's saved replies for guest messages (PLAN P4-4). */}
+      <SavedReplies />
     </div>
   );
 }

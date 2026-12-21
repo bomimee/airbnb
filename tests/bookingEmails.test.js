@@ -12,6 +12,7 @@ import {
   readEmailIntro,
   refundStateOf,
   renderBookingEmail,
+  villaTimeText,
 } from "../lib/mailer/bookingEmails.js";
 import { createResendMailer } from "../lib/mailer/resend.js";
 
@@ -171,6 +172,27 @@ test("the HTML escapes what the host and villa wrote; the subject stays one line
   assert.ok(mail.html.includes("<p>&lt;script&gt;alert(1)&lt;/script&gt;<br>Line two</p>"));
   assert.ok(mail.html.includes("Sun &quot;&amp;&quot; &lt;rise&gt;"));
   assert.ok(mail.html.includes(`<a href="${links.booking}">View your booking</a>`));
+});
+
+test("a message email (PLAN P4-4) shows the last 5 unread messages with their Bali time, escaped, and links to the conversation", () => {
+  assert.equal(villaTimeText("2027-01-14T07:04:00Z"), "Thu 14 Jan 2027, 3:04 PM (Bali time)");
+  assert.equal(villaTimeText("2027-01-14T16:30:00Z"), "Fri 15 Jan 2027, 12:30 AM (Bali time)", "the villa's date, not UTC's");
+  const messages = Array.from({ length: 7 }, (_, i) => ({ body: `Message ${i + 1}`, createdAt: `2027-01-14T0${i}:00:00Z` }));
+  messages[6].body = "Door <code> & Wi-Fi\nLine two";
+  const toGuest = render("message_to_guest", { messages });
+  assert.equal(toGuest.subject, "New message from your host about booking BK-ABCDEFGHJKMN");
+  assert.ok(toGuest.text.includes("Your host sent you 7 messages about your stay at Sunrise (Fri 15 Jan 2027 to Sun 17 Jan 2027):"));
+  assert.ok(toGuest.text.includes("(2 earlier messages are on the booking page.)"));
+  assert.ok(!toGuest.text.includes("Message 2\n") && toGuest.text.includes("Thu 14 Jan 2027, 10:00 AM (Bali time)\nMessage 3"));
+  assert.ok(toGuest.text.includes(`Reply on your booking page: ${links.booking}#messages`));
+  assert.ok(toGuest.html.includes("Door &lt;code&gt; &amp; Wi-Fi<br>Line two") && !toGuest.html.includes("<code>"));
+  assert.ok(!Object.values(DEFAULT_INTROS).some((intro) => toGuest.text.includes(intro)), "no host paragraph");
+
+  const toHost = render("message_to_host", { messages: messages.slice(0, 1) });
+  assert.equal(toHost.subject, "New message from the guest of booking BK-ABCDEFGHJKMN");
+  assert.ok(toHost.text.includes("The guest of booking BK-ABCDEFGHJKMN (Sunrise, Fri 15 Jan 2027 to Sun 17 Jan 2027) sent a message:"));
+  assert.ok(!toHost.text.includes("earlier"));
+  assert.ok(toHost.text.includes(`Reply on the booking page: ${links.booking}#messages`));
 });
 
 test("the host's wording is trimmed, 1 to 1000 characters", () => {

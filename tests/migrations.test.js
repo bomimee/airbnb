@@ -112,6 +112,7 @@ const APP_TABLES = [
   "availability_blocks",
   "booking_access_links",
   "booking_events",
+  "booking_messages",
   "bookings",
   "competitor_listings",
   "date_pricing",
@@ -120,6 +121,7 @@ const APP_TABLES = [
   "email_verifications",
   "external_calendars",
   "ical_exports",
+  "message_templates",
   "payments",
   "price_seasons",
   "properties",
@@ -1520,6 +1522,60 @@ test("024: the email outbox and the host's email wording are new tables; no valu
   });
 });
 
+test("025: booking messages and saved replies are new tables, and the outbox takes message emails; no value changes", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("024"), ...quiet });
+    const guestId = (await pool.query(`INSERT INTO users (email, name, role) VALUES ('g@example.test', 'G', 'guest') RETURNING id`)).rows[0].id;
+    await pool.query("INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('v', 'V', 180, 4)");
+    const bookingId = (
+      await pool.query(
+        `INSERT INTO bookings (booking_number, villa_id, guest_id, check_in_date, check_out_date, nights,
+           price_per_night, total_amount, payment_status, booking_status)
+         VALUES ('BK-1', 'v', $1, '2031-07-01', '2031-07-03', 2, 180, 360, 'paid', 'confirmed') RETURNING id`,
+        [guestId],
+      )
+    ).rows[0].id;
+    const queue = (kind, key) =>
+      pool.query("INSERT INTO email_outbox (kind, booking_id, recipient, dedupe_key) VALUES ($1, $2, 'g@example.test', $3)", [kind, bookingId, key]);
+    await queue("booking_confirmed", "booking_confirmed:1");
+    await assert.rejects(queue("message_to_guest", "early"), (error) => error.code === "23514", "not before 025");
+    const before = await snapshot(pool);
+
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("025"), ...quiet })).applied, ["025_booking_messages.sql"]);
+    const after = await snapshot(pool);
+    for (const table of Object.keys(before)) {
+      assert.deepEqual(sameColumnsAs(after[table], before[table]), before[table], `${table}: no earlier value changes`);
+    }
+
+    await queue("message_to_guest", "message_to_guest:1");
+    await queue("message_to_host", "message_to_host:1:h@example.test");
+    await queue("pre_arrival", "pre_arrival:1");
+    await assert.rejects(queue("newsletter", "n"), (error) => error.code === "23514", "booking emails only");
+
+    const say = (sender, body, senderId = guestId) =>
+      pool.query("INSERT INTO booking_messages (booking_id, sender, sender_id, body) VALUES ($1, $2, $3, $4) RETURNING *", [bookingId, sender, senderId, body]);
+    const message = (await say("guest", "Hello")).rows[0];
+    assert.equal(message.read_at, null);
+    assert.ok(message.created_at);
+    await say("host", "Hi", null);
+    await say("guest", "x".repeat(2000));
+    await assert.rejects(say("admin", "x"), (error) => error.code === "23514", "guest or host");
+    await assert.rejects(say("guest", ""), (error) => error.code === "23514");
+    await assert.rejects(say("guest", "x".repeat(2001)), (error) => error.code === "23514");
+    await assert.rejects(
+      pool.query("INSERT INTO booking_messages (booking_id, sender, body) VALUES (999999, 'guest', 'x')"),
+      (error) => error.code === "23503",
+      "of a booking",
+    );
+
+    const save = (title, body) => pool.query("INSERT INTO message_templates (title, body) VALUES ($1, $2)", [title, body]);
+    await save("체크인 방법", "Check-in is from 3 PM.");
+    await assert.rejects(save("  ", "x"), (error) => error.code === "23514");
+    await assert.rejects(save("x".repeat(81), "x"), (error) => error.code === "22001");
+    await assert.rejects(save("x", ""), (error) => error.code === "23514");
+  });
+});
+
 // Checksums of migrations that may already be applied somewhere. Editing one of
 // these files (even a comment) makes the production server refuse to boot, so it
 // must fail here, before deploying. Add each new file; change an existing value
@@ -1549,6 +1605,7 @@ const PINNED_CHECKSUMS = {
   "022_email_verification.sql": "171b64b411e37377322f51894feb3cdd90d8c97742518fd5f77b464cad75a4e9",
   "023_season_weekend_price.sql": "1d3db6d772c53cde21277368820ff66d467d9abbef2385bc92380980757d9e02",
   "024_email_outbox.sql": "7efc6da2294edd71732f3b29d4634381e429bfe0ae284a0d44567a91b0fcc145",
+  "025_booking_messages.sql": "95348dd81b798a01654b72f6e798461239c6db9fe833940ea7d1f350cae86901",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {

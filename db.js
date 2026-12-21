@@ -967,12 +967,13 @@ const queueingEmails = async (client, label, work) => {
   }
 };
 
-const insertEmail = (client, { kind, bookingId, recipient, dedupeKey, details = {} }) =>
+// `dueInMinutes`: first tried that long from now (a message's email, P4-4).
+const insertEmail = (client, { kind, bookingId, recipient, dedupeKey, details = {}, dueInMinutes = 0 }) =>
   client.query(
-    `INSERT INTO email_outbox (kind, booking_id, recipient, dedupe_key, details)
-     VALUES ($1, $2, $3, $4, $5::jsonb)
+    `INSERT INTO email_outbox (kind, booking_id, recipient, dedupe_key, details, next_attempt_at)
+     VALUES ($1, $2, $3, $4, $5::jsonb, NOW() + make_interval(mins => $6))
      ON CONFLICT (dedupe_key) DO NOTHING`,
-    [kind, bookingId, recipient, dedupeKey, JSON.stringify(details)],
+    [kind, bookingId, recipient, dedupeKey, JSON.stringify(details), dueInMinutes],
   );
 
 // The booking guest's address, or null when it is not one.
@@ -984,15 +985,17 @@ const guestEmailOf = async (client, bookingId) => {
 
 // The same email to every host account (role host; not admin: the owner's
 // call, 2026-12-21), one row each.
-const queueHostEmails = (client, kind, bookingId, details) =>
+// `keyPart`: what the dedupe key names besides the kind (the booking, or a
+// message: one email per event and host).
+const queueHostEmails = (client, kind, bookingId, details, { keyPart = bookingId, dueInMinutes = 0 } = {}) =>
   client.query(
-    `INSERT INTO email_outbox (kind, booking_id, recipient, dedupe_key, details)
-     SELECT $1, $2, email, $3 || lower(email), $4::jsonb
+    `INSERT INTO email_outbox (kind, booking_id, recipient, dedupe_key, details, next_attempt_at)
+     SELECT $1, $2, email, $3 || lower(email), $4::jsonb, NOW() + make_interval(mins => $5)
        FROM users
       WHERE role = 'host' AND position('@' IN email) > 1
       ORDER BY id
      ON CONFLICT (dedupe_key) DO NOTHING`,
-    [kind, bookingId, `${kind}:${bookingId}:`, JSON.stringify(details)],
+    [kind, bookingId, `${kind}:${keyPart}:`, JSON.stringify(details), dueInMinutes],
   );
 
 // A payment confirmed the booking: the guest's confirmation and receipt, and
@@ -1176,6 +1179,153 @@ export const setEmailText = async (kind, intro) => {
     [kind, intro],
   );
 };
+
+// ───────────── Booking messages (PLAN P4-4) ─────────────
+
+// Saves a message in a booking's conversation and, in the same transaction,
+// the email that tells the other side (unless email is off): the guest for a
+// host's message, each host account for the guest's. First tried
+// `emailInMinutes` from now; it is skipped if the message was read by then
+// (lib/emailOutbox.js). Returns the message row.
+export const addBookingMessage = ({ bookingId, sender, senderId, body, emailInMinutes }) =>
+  withTransaction(async (client) => {
+    const inserted = await client.query(
+      `INSERT INTO booking_messages (booking_id, sender, sender_id, body) VALUES ($1, $2, $3, $4)
+       RETURNING id, sender, body, read_at, created_at`,
+      [bookingId, sender, senderId, body],
+    );
+    const message = inserted.rows[0];
+    await queueingEmails(client, `message ${message.id}`, async () => {
+      const details = { messageId: message.id };
+      if (sender === "guest") {
+        await queueHostEmails(client, "message_to_host", bookingId, details, { keyPart: message.id, dueInMinutes: emailInMinutes });
+        return;
+      }
+      const guest = await guestEmailOf(client, bookingId);
+      if (!guest) return;
+      await insertEmail(client, {
+        kind: "message_to_guest",
+        bookingId,
+        recipient: guest,
+        dedupeKey: `message_to_guest:${message.id}`,
+        details,
+        dueInMinutes: emailInMinutes,
+      });
+    });
+    return message;
+  });
+
+// A booking's conversation, oldest first (its last 500 messages).
+export const getBookingMessages = async (bookingId) => {
+  const result = await pool.query(
+    `SELECT * FROM (
+       SELECT id, sender, body, read_at, created_at FROM booking_messages WHERE booking_id = $1 ORDER BY id DESC LIMIT 500
+     ) latest ORDER BY id`,
+    [bookingId],
+  );
+  return result.rows;
+};
+
+// The `reader` side ("guest" or "host") was shown messages `ids`: those of
+// them the other side wrote in this booking's conversation are read. Only the
+// ones shown: one written meanwhile stays unread, and its email still goes.
+// Returns how many were marked.
+export const markBookingMessagesRead = async (bookingId, reader, ids) => {
+  const result = await pool.query(
+    `UPDATE booking_messages SET read_at = NOW()
+      WHERE booking_id = $1 AND sender <> $2 AND read_at IS NULL AND id = ANY($3::bigint[])`,
+    [bookingId, reader, ids],
+  );
+  return result.rowCount;
+};
+
+// The host's inbox: each booking with messages, with its last message and how
+// many of the guest's are unread. Unread conversations first, then the latest.
+export const getMessageInbox = async () => {
+  const result = await pool.query(
+    `SELECT b.id AS booking_id, b.booking_number, b.villa_id, b.check_in_date, b.check_out_date, b.booking_status,
+            u.name AS guest_name, u.email AS guest_email,
+            last.sender AS last_sender, last.body AS last_body, last.created_at AS last_at,
+            counts.total, counts.unread
+       FROM (SELECT booking_id, COUNT(*)::int AS total,
+                    COUNT(*) FILTER (WHERE sender = 'guest' AND read_at IS NULL)::int AS unread,
+                    MAX(id) AS last_id
+               FROM booking_messages
+              GROUP BY booking_id) counts
+       JOIN booking_messages last ON last.id = counts.last_id
+       JOIN bookings b ON b.id = counts.booking_id
+       JOIN users u ON u.id = b.guest_id
+      ORDER BY (counts.unread > 0) DESC, last.created_at DESC, last.id DESC
+      LIMIT 100`,
+  );
+  return result.rows;
+};
+
+// What a message email tells (lib/emailOutbox.js): `sender`'s unread messages
+// in the booking's conversation after message `afterId` and up to message
+// `upToId`, oldest first.
+export const getUnreadMessages = async (bookingId, sender, afterId, upToId) => {
+  const result = await pool.query(
+    `SELECT id, body, created_at FROM booking_messages
+      WHERE booking_id = $1 AND sender = $2 AND read_at IS NULL AND id > $3 AND id <= $4
+      ORDER BY id`,
+    [bookingId, sender, afterId, upToId],
+  );
+  return result.rows;
+};
+
+// The message the latest email of this kind to this address that went out
+// was about (0 if none): it told of the unread messages up to that one.
+export const lastMessageEmailSent = async (row) => {
+  const result = await pool.query(
+    `SELECT COALESCE(MAX((details->>'messageId')::bigint), 0) AS message_id FROM email_outbox
+      WHERE booking_id = $1 AND kind = $2 AND lower(recipient) = lower($3) AND status = 'sent'`,
+    [row.booking_id, row.kind, row.recipient],
+  );
+  return result.rows[0].message_id;
+};
+
+// Whether an email about a later message, of the same kind to the same
+// address, went out or is waiting for its first try (due within the delay, or
+// being sent now): it tells of this one's message too. One waiting out a
+// failed try, or failed, does not.
+export const laterMessageEmailCovers = async (row) => {
+  const result = await pool.query(
+    `SELECT 1 FROM email_outbox
+      WHERE booking_id = $1 AND kind = $2 AND lower(recipient) = lower($3)
+        AND (details->>'messageId')::bigint > $4
+        AND (status = 'sent' OR (status = 'pending' AND last_error IS NULL))
+      LIMIT 1`,
+    [row.booking_id, row.kind, row.recipient, row.details.messageId],
+  );
+  return result.rowCount > 0;
+};
+
+// The host's saved replies, oldest first.
+export const getMessageTemplates = async () =>
+  (await pool.query("SELECT id, title, body, updated_at FROM message_templates ORDER BY id")).rows;
+
+// Adds a saved reply unless there are `max` already (null then).
+export const addMessageTemplate = ({ title, body }, max) =>
+  withLocks(["message-templates"], async (client) => {
+    const { n } = (await client.query("SELECT COUNT(*)::int AS n FROM message_templates")).rows[0];
+    if (n >= max) return null;
+    const result = await client.query(
+      "INSERT INTO message_templates (title, body) VALUES ($1, $2) RETURNING id, title, body, updated_at",
+      [title, body],
+    );
+    return result.rows[0];
+  });
+
+export const updateMessageTemplate = async (id, { title, body }) => {
+  const result = await pool.query(
+    "UPDATE message_templates SET title = $2, body = $3, updated_at = NOW() WHERE id = $1 RETURNING id, title, body, updated_at",
+    [id, title, body],
+  );
+  return result.rows[0] || null;
+};
+
+export const deleteMessageTemplate = async (id) => (await pool.query("DELETE FROM message_templates WHERE id = $1", [id])).rowCount > 0;
 
 // ───────────── PayPal checkout (PLAN P3-3) ─────────────
 

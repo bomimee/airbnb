@@ -3,11 +3,13 @@ import { Link, useParams } from "react-router";
 import { useAuth } from "../context/contexts";
 import { errorOf } from "../api/client";
 import BookingDetails from "../components/BookingDetails";
+import MessageThread from "../components/MessageThread";
 import { bookingCalendarPath, checkoutPath, findBookingPath } from "../utils/paths";
 
 // One booking by its number (/bookings/:bookingNumber, PLAN P4-1, P4-2): its
 // guest or the host sees its page (the server answers no one else, invariant
-// 10). Signed out, the guest signs in or has a link emailed to them.
+// 10), with their conversation under it (P4-4). Signed out, the guest signs
+// in or has a link emailed to them.
 
 const pageNote = { padding: "80px 24px", textAlign: "center" };
 
@@ -126,6 +128,7 @@ export default function BookingView({ onOpenAuth }) {
           </p>
         )}
       </BookingDetails>
+      <MessageThread bookingId={booking.id} hostView={!yours} />
     </div>
   );
 }
