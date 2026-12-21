@@ -82,6 +82,10 @@ import {
   deleteExternalCalendar,
   getImportConflicts,
   takeRateLimitSlot,
+  releaseRateLimitSlot,
+  createPasswordReset,
+  passwordResetAccount,
+  redeemPasswordReset,
   updatePropertyPricing,
   getVillaConfig,
   listCompetitorListings,
@@ -127,7 +131,8 @@ import {
 import { claudePriceAdvisorFromEnv, PriceAdvisorError } from "./lib/priceAdvisor/claude.js";
 import { mailSettings } from "./lib/mailer/config.js";
 import { mailerFromEnv } from "./lib/mailer/resend.js";
-import { bookingAccessEmail, emailVerificationEmail } from "./lib/mailer/templates.js";
+import { bookingAccessEmail, emailVerificationEmail, hostSignInAlertEmail, passwordResetEmail } from "./lib/mailer/templates.js";
+import { HOST_PASSWORD_MIN, PASSWORD_MIN, passwordProblem } from "./lib/passwords.js";
 import { DEFAULT_INTROS, EMAIL_INTRO_MAX, GUEST_EMAIL_KINDS, HOST_EMAIL_KINDS, readEmailIntro } from "./lib/mailer/bookingEmails.js";
 import { deliverDueEmails } from "./lib/emailOutbox.js";
 import {
@@ -165,7 +170,15 @@ import {
   sha256Hex,
 } from "./lib/googleSignIn.js";
 import { requireJwtSecret } from "./lib/secrets.js";
-import { LIMITS, TOO_MANY_REQUESTS } from "./lib/rateLimits.js";
+import {
+  HOST_SIGN_IN_ALERT,
+  HOST_SIGN_IN_ALERT_EMAIL,
+  LIMITS,
+  PASSWORD_RESET_ACCOUNT,
+  PASSWORD_RESET_ACCOUNT_ADDRESS,
+  PASSWORD_RESET_ALL,
+  TOO_MANY_REQUESTS,
+} from "./lib/rateLimits.js";
 import { isAnswerError, unhandledErrorAnswer } from "./lib/httpErrors.js";
 import { corsOriginsFrom } from "./lib/corsOrigins.js";
 import { limitSubjectOf, trustProxyFromEnv } from "./lib/clientAddress.js";
@@ -213,6 +226,8 @@ import {
   competitorListingSchema,
   competitorParamSchema,
   emailVerificationSchema,
+  passwordResetRequestSchema,
+  passwordResetSchema,
   externalCalendarSchema,
   paypalCaptureSchema,
   registrationSchema,
@@ -443,13 +458,17 @@ const takeAddressSlot = (req, rule) => {
 };
 
 // Middleware: past `rule`'s limit for this address, `refuse` answers (a 429
-// in JSON unless the route is one a browser opens) with Retry-After set.
+// in JSON unless the route is one a browser opens) with Retry-After set. The
+// slot taken is kept in res.locals, for a route that gives it back.
 const tooManyJson = (req, res, retryAfterSeconds) =>
   sendTooMany(res, retryAfterSeconds, { error: TOO_MANY_REQUESTS, code: "TOO_MANY_REQUESTS" });
 const limitRequests = (rule, refuse = tooManyJson) => async (req, res, next) => {
   try {
     const slot = await takeAddressSlot(req, rule);
-    if (slot.allowed) return next();
+    if (slot.allowed) {
+      res.locals.limitSlotId = slot.id;
+      return next();
+    }
     res.set("Retry-After", String(slot.retryAfterSeconds));
     return refuse(req, res, slot.retryAfterSeconds);
   } catch (error) {
@@ -477,11 +496,15 @@ const accountView = (user) => ({
   email_verified_at: user.email_verified_at ?? null,
 });
 
+// A sign-in token carries the account's token_version (PLAN P5-3): a new
+// password adds one, and every token made before it stops working. Tokens
+// made before versions existed have none and count as 0.
 const createToken = (user) => {
-  return jwt.sign({ userId: user.id, role: user.role }, JWT_SECRET, {
+  return jwt.sign({ userId: user.id, role: user.role, v: Number(user.token_version ?? 0) }, JWT_SECRET, {
     expiresIn: "7d",
   });
 };
+const tokenIsCurrent = (payload, user) => Number(payload.v ?? 0) === Number(user.token_version ?? 0);
 
 const authenticate = async (req, res, next) => {
   const authHeader = req.headers.authorization;
@@ -493,7 +516,7 @@ const authenticate = async (req, res, next) => {
   try {
     const payload = jwt.verify(token, JWT_SECRET);
     const user = await getUserById(payload.userId);
-    if (!user) {
+    if (!user || !tokenIsCurrent(payload, user)) {
       return res.status(401).json({ error: "Invalid token" });
     }
     req.user = user;
@@ -512,7 +535,7 @@ const optionalViewerId = async (req) => {
   try {
     const payload = jwt.verify(authHeader.slice("Bearer ".length), JWT_SECRET);
     const user = await getUserById(payload.userId);
-    return user ? user.id : null;
+    return user && tokenIsCurrent(payload, user) ? user.id : null;
   } catch {
     return null;
   }
@@ -823,6 +846,8 @@ app.post("/api/auth/register", limitRequests(LIMITS.register), async (req, res) 
   // The site emails this address (P4-7): one plain address only.
   const checked = validInput(res, registrationSchema, req.body);
   if (!checked) return;
+  const weak = passwordProblem(checked.password, { email: checked.email });
+  if (weak) return res.status(400).json({ error: weak, code: "WEAK_PASSWORD" });
 
   try {
     const existing = await getUserByEmail(checked.email);
@@ -846,6 +871,36 @@ app.post("/api/auth/register", limitRequests(LIMITS.register), async (req, res) 
   }
 });
 
+// A bcrypt hash of nothing anyone types: compared when there is no account or
+// no password, so a wrong address takes as long as a wrong password.
+let noAccountHash = null;
+const noAccountHashOf = async () => (noAccountHash ??= await bcrypt.hash(randomBytes(24).toString("base64url"), SALT_ROUNDS));
+
+// A wrong password for a host or admin account (PLAN P5-3, #97), counted after
+// the answer, so a host's 401 takes as long as anyone's. Too many in an hour,
+// from any addresses, email the host (and log it) once an hour; nobody is
+// locked out.
+const countHostSignInFailure = async (user) => {
+  const counted = await takeRateLimitSlot({ ...HOST_SIGN_IN_ALERT, subject: String(user.id) });
+  if (counted.allowed) return;
+  const alert = await takeRateLimitSlot({ ...HOST_SIGN_IN_ALERT_EMAIL, subject: String(user.id) });
+  if (!alert.allowed) return;
+  console.warn(`[sign-in] more than ${HOST_SIGN_IN_ALERT.limit} wrong passwords for host account ${user.id} in ${HOST_SIGN_IN_ALERT.windowMinutes} minutes`);
+  const send = mailer;
+  if (!send) return;
+  await send.send({
+    to: user.email,
+    ...hostSignInAlertEmail({
+      attempts: HOST_SIGN_IN_ALERT.limit,
+      minutes: HOST_SIGN_IN_ALERT.windowMinutes,
+      resetLink: `${FRONTEND_ORIGIN}/reset-password`,
+    }),
+  });
+};
+
+// Every try takes one of the address's slots before the password is checked
+// (P5-2), so tries sent all at once cannot pass together; a sign-in that works
+// gives its slot back (P5-3, #97), so the limit counts wrong passwords only.
 app.post("/api/auth/login", limitRequests(LIMITS.login), async (req, res) => {
   const input = validInput(res, loginSchema, req.body);
   if (!input) return;
@@ -853,15 +908,20 @@ app.post("/api/auth/login", limitRequests(LIMITS.login), async (req, res) => {
 
   try {
     const user = await getUserByEmail(email);
-    if (!user) {
+    // An account made with Google has no password: a wrong one, like no account.
+    const passwordMatches = await bcrypt.compare(password, user?.password_hash || (await noAccountHashOf()));
+    if (!user || !user.password_hash || !passwordMatches) {
+      if (user && ["host", "admin"].includes(user.role)) {
+        afterAnswering("counting a host's wrong password", () => countHostSignInFailure(user));
+      }
       return res.status(401).json({ error: "Invalid email or password" });
     }
 
-    const passwordMatches = await bcrypt.compare(password, user.password_hash);
-    if (!passwordMatches) {
-      return res.status(401).json({ error: "Invalid email or password" });
+    try {
+      await releaseRateLimitSlot(res.locals.limitSlotId);
+    } catch (error) {
+      console.error("[limits] a sign-in's slot could not be given back:", error.message);
     }
-
     const token = createToken(user);
     res.json({ user: accountView(user), token });
   } catch (error) {
@@ -954,7 +1014,8 @@ app.get("/auth/google/callback", googleSignInLimit, async (req, res) => {
     }
     if (decision.create) {
       if (await signupRefusedFor(req)) return googleSignInEnded(res, { error: "TOO_MANY_SIGNUPS" });
-      user = await createUser({ name: claims.name || claims.email, email: claims.email, google_id: claims.sub });
+      // Kept in lower case, as sign-up keeps addresses (P5-3, #90).
+      user = await createUser({ name: claims.name || claims.email, email: claims.email.trim().toLowerCase(), google_id: claims.sub });
     }
     // An address Google says it verified needs no link (P4-7).
     if (googleSignInConfirms(claims, decision.user ?? user, { foundByGoogleId: Boolean(byGoogleId) })) {
@@ -1090,6 +1151,97 @@ app.post("/api/auth/resend-verification", authenticate, async (req, res) => {
   } catch (error) {
     console.error("Sending an email confirmation link failed:", error);
     res.status(500).json({ error: "The link could not be sent. Please try again." });
+  }
+});
+
+// ───────────── A forgotten password (PLAN P5-3) ─────────────
+// The guest asks for a link with their address; it goes only to the account
+// that has that address, and the answer is the same whether there is one
+// (it must not tell anyone who has an account). The link opens
+// /reset-password#<token> on the site, where the guest chooses a new
+// password. Like the confirmation link only the token's SHA-256 is kept.
+
+const RESET_LINK_MINUTES = 30;
+const RESET_REQUESTED = {
+  message: `If an account uses that address, we are sending it a link to choose a new password. The link works once, for ${RESET_LINK_MINUTES} minutes. Nothing after a few minutes? Check your spam folder.`,
+};
+const RESET_LINK_GONE = {
+  error: "This link has expired or has been used. Ask for a new one.",
+  code: "LINK_GONE",
+};
+
+// Why a reset link was not sent, in the server log at most every 10 minutes
+// for each reason (the guest hears the same as always).
+const resetHeldBackLoggedAt = new Map();
+const logResetHeldBack = (reason, message) => {
+  if (Date.now() - (resetHeldBackLoggedAt.get(reason) ?? 0) < 10 * 60 * 1000) return;
+  resetHeldBackLoggedAt.set(reason, Date.now());
+  console.warn(`[mail] password reset link not sent: ${message}`);
+};
+
+// Emails the account at `email`, if there is one, a reset link. Run after the
+// answer, so the answer takes as long whether or not there is an account.
+// A few an hour to an account from one network address, more from all of
+// them, and a ceiling for the whole site (lib/rateLimits.js).
+const sendPasswordReset = async (send, email, from) => {
+  const user = await getUserByEmail(email);
+  if (!user) return;
+  const account = String(user.id);
+  const fromHere = await takeRateLimitSlot({ ...PASSWORD_RESET_ACCOUNT_ADDRESS, subject: `${account}:${from}` });
+  if (!fromHere.allowed) {
+    return logResetHeldBack("account-address", `${PASSWORD_RESET_ACCOUNT_ADDRESS.limit} were asked for account ${account} from one network address in the last hour.`);
+  }
+  const forAccount = await takeRateLimitSlot({ ...PASSWORD_RESET_ACCOUNT, subject: account });
+  if (!forAccount.allowed) {
+    return logResetHeldBack("account", `${PASSWORD_RESET_ACCOUNT.limit} went to account ${account} in the last hour.`);
+  }
+  const forSite = await takeRateLimitSlot({ ...PASSWORD_RESET_ALL, subject: "all" });
+  if (!forSite.allowed) {
+    return logResetHeldBack("site", `${PASSWORD_RESET_ALL.limit} went out in the last hour, more than forgotten passwords need.`);
+  }
+  // 256 random bits, after "#": never in a server log or another site's Referer.
+  const token = randomBytes(32).toString("base64url");
+  await createPasswordReset({ userId: user.id, email: user.email, tokenHash: tokenHashOf(token), minutes: RESET_LINK_MINUTES });
+  const link = `${FRONTEND_ORIGIN}/reset-password#${token}`;
+  await send.send({ to: user.email, ...passwordResetEmail({ link, minutes: RESET_LINK_MINUTES }) });
+};
+
+app.post("/api/auth/password-reset/request", limitRequests(LIMITS.passwordResetRequest), async (req, res) => {
+  const input = validInput(res, passwordResetRequestSchema, req.body);
+  if (!input) return;
+  const send = mailer;
+  if (!send) {
+    return res.status(503).json({
+      error: "We cannot send email right now. Please try again later or contact us.",
+      code: "MAIL_OFF",
+    });
+  }
+  const from = limitSubjectOf(req.ip);
+  afterAnswering("a password reset link", () => sendPasswordReset(send, input.email, from));
+  res.status(202).json(RESET_REQUESTED);
+});
+
+// Uses a reset link: the new password must meet the rules (lib/passwords.js;
+// a host's at least 12 characters), and is set once. Every sign-in made before
+// it ends, the address the link went to counts as confirmed, and this browser
+// is signed in.
+app.post("/api/auth/password-reset", limitRequests(LIMITS.resetLink), async (req, res) => {
+  const input = validInput(res, passwordResetSchema, req.body);
+  if (!input) return;
+  try {
+    const tokenHash = tokenHashOf(input.token);
+    const account = await passwordResetAccount(tokenHash);
+    if (!account) return res.status(410).json(RESET_LINK_GONE);
+    const minLength = ["host", "admin"].includes(account.role) ? HOST_PASSWORD_MIN : PASSWORD_MIN;
+    const weak = passwordProblem(input.password, { email: account.email, minLength });
+    if (weak) return res.status(400).json({ error: weak, code: "WEAK_PASSWORD" });
+    const passwordHash = await bcrypt.hash(input.password, SALT_ROUNDS);
+    const user = await redeemPasswordReset({ tokenHash, passwordHash });
+    if (!user) return res.status(410).json(RESET_LINK_GONE);
+    res.json({ user: accountView(user), token: createToken(user) });
+  } catch (error) {
+    console.error("Resetting a password failed:", error);
+    res.status(500).json({ error: "Your password could not be changed. Please try again." });
   }
 });
 

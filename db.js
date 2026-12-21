@@ -130,9 +130,10 @@ export const upsertVillaConfigs = async (configs) => {
   }
 };
 
+// An address finds its account in any letter case (#90, users_email_lower).
 export const getUserByEmail = async (email) => {
   const result = await pool.query(
-    `SELECT id, email, name, google_id, password_hash, role, email_verified_at FROM users WHERE email = $1 LIMIT 1`,
+    `SELECT id, email, name, google_id, password_hash, role, email_verified_at, token_version FROM users WHERE lower(email) = lower($1) LIMIT 1`,
     [email],
   );
   return result.rows[0] || null;
@@ -140,7 +141,7 @@ export const getUserByEmail = async (email) => {
 
 export const getUserByGoogleId = async (googleId) => {
   const result = await pool.query(
-    `SELECT id, email, name, google_id, role, email_verified_at FROM users WHERE google_id = $1 LIMIT 1`,
+    `SELECT id, email, name, google_id, role, email_verified_at, token_version FROM users WHERE google_id = $1 LIMIT 1`,
     [googleId],
   );
   return result.rows[0] || null;
@@ -148,7 +149,7 @@ export const getUserByGoogleId = async (googleId) => {
 
 export const getUserById = async (id) => {
   const result = await pool.query(
-    `SELECT id, email, name, google_id, role, email_verified_at FROM users WHERE id = $1 LIMIT 1`,
+    `SELECT id, email, name, google_id, role, email_verified_at, token_version FROM users WHERE id = $1 LIMIT 1`,
     [id],
   );
   return result.rows[0] || null;
@@ -164,7 +165,7 @@ export const createUser = async ({
   const result = await pool.query(
     `INSERT INTO users (name, email, google_id, password_hash, role)
      VALUES ($1, $2, $3, $4, $5)
-     RETURNING id, email, name, google_id, role, email_verified_at`,
+     RETURNING id, email, name, google_id, role, email_verified_at, token_version`,
     [name, email, google_id, password_hash, role],
   );
   return result.rows[0];
@@ -180,7 +181,7 @@ export const linkGoogleAccount = async (userId, googleId, email) => {
   const result = await pool.query(
     `UPDATE users SET google_id = $2
       WHERE id = $1 AND email = $3 AND google_id IS NULL AND password_hash IS NULL
-     RETURNING id, email, name, google_id, role, email_verified_at`,
+     RETURNING id, email, name, google_id, role, email_verified_at, token_version`,
     [userId, googleId, email],
   );
   return result.rows[0] || null;
@@ -206,11 +207,129 @@ export const redeemGoogleSignInCode = async ({ codeHash, challenge }) => {
         WHERE code_hash = $1 AND challenge = $2 AND used_at IS NULL AND expires_at > NOW()
        RETURNING user_id
      )
-     SELECT u.id, u.email, u.name, u.google_id, u.role, u.email_verified_at
+     SELECT u.id, u.email, u.name, u.google_id, u.role, u.email_verified_at, u.token_version
        FROM users u JOIN used ON used.user_id = u.id`,
     [codeHash, challenge],
   );
   return result.rows[0] || null;
+};
+
+// ───────────── Resetting a forgotten password (PLAN P5-3) ─────────────
+
+// Keeps a link that sets a new password for the account at `email`, for
+// `minutes`. Only the SHA-256 of the link's token is stored.
+export const createPasswordReset = async ({ userId, email, tokenHash, minutes }) => {
+  await pool.query(
+    `INSERT INTO password_resets (user_id, email, token_hash, expires_at)
+     VALUES ($1, $2, $3, NOW() + make_interval(mins => $4))`,
+    [userId, email, tokenHash, minutes],
+  );
+};
+
+// The account a reset link would change ({ id, email, role }), or null when
+// there is no such link, it has expired or been used, or the account's
+// address is no longer the one it was sent to. Changes nothing: the password
+// is checked against the account's address and role before the link is used.
+export const passwordResetAccount = async (tokenHash) => {
+  const result = await pool.query(
+    `SELECT u.id, u.email, u.role
+       FROM password_resets r JOIN users u ON u.id = r.user_id AND u.email = r.email
+      WHERE r.token_hash = $1 AND r.used_at IS NULL AND r.expires_at > NOW()`,
+    [tokenHash],
+  );
+  return result.rows[0] || null;
+};
+
+// Uses a reset link: sets the account's new password, ends every sign-in made
+// before it (token_version), confirms the address the link was sent to, and
+// spends the account's other reset links. The account as it is now, or null
+// when the link no longer works (as passwordResetAccount). The account's row
+// is locked first, so two requests with one link, or with two links for one
+// account, take turns (never a deadlock): the second finds its link spent.
+export const redeemPasswordReset = async ({ tokenHash, passwordHash }) => {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const link = await client.query("SELECT user_id FROM password_resets WHERE token_hash = $1", [tokenHash]);
+    if (!link.rows[0]) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+    await client.query("SELECT id FROM users WHERE id = $1 FOR UPDATE", [link.rows[0].user_id]);
+    const used = await client.query(
+      `UPDATE password_resets r SET used_at = NOW()
+         FROM users u
+        WHERE r.token_hash = $1 AND r.used_at IS NULL AND r.expires_at > NOW()
+          AND u.id = r.user_id AND u.email = r.email
+       RETURNING r.user_id, r.email`,
+      [tokenHash],
+    );
+    if (!used.rows[0]) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+    const { user_id: userId, email } = used.rows[0];
+    const changed = await client.query(
+      `UPDATE users
+          SET password_hash = $3, token_version = token_version + 1,
+              email_verified_at = COALESCE(email_verified_at, NOW()), updated_at = NOW()
+        WHERE id = $1 AND email = $2
+       RETURNING id, email, name, google_id, role, email_verified_at, token_version`,
+      [userId, email, passwordHash],
+    );
+    await client.query("UPDATE password_resets SET used_at = NOW() WHERE user_id = $1 AND used_at IS NULL", [userId]);
+    await client.query("COMMIT");
+    return changed.rows[0] || null;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+};
+
+// ───────────── Host accounts (PLAN P5-3, npm run create-host) ─────────────
+
+// A new host account whose address the owner vouches for. Null when an
+// account already has the address (in any letter case).
+export const createHostUser = async ({ name, email, passwordHash }) => {
+  const result = await pool.query(
+    `INSERT INTO users (name, email, password_hash, role, email_verified_at)
+     VALUES ($1, $2, $3, 'host', NOW())
+     ON CONFLICT DO NOTHING
+     RETURNING id, email, name, role, email_verified_at, token_version`,
+    [name, email, passwordHash],
+  );
+  return result.rows[0] || null;
+};
+
+// Makes the guest account at `email` a host with a new password, ending every
+// sign-in made before (token_version): whoever chose its old password, a
+// guest's 8 characters or someone who signed up with the owner's address
+// first, cannot sign in as the host. Only an account whose address was
+// confirmed. { user } when it was promoted; { role } when it is a host or
+// admin already; { unconfirmed: true } when its address was never confirmed;
+// null when there is no such account.
+export const promoteUserToHost = async ({ email, passwordHash }) => {
+  const result = await pool.query(
+    `WITH found AS (SELECT id, role, email_verified_at FROM users WHERE lower(email) = lower($1) FOR UPDATE),
+          promoted AS (
+            UPDATE users
+               SET role = 'host', password_hash = $2, token_version = users.token_version + 1, updated_at = NOW()
+              FROM found
+             WHERE users.id = found.id AND found.role = 'guest' AND found.email_verified_at IS NOT NULL
+            RETURNING users.id, users.email, users.name, users.role, users.email_verified_at, users.token_version
+          )
+     SELECT (SELECT row_to_json(promoted) FROM promoted) AS user,
+            (SELECT role FROM found) AS role,
+            (SELECT email_verified_at IS NOT NULL FROM found) AS confirmed`,
+    [email, passwordHash],
+  );
+  const row = result.rows[0];
+  if (!row.role) return null;
+  if (row.user) return { user: row.user };
+  if (row.role === "guest" && !row.confirmed) return { unconfirmed: true };
+  return { role: row.role };
 };
 
 // ───────────── Confirming an email address (PLAN P4-7) ─────────────
@@ -265,8 +384,8 @@ const RATE_LIMIT_KEEP_HOURS = 24;
 // Counts `subject`'s events in `bucket` over the last `windowMinutes` and, when
 // there are fewer than `limit`, records one more. Under a lock on the bucket
 // and subject, so concurrent requests (on any server instance) cannot both
-// take the last slot. Returns { allowed: true } or
-// { allowed: false, retryAfterSeconds }.
+// take the last slot. Returns { allowed: true, id } (the event, for
+// releaseRateLimitSlot) or { allowed: false, retryAfterSeconds }.
 export const takeRateLimitSlot = ({ bucket, subject, limit, windowMinutes }) =>
   withLocks([`rate:${bucket}:${subject}`], async (client) => {
     const window = await client.query(
@@ -279,10 +398,18 @@ export const takeRateLimitSlot = ({ bucket, subject, limit, windowMinutes }) =>
     if (window.rows[0].n >= limit) {
       return { allowed: false, retryAfterSeconds: Math.max(1, Math.ceil(window.rows[0].seconds_to_slot)) };
     }
-    await client.query("INSERT INTO rate_limit_events (bucket, subject) VALUES ($1, $2)", [bucket, subject]);
+    const event = await client.query("INSERT INTO rate_limit_events (bucket, subject) VALUES ($1, $2) RETURNING id", [bucket, subject]);
     await client.query("DELETE FROM rate_limit_events WHERE created_at < NOW() - make_interval(hours => $1)", [RATE_LIMIT_KEEP_HOURS]);
-    return { allowed: true };
+    return { allowed: true, id: event.rows[0].id };
   });
+
+// Gives back a slot takeRateLimitSlot took, for limits that count only some
+// outcomes (a failed sign-in, PLAN P5-3): the slot is taken before the work,
+// so concurrent requests cannot all pass, and given back when the outcome
+// is one that does not count.
+export const releaseRateLimitSlot = async (id) => {
+  await pool.query("DELETE FROM rate_limit_events WHERE id = $1", [id]);
+};
 
 // A payment hold whose time is up, before the hold-expiry job (or the next
 // write to the villa) marks it cancelled: lists show it as expired, not as a

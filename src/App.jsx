@@ -17,6 +17,7 @@ import BookingView from "./views/BookingView";
 import FindBooking from "./views/FindBooking";
 import BookingAccess from "./views/BookingAccess";
 import VerifyEmail from "./views/VerifyEmail";
+import ResetPassword from "./views/ResetPassword";
 import GoogleSignIn from "./views/GoogleSignIn";
 import EmailConfirmBanner from "./components/EmailConfirmBanner";
 
@@ -121,6 +122,12 @@ function VerifyEmailPage(props) {
   return <VerifyEmail key={hash} {...props} />;
 }
 
+// And for the link that sets a new password (PLAN P5-3).
+function ResetPasswordPage(props) {
+  const { hash } = useLocation();
+  return <ResetPassword key={hash} {...props} />;
+}
+
 // A new page starts at the top, or at the section its address names (#...).
 // A page that only rewrites its own address (replace) stays where it is.
 function ScrollManager() {
@@ -185,6 +192,7 @@ function Layout() {
           <Route path="/bookings/access" element={<BookingAccessPage onOpenAuth={openAuth} />} />
           <Route path="/bookings/:bookingNumber" element={<BookingView onOpenAuth={openAuth} />} />
           <Route path="/verify-email" element={<VerifyEmailPage onOpenAuth={openAuth} />} />
+          <Route path="/reset-password" element={<ResetPasswordPage />} />
           <Route path="/signin/google" element={<GoogleSignIn onOpenAuth={openAuth} />} />
           <Route path="/account" element={signedIn(<GuestDashboard />)} />
           <Route path="/host/*" element={signedIn(<HostDashboard />, { host: true })} />

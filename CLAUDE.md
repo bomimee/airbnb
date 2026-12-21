@@ -29,6 +29,7 @@
 | `npm run dev` | 프론트(5173). UI 확인은 `dev:local`과 함께 띄워서 한다 |
 | `npm run lint` | 전체 ESLint 출력(기존 오류 포함) |
 | `npm run migrate` | `.env`의 DB에 [sql/migrations/](sql/migrations/)를 적용(`-- --status`는 조회만). **소유자가 배포 때 실행한다.** 에이전트는 실행하지 않는다(가드가 막는다). 서버는 적용 안 된 마이그레이션이 있으면 부팅을 거부한다 |
+| `npm run create-host -- --email ... --name "..."` | `.env`의 DB에 호스트 계정을 만든다(비밀번호는 실행 중에 가려서 입력, 12자 이상). 주소를 확인한 기존 계정은 `--promote`로 호스트로 바꾸고 새 비밀번호를 정한다(PLAN P5-3). **소유자가 실행한다.** 에이전트는 `.env`의 DB에 접속하지 않으므로 실행하지 않는다(테스트는 [lib/hostAccounts.js](lib/hostAccounts.js)를 임시 DB로 검사한다) |
 
 테스트는 [tests/helpers/testEnv.js](tests/helpers/testEnv.js)가 파일마다 임시 PostgreSQL을 띄우고 마이그레이션을 적용한 뒤 실제 Express 앱을 붙인다. 결제사 호출은 꺼져 있다. 시간대는 발리(`Asia/Makassar`)로 고정된다. `db.js`를 쓰는 모듈(`server.js`, `db.js`, `lib/jobs.js`, `lib/channelSync.js`, `lib/payments/checkout.js`)은 테스트 파일 맨 위에서 import하지 않고 `startTestEnv()` 뒤에 `await import()`로 불러온다. 먼저 불러오면 `.env`의 DB로 연결이 만들어지므로 `db.js`가 시작을 거부한다(PLAN #79).
 

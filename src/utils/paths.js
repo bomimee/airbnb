@@ -37,3 +37,7 @@ export const bookingAccessPath = "/bookings/access";
 // Where the link that confirms an email address opens (PLAN P4-7; the server
 // writes the same address, with the link's token after "#").
 export const verifyEmailPath = "/verify-email";
+
+// Choosing a new password (PLAN P5-3): with the emailed link's token after
+// "#" (the server writes the same address), or without one to ask for a link.
+export const resetPasswordPath = "/reset-password";

@@ -124,6 +124,7 @@ const APP_TABLES = [
   "google_sign_in_codes",
   "ical_exports",
   "message_templates",
+  "password_resets",
   "payments",
   "price_seasons",
   "properties",
@@ -1656,6 +1657,51 @@ test("027: Google sign-in codes are a new table holding only hashes; no value ch
   });
 });
 
+test("028: token versions start at 0, reset links hold only hashes, and addresses are unique in any case; no value changes", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("027"), ...quiet });
+    const userId = (await pool.query(`INSERT INTO users (email, name, role) VALUES ('Mixed@Example.test', 'M', 'guest') RETURNING id`)).rows[0].id;
+    await pool.query(`INSERT INTO users (email, name, role) VALUES ('other@example.test', 'O', 'host')`);
+    const before = await snapshot(pool);
+
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("028"), ...quiet })).applied, ["028_account_management.sql"]);
+    const after = await snapshot(pool);
+    for (const table of Object.keys(before)) {
+      assert.deepEqual(sameColumnsAs(after[table], before[table]), before[table], `${table}: no earlier value changes`);
+    }
+    assert.deepEqual((await pool.query("SELECT DISTINCT token_version FROM users")).rows, [{ token_version: 0 }]);
+
+    const refused = (code) => (error) => error.code === code;
+    await assert.rejects(pool.query(`INSERT INTO users (email, name) VALUES ('MIXED@example.TEST', 'Copy')`), refused("23505"), "one account per address in any case");
+    await assert.rejects(pool.query(`UPDATE users SET token_version = -1 WHERE id = $1`, [userId]), refused("23514"));
+
+    const hash = (c) => c.repeat(64);
+    const keep = ({ user = userId, token = hash("a"), lasts = "30 minutes" } = {}) =>
+      pool.query(`INSERT INTO password_resets (user_id, email, token_hash, expires_at) VALUES ($1, 'mixed@example.test', $2, NOW() + $3::interval)`, [
+        user,
+        token,
+        lasts,
+      ]);
+    await keep();
+    await assert.rejects(keep(), refused("23505"), "a link once");
+    await assert.rejects(keep({ token: "raw-token" }), refused("23514"), "only a SHA-256");
+    await assert.rejects(keep({ token: hash("b"), lasts: "-1 minute" }), refused("23514"), "expires after it is made");
+    await assert.rejects(keep({ token: hash("c"), user: 999999 }), refused("23503"), "of an account");
+  });
+});
+
+test("028 stops, changing nothing, when two accounts differ only in letter case (#90)", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("027"), ...quiet });
+    await pool.query(`INSERT INTO users (email, name) VALUES ('ann@example.test', 'A'), ('Ann@Example.test', 'B')`);
+    await assert.rejects(runMigrations(pool, { dir: await migrationsUpTo("028"), ...quiet }), /differ only in letter case[\s\S]*SELECT lower\(email\)/);
+    const columns = await pool.query(`SELECT column_name FROM information_schema.columns WHERE table_name = 'users' AND column_name = 'token_version'`);
+    assert.equal(columns.rows.length, 0, "rolled back");
+    assert.equal((await pool.query(`SELECT to_regclass('password_resets') AS t`)).rows[0].t, null);
+    assert.equal((await pool.query(`SELECT COUNT(*)::int AS n FROM users`)).rows[0].n, 2);
+  });
+});
+
 // Checksums of migrations that may already be applied somewhere. Editing one of
 // these files (even a comment) makes the production server refuse to boot, so it
 // must fail here, before deploying. Add each new file; change an existing value
@@ -1688,6 +1734,7 @@ const PINNED_CHECKSUMS = {
   "025_booking_messages.sql": "95348dd81b798a01654b72f6e798461239c6db9fe833940ea7d1f350cae86901",
   "026_booking_guest_details.sql": "8ddcbfc6e0ab8b176e028c3a45f3a3c7cf8d570c6e93bd1671f246f3e120183a",
   "027_google_sign_in_codes.sql": "23aca09c3a3b3f5650ef2fa54c149a6f8d7dd45f7929fdc02adb67c2b3c64519",
+  "028_account_management.sql": "146b425d4e3ef2beacd523ea2def55ece02378de993b67dce2cbe0a355bfedd8",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {

@@ -1,10 +1,13 @@
 import { useState, useEffect } from "react";
+import { useNavigate } from "react-router";
 import { useAuth } from "../context/contexts";
 import { googleSignInUrl } from "../utils/googleSignIn";
+import { resetPasswordPath } from "../utils/paths";
 import { X } from "lucide-react";
 
 export default function AuthModal({ isOpen, onClose }) {
   const { login, register, currentUser, googleError, clearGoogleError } = useAuth();
+  const navigate = useNavigate();
   const [mode, setMode] = useState("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -33,6 +36,12 @@ export default function AuthModal({ isOpen, onClose }) {
     setRegisteredAs(null);
     clearGoogleError();
     onClose();
+  };
+
+  // A forgotten password is reset on its own page (PLAN P5-3).
+  const forgotPassword = () => {
+    close();
+    navigate(resetPasswordPath);
   };
 
   if (!isOpen) return null;
@@ -174,7 +183,7 @@ export default function AuthModal({ isOpen, onClose }) {
           <p style={{ color: "var(--gray-500)", fontSize: "13px" }}>
             {mode === "login"
               ? "Use your account to sign in, or continue with Google."
-              : "Create a new host or guest account."}
+              : "Create an account to book your stay."}
           </p>
         </div>
 
@@ -241,7 +250,9 @@ export default function AuthModal({ isOpen, onClose }) {
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 className="input"
-                placeholder="Password"
+                placeholder={mode === "register" ? "At least 8 characters" : "Password"}
+                autoComplete={mode === "register" ? "new-password" : "current-password"}
+                minLength={mode === "register" ? 8 : undefined}
                 style={{
                   padding: "12px",
                 }}
@@ -249,6 +260,16 @@ export default function AuthModal({ isOpen, onClose }) {
               />
             </label>
           </div>
+          {mode === "login" && (
+            <button
+              type="button"
+              className="btn btn-text"
+              onClick={forgotPassword}
+              style={{ alignSelf: "flex-end", padding: "0", fontSize: "13px" }}
+            >
+              Forgot your password?
+            </button>
+          )}
 
           {shownError && (
             <div

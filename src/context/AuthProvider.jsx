@@ -102,6 +102,25 @@ export const AuthProvider = ({ children }) => {
     [signIn],
   );
 
+  // A forgotten password (PLAN P5-3): a link to the address, if it has an
+  // account (the answer does not say), then the new password with the link's
+  // token, which signs this browser in. Resolve to { success, message } and
+  // { success, status, message }.
+  const requestPasswordReset = useCallback(async (email) => {
+    const res = await apiFetch("/api/auth/password-reset/request", { method: "POST", body: { email } });
+    if (!res.ok) return { success: false, message: errorOf(res, "The link could not be sent. Please try again.") };
+    return { success: true, message: res.data.message };
+  }, []);
+  const resetPassword = useCallback(
+    async (token, password) => {
+      const res = await apiFetch("/api/auth/password-reset", { method: "POST", body: { token, password } });
+      if (!res.ok) return { success: false, status: res.status, message: errorOf(res, "Your password could not be changed. Please try again.") };
+      applyToken(res.data.token, res.data.user);
+      return { success: true };
+    },
+    [applyToken],
+  );
+
   // A request to the API as the signed-in user. Never throws (api/client.js).
   const apiRequest = useCallback((path, options = {}) => apiFetch(path, { ...options, token: authToken }), [authToken]);
 
@@ -123,6 +142,8 @@ export const AuthProvider = ({ children }) => {
       finishGoogleSignIn,
       googleError,
       clearGoogleError,
+      requestPasswordReset,
+      resetPassword,
     }),
     [
       currentUser,
@@ -138,6 +159,8 @@ export const AuthProvider = ({ children }) => {
       finishGoogleSignIn,
       googleError,
       clearGoogleError,
+      requestPasswordReset,
+      resetPassword,
     ],
   );
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
