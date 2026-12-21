@@ -53,10 +53,23 @@ test("host-only endpoints reject anonymous and guest callers", async () => {
   }
 });
 
-test("login response must not leak password_hash", { todo: "PLAN P5-1" }, async () => {
-  const user = await env.createUser();
-  const login = await env.api("/api/auth/login", {
-    body: { email: user.email, password: user.password },
+// PLAN P5-1: sign-up, login and "me" answer the account, never its password
+// hash (nor its Google id).
+test("login response must not leak password_hash", async () => {
+  const email = `leak-${Date.now()}@example.test`;
+  const password = "correct-horse-battery";
+  const register = await env.api("/api/auth/register", {
+    body: { name: "Leak Check", email, password },
+    headers: { "X-Forwarded-For": env.newClientAddress() },
   });
-  assert.equal(login.json.user.password_hash, undefined);
+  assert.equal(register.status, 200, register.text);
+  const login = await env.api("/api/auth/login", { body: { email, password } });
+  assert.equal(login.status, 200, login.text);
+  const me = await env.api("/api/auth/me", { token: login.json.token });
+  for (const [what, user] of [["sign-up", register.json.user], ["login", login.json.user], ["me", me.json.user]]) {
+    assert.equal(user.password_hash, undefined, what);
+    assert.deepEqual(Object.keys(user).sort(), ["email", "email_verified_at", "id", "name", "role"], what);
+    assert.equal(user.email, email, what);
+  }
+  assert.doesNotMatch(login.text, /password_hash|\$2[aby]\$/);
 });

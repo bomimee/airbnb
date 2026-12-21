@@ -17,6 +17,7 @@ import BookingView from "./views/BookingView";
 import FindBooking from "./views/FindBooking";
 import BookingAccess from "./views/BookingAccess";
 import VerifyEmail from "./views/VerifyEmail";
+import GoogleSignIn from "./views/GoogleSignIn";
 import EmailConfirmBanner from "./components/EmailConfirmBanner";
 
 // The site's pages (PLAN P4-1). Each has its own address, so a reload, the
@@ -184,6 +185,7 @@ function Layout() {
           <Route path="/bookings/access" element={<BookingAccessPage onOpenAuth={openAuth} />} />
           <Route path="/bookings/:bookingNumber" element={<BookingView onOpenAuth={openAuth} />} />
           <Route path="/verify-email" element={<VerifyEmailPage onOpenAuth={openAuth} />} />
+          <Route path="/signin/google" element={<GoogleSignIn onOpenAuth={openAuth} />} />
           <Route path="/account" element={signedIn(<GuestDashboard />)} />
           <Route path="/host/*" element={signedIn(<HostDashboard />, { host: true })} />
           <Route path="*" element={<NotFound />} />

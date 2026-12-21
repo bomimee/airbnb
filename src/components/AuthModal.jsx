@@ -1,10 +1,10 @@
 import { useState, useEffect } from "react";
 import { useAuth } from "../context/contexts";
-import { apiUrl } from "../api/client";
+import { googleSignInUrl } from "../utils/googleSignIn";
 import { X } from "lucide-react";
 
 export default function AuthModal({ isOpen, onClose }) {
-  const { login, register, currentUser } = useAuth();
+  const { login, register, currentUser, googleError, clearGoogleError } = useAuth();
   const [mode, setMode] = useState("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -13,6 +13,14 @@ export default function AuthModal({ isOpen, onClose }) {
   const [loading, setLoading] = useState(false);
   // After signing up: { email, sent }, shown until closed (PLAN P4-7).
   const [registeredAs, setRegisteredAs] = useState(null);
+  // While the Google popup is being sent to Google: one sign-in per press.
+  const [googleStarting, setGoogleStarting] = useState(false);
+
+  // A Google sign-in that failed while this window was closed is not news
+  // when it opens again.
+  useEffect(() => {
+    if (isOpen) clearGoogleError();
+  }, [isOpen, clearGoogleError]);
 
   // Google sign-in finishes in its popup, which hands the token to this tab
   // (AuthProvider). Close once this tab is signed in, unless it has just
@@ -23,22 +31,44 @@ export default function AuthModal({ isOpen, onClose }) {
 
   const close = () => {
     setRegisteredAs(null);
+    clearGoogleError();
     onClose();
   };
 
   if (!isOpen) return null;
 
-  const startGoogleOAuth = () => {
-    const oauthUrl = apiUrl("/auth/google");
-    // Not "noopener": the popup must reach this tab (window.opener) to sign it
-    // in. If popups are blocked, sign in in this tab instead.
-    const popup = window.open(oauthUrl, "sentilow-google-sign-in", "width=500,height=700");
-    if (!popup) window.location.assign(oauthUrl);
+  // A Google sign-in that did not finish says why here (AuthProvider).
+  const shownError = error || googleError;
+
+  // Google sign-in ends on /signin/google with a one-time code that only this
+  // browser's secret trades for the token (PLAN P5-1). The popup opens at once
+  // (a popup opened after waiting may be blocked) and goes to Google once the
+  // secret is ready. Not "noopener": the popup must reach this tab
+  // (window.opener) to sign it in. If popups are blocked, sign in in this tab.
+  const startGoogleOAuth = async () => {
+    if (googleStarting) return;
+    setGoogleStarting(true);
+    setError("");
+    clearGoogleError();
+    const popup = window.open("", "sentilow-google-sign-in", "width=500,height=700");
+    let oauthUrl;
+    try {
+      oauthUrl = await googleSignInUrl();
+    } catch {
+      popup?.close();
+      setError("Google sign-in is not available in this browser.");
+      setGoogleStarting(false);
+      return;
+    }
+    if (popup) popup.location.href = oauthUrl;
+    else window.location.assign(oauthUrl);
+    setGoogleStarting(false);
   };
 
   const handleSubmit = async (event) => {
     event.preventDefault();
     setError("");
+    clearGoogleError();
     setLoading(true);
 
     try {
@@ -220,8 +250,9 @@ export default function AuthModal({ isOpen, onClose }) {
             </label>
           </div>
 
-          {error && (
+          {shownError && (
             <div
+              role="alert"
               style={{
                 color: "var(--accent)",
                 backgroundColor: "rgba(231, 111, 81, 0.12)",
@@ -230,7 +261,7 @@ export default function AuthModal({ isOpen, onClose }) {
                 fontSize: "13px",
               }}
             >
-              {error}
+              {shownError}
             </div>
           )}
 
@@ -253,6 +284,7 @@ export default function AuthModal({ isOpen, onClose }) {
             type="button"
             className="btn btn-secondary"
             onClick={startGoogleOAuth}
+            disabled={googleStarting}
             style={{ padding: "12px", fontSize: "15px" }}
           >
             Continue with Google

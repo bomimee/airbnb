@@ -1,38 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useLocation, useNavigate } from "react-router";
 import { AuthContext } from "./contexts";
 import { apiFetch, errorOf, readStoredToken, storeToken } from "../api/client";
-
-// What the Google sign-in popup posts to the tab that opened it.
-const OAUTH_TOKEN_MESSAGE = "sentilow:google-sign-in-token";
-
-// True when this window was opened by a page of this same site (the sign-in
-// popup). Reading another origin's location throws, which means "no".
-const openerOnThisSite = () => {
-  try {
-    return Boolean(window.opener && !window.opener.closed && window.opener.location.origin === window.location.origin);
-  } catch {
-    return false;
-  }
-};
-
-// A token Google sign-in left in the address (/?token=...), when this window
-// is not the popup (the popup hands it to its opener instead).
-const tokenFromAddress = () => {
-  const token = new URLSearchParams(window.location.search).get("token");
-  return token && !openerOnThisSite() ? token : null;
-};
+import { GOOGLE_RESULT_MESSAGE, googleSignInMessage, takeGoogleVerifier } from "../utils/googleSignIn";
 
 // Who is signed in (PLAN P4-1, from AppContext). `authStatus` is "checking"
 // while a stored token waits for the server's answer, then "signed-in" or
 // "signed-out", so a page opened directly (a reload, a shared link) can wait
 // instead of saying "please sign in" to someone who is.
 export const AuthProvider = ({ children }) => {
-  const [authToken, setAuthToken] = useState(() => {
-    const fromAddress = tokenFromAddress();
-    if (fromAddress) storeToken(fromAddress);
-    return fromAddress || readStoredToken();
-  });
+  const [authToken, setAuthToken] = useState(readStoredToken);
   const [currentUser, setCurrentUser] = useState(null);
   // Set at once (not only after the next render) so an answer to a request
   // made with an older token can tell it is stale.
@@ -72,37 +48,43 @@ export const AuthProvider = ({ children }) => {
     };
   }, [authToken, applyToken]);
 
+  // Signing in with Google (PLAN P5-1): the sign-in ends with a one-time code,
+  // traded here with this browser's secret for the token. Resolves to
+  // { success } or { success: false, message }.
+  const finishGoogleSignIn = useCallback(
+    async (code) => {
+      const verifier = takeGoogleVerifier();
+      const res = await apiFetch("/api/auth/google/exchange", { method: "POST", body: { code, verifier } });
+      if (!res.ok) return { success: false, message: res.status === 0 ? errorOf(res) : googleSignInMessage(res.data.code) };
+      applyToken(res.data.token, res.data.user);
+      return { success: true };
+    },
+    [applyToken],
+  );
+
+  // Why the last Google sign-in did not finish, for the sign-in window to say.
+  const [googleError, setGoogleError] = useState(null);
+  const clearGoogleError = useCallback(() => setGoogleError(null), []);
+
   // Google sign-in runs in a popup (AuthModal). The popup ends on this site
-  // with ?token=... and hands the token to the tab that opened it, which
-  // signs in here. Only messages from this site's own origin are accepted.
+  // (/signin/google) and hands its one-time code, or why it failed, to the tab
+  // that opened it, which signs in here. Only messages from this site's own
+  // origin are accepted.
   useEffect(() => {
-    const onMessage = (event) => {
+    const onMessage = async (event) => {
       if (event.origin !== window.location.origin) return;
-      const { type, token } = event.data || {};
-      if (type !== OAUTH_TOKEN_MESSAGE || typeof token !== "string" || !token) return;
-      applyToken(token);
+      const { type, code, error } = event.data || {};
+      if (type !== GOOGLE_RESULT_MESSAGE) return;
+      if (typeof code !== "string" || !code) {
+        setGoogleError(googleSignInMessage(error));
+        return;
+      }
+      const result = await finishGoogleSignIn(code);
+      setGoogleError(result.success ? null : result.message);
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [applyToken]);
-
-  // The popup passes its token on and closes; any other window drops it from
-  // the address (it was read when this provider started).
-  const location = useLocation();
-  const navigate = useNavigate();
-  useEffect(() => {
-    const params = new URLSearchParams(location.search);
-    const token = params.get("token");
-    if (!token) return;
-    if (openerOnThisSite()) {
-      window.opener.postMessage({ type: OAUTH_TOKEN_MESSAGE, token }, window.location.origin);
-      window.close();
-      return;
-    }
-    params.delete("token");
-    const search = params.toString();
-    navigate({ pathname: location.pathname, search: search ? `?${search}` : "", hash: location.hash }, { replace: true });
-  }, [location, navigate]);
+  }, [finishGoogleSignIn]);
 
   const signIn = useCallback(
     async (path, body, failure) => {
@@ -127,8 +109,36 @@ export const AuthProvider = ({ children }) => {
   const isHost = Boolean(currentUser && ["host", "admin"].includes(currentUser.role));
 
   const value = useMemo(
-    () => ({ currentUser, authToken, authStatus, isHost, getToken, login, register, logout, refreshUser, apiRequest }),
-    [currentUser, authToken, authStatus, isHost, getToken, login, register, logout, refreshUser, apiRequest],
+    () => ({
+      currentUser,
+      authToken,
+      authStatus,
+      isHost,
+      getToken,
+      login,
+      register,
+      logout,
+      refreshUser,
+      apiRequest,
+      finishGoogleSignIn,
+      googleError,
+      clearGoogleError,
+    }),
+    [
+      currentUser,
+      authToken,
+      authStatus,
+      isHost,
+      getToken,
+      login,
+      register,
+      logout,
+      refreshUser,
+      apiRequest,
+      finishGoogleSignIn,
+      googleError,
+      clearGoogleError,
+    ],
   );
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 };

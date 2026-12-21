@@ -170,6 +170,49 @@ export const createUser = async ({
   return result.rows[0];
 };
 
+// ───────────── Signing in with Google (PLAN P5-1) ─────────────
+
+// Links a Google account to an account with this address that has neither a
+// Google account nor a password (lib/googleSignIn.js says why): the account as
+// it is now, or null when that is no longer so (another sign-in linked it
+// first, or it changed since it was read).
+export const linkGoogleAccount = async (userId, googleId, email) => {
+  const result = await pool.query(
+    `UPDATE users SET google_id = $2
+      WHERE id = $1 AND email = $3 AND google_id IS NULL AND password_hash IS NULL
+     RETURNING id, email, name, google_id, role, email_verified_at`,
+    [userId, googleId, email],
+  );
+  return result.rows[0] || null;
+};
+
+// Keeps the one-time code a Google sign-in ended with, for `seconds`. Only its
+// SHA-256 is stored, with the challenge of the browser that started the sign-in.
+export const createGoogleSignInCode = async ({ userId, codeHash, challenge, seconds }) => {
+  await pool.query(
+    `INSERT INTO google_sign_in_codes (user_id, code_hash, challenge, expires_at)
+     VALUES ($1, $2, $3, NOW() + make_interval(secs => $4))`,
+    [userId, codeHash, challenge, seconds],
+  );
+};
+
+// Uses a one-time code: its account, or null when there is no such code for
+// this challenge, or it has expired or been used. One statement, so of two
+// requests with one code only one signs in.
+export const redeemGoogleSignInCode = async ({ codeHash, challenge }) => {
+  const result = await pool.query(
+    `WITH used AS (
+       UPDATE google_sign_in_codes SET used_at = NOW()
+        WHERE code_hash = $1 AND challenge = $2 AND used_at IS NULL AND expires_at > NOW()
+       RETURNING user_id
+     )
+     SELECT u.id, u.email, u.name, u.google_id, u.role, u.email_verified_at
+       FROM users u JOIN used ON used.user_id = u.id`,
+    [codeHash, challenge],
+  );
+  return result.rows[0] || null;
+};
+
 // ───────────── Confirming an email address (PLAN P4-7) ─────────────
 
 // Keeps a link that confirms `email` for the account, for `hours`. Only the

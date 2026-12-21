@@ -7,6 +7,9 @@
 //   after(() => env.stop());
 //   const guest = await env.createUser();            // { id, email, token }
 //   const res = await env.api("/api/bookings", { token: guest.token, body: {...} });
+//
+// `env` sets more variables before the server is imported, after the defaults
+// below (e.g. Google sign-in's keys for its tests, which mock Google's answers).
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -29,7 +32,7 @@ const getFreePort = () =>
     });
   });
 
-export const startTestEnv = async () => {
+export const startTestEnv = async ({ env: settings = {} } = {}) => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "sentilow-pg-"));
   const port = await getFreePort();
   const postgres = new EmbeddedPostgres({
@@ -68,6 +71,7 @@ export const startTestEnv = async () => {
   for (const key of [...PAYMENT_KEY_NAMES, ...PRICE_ADVISOR_KEY_NAMES, ...MAIL_KEY_NAMES]) {
     process.env[key] = "";
   }
+  Object.assign(process.env, settings);
 
   const db = await import("../../db.js");
   const { app, mailSettled } = await import("../../server.js");

@@ -121,6 +121,7 @@ const APP_TABLES = [
   "email_texts",
   "email_verifications",
   "external_calendars",
+  "google_sign_in_codes",
   "ical_exports",
   "message_templates",
   "payments",
@@ -1625,6 +1626,36 @@ test("026: guest details are a new table of one row per booking; no value change
   });
 });
 
+test("027: Google sign-in codes are a new table holding only hashes; no value changes", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("026"), ...quiet });
+    const userId = (await pool.query(`INSERT INTO users (email, name, role, google_id) VALUES ('g@example.test', 'G', 'guest', 'g-1') RETURNING id`)).rows[0].id;
+    const before = await snapshot(pool);
+
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("027"), ...quiet })).applied, ["027_google_sign_in_codes.sql"]);
+    const after = await snapshot(pool);
+    for (const table of Object.keys(before)) {
+      assert.deepEqual(sameColumnsAs(after[table], before[table]), before[table], `${table}: no earlier value changes`);
+    }
+
+    const hash = (c) => c.repeat(64);
+    const keep = ({ user = userId, code = hash("a"), challenge = hash("b"), lasts = "2 minutes" } = {}) =>
+      pool.query(
+        `INSERT INTO google_sign_in_codes (user_id, code_hash, challenge, expires_at) VALUES ($1, $2, $3, NOW() + $4::interval)`,
+        [user, code, challenge, lasts],
+      );
+    const refused = (code) => (error) => error.code === code;
+    await keep();
+    await assert.rejects(keep(), refused("23505"), "a code once");
+    await assert.rejects(keep({ code: "raw-code" }), refused("23514"), "only a SHA-256");
+    await assert.rejects(keep({ code: hash("c"), challenge: hash("B") }), refused("23514"));
+    await assert.rejects(keep({ code: hash("d"), lasts: "-1 minute" }), refused("23514"), "expires after it is made");
+    await assert.rejects(keep({ code: hash("e"), user: 999999 }), refused("23503"), "of an account");
+    const [row] = (await pool.query("SELECT * FROM google_sign_in_codes")).rows;
+    assert.equal(row.used_at, null);
+  });
+});
+
 // Checksums of migrations that may already be applied somewhere. Editing one of
 // these files (even a comment) makes the production server refuse to boot, so it
 // must fail here, before deploying. Add each new file; change an existing value
@@ -1656,6 +1687,7 @@ const PINNED_CHECKSUMS = {
   "024_email_outbox.sql": "7efc6da2294edd71732f3b29d4634381e429bfe0ae284a0d44567a91b0fcc145",
   "025_booking_messages.sql": "95348dd81b798a01654b72f6e798461239c6db9fe833940ea7d1f350cae86901",
   "026_booking_guest_details.sql": "8ddcbfc6e0ab8b176e028c3a45f3a3c7cf8d570c6e93bd1671f246f3e120183a",
+  "027_google_sign_in_codes.sql": "23aca09c3a3b3f5650ef2fa54c149a6f8d7dd45f7929fdc02adb67c2b3c64519",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {

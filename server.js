@@ -11,6 +11,9 @@ import {
   upsertVillaConfigs,
   getUserByEmail,
   getUserByGoogleId,
+  linkGoogleAccount,
+  createGoogleSignInCode,
+  redeemGoogleSignInCode,
   getUserById,
   createUser,
   getBookingsByUserId,
@@ -146,6 +149,20 @@ import {
   VERIFY_EMAILS_PER_ADDRESS_PER_HOUR,
   VERIFY_LINK_HOURS,
 } from "./lib/emailVerification.js";
+import {
+  challengeOfState,
+  GOOGLE_SIGN_IN_CODE_SECONDS,
+  GOOGLE_STATE_COOKIE,
+  GOOGLE_STATE_MINUTES,
+  googleSignInDecision,
+  googleStateCookieOptions,
+  isSecret,
+  newGoogleState,
+  newSecret,
+  readCookie,
+  sameState,
+  sha256Hex,
+} from "./lib/googleSignIn.js";
 import { requireJwtSecret } from "./lib/secrets.js";
 import { limitSubjectOf, trustProxySetting } from "./lib/clientAddress.js";
 import { MAX_SIGNUPS_PER_IP_PER_HOUR } from "./lib/holds.js";
@@ -231,6 +248,10 @@ const JWT_SECRET = requireJwtSecret(process.env);
 const SALT_ROUNDS = 10;
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || "";
 const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || "";
+// Where Google sends the guest back: this server's /auth/google/callback, as
+// registered with Google (PLAN P5-1).
+const GOOGLE_REDIRECT_URI = process.env.GOOGLE_REDIRECT_URI || `http://localhost:${PORT}/auth/google/callback`;
+const GOOGLE_STATE_COOKIE_OPTIONS = googleStateCookieOptions(GOOGLE_REDIRECT_URI);
 
 // The payment provider (PLAN P3-3): PayPal when PAYPAL_ENV, PAYPAL_CLIENT_ID
 // and PAYPAL_CLIENT_SECRET are set (lib/payments/config.js), otherwise none and
@@ -385,6 +406,16 @@ const signupRefusedFor = async (req) => {
   return slot.allowed ? null : slot.retryAfterSeconds;
 };
 const TOO_MANY_SIGNUPS = "Too many accounts were created from your network in the last hour. Please try again later.";
+
+// What a guest's own account looks like to the browser: never its password
+// hash or Google id (PLAN P5-1).
+const accountView = (user) => ({
+  id: user.id,
+  email: user.email,
+  name: user.name,
+  role: user.role,
+  email_verified_at: user.email_verified_at ?? null,
+});
 
 const createToken = (user) => {
   return jwt.sign({ userId: user.id, role: user.role }, JWT_SECRET, {
@@ -752,7 +783,7 @@ app.post("/api/auth/register", async (req, res) => {
     const token = createToken(user);
     // The link that confirms the address goes out after the answer (P4-7).
     const verificationEmailSent = await sendEmailConfirmation(user);
-    res.json({ user, token, verificationEmailSent });
+    res.json({ user: accountView(user), token, verificationEmailSent });
   } catch (error) {
     console.error("Registration failed:", error);
     res.status(500).json({ error: "Registration failed" });
@@ -777,101 +808,136 @@ app.post("/api/auth/login", async (req, res) => {
     }
 
     const token = createToken(user);
-    res.json({ user, token });
+    res.json({ user: accountView(user), token });
   } catch (error) {
     console.error("Login failed:", error);
     res.status(500).json({ error: "Login failed" });
   }
 });
 
-// Google OAuth: redirect user to Google's consent screen
+// ───────────── Signing in with Google (PLAN P5-1) ─────────────
+// The browser opens /auth/google?challenge=<SHA-256 of a secret it keeps>.
+// Google sends the guest back to the callback, which ends on the site at
+// /signin/google#code=<one-time code> (or #error=<code>). The page trades the
+// code, with its secret, for the sign-in token (POST /api/auth/google/exchange).
+// The token never goes in an address. lib/googleSignIn.js says why each piece.
+
+// Where a Google sign-in ends on the site: a one-time code or an error code,
+// in the fragment (sent to no server, in no Referer).
+const googleSignInEnded = (res, outcome) =>
+  res.redirect(`${FRONTEND_ORIGIN}/signin/google#${new URLSearchParams(outcome).toString()}`);
+
+// Google OAuth: send the guest to Google's consent screen.
 app.get("/auth/google", (req, res) => {
-  if (!GOOGLE_CLIENT_ID)
-    return res.status(500).send("Google OAuth is not configured.");
-  const redirectUri = `http://localhost:${PORT}/auth/google/callback`;
+  if (!GOOGLE_CLIENT_ID) return res.status(500).send("Google OAuth is not configured.");
+  const state = newGoogleState(req.query.challenge);
+  if (!state) return res.status(400).send("Please start Google sign-in from the site.");
+  res.cookie(GOOGLE_STATE_COOKIE, state, { ...GOOGLE_STATE_COOKIE_OPTIONS, maxAge: GOOGLE_STATE_MINUTES * 60 * 1000 });
   const params = new URLSearchParams({
     client_id: GOOGLE_CLIENT_ID,
-    redirect_uri: redirectUri,
+    redirect_uri: GOOGLE_REDIRECT_URI,
     response_type: "code",
     scope: "openid email profile",
-    access_type: "offline",
-    prompt: "consent",
+    prompt: "select_account",
+    state,
   });
-  res.redirect(
-    `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`,
-  );
+  res.redirect(`https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`);
 });
 
-// Google OAuth callback - exchange code for tokens, verify id_token, create/find user, then redirect to frontend with token
+// Google OAuth callback: only for the sign-in this browser started (state),
+// then trade Google's code for an id token, ask Google what it says, find,
+// link or make the account, and end on the site with a one-time code.
 app.get("/auth/google/callback", async (req, res) => {
-  const { code } = req.query;
-  if (!code) return res.status(400).send("Missing code");
-  if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET)
-    return res.status(500).send("Google OAuth not configured");
+  if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) return res.status(500).send("Google OAuth not configured");
+  const { state, code } = req.query;
+  // A link to here from elsewhere does not end a sign-in under way: the cookie
+  // is used up only by this browser's own state.
+  if (!sameState(state, readCookie(req.headers.cookie, GOOGLE_STATE_COOKIE))) return googleSignInEnded(res, { error: "GOOGLE_STATE" });
+  res.clearCookie(GOOGLE_STATE_COOKIE, GOOGLE_STATE_COOKIE_OPTIONS);
+  if (typeof code !== "string" || !code) {
+    return googleSignInEnded(res, { error: req.query.error === "access_denied" ? "GOOGLE_CANCELLED" : "GOOGLE_FAILED" });
+  }
 
   try {
-    const redirectUri = `http://localhost:${PORT}/auth/google/callback`;
     const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
-        code: String(code),
+        code,
         client_id: GOOGLE_CLIENT_ID,
         client_secret: GOOGLE_CLIENT_SECRET,
-        redirect_uri: redirectUri,
+        redirect_uri: GOOGLE_REDIRECT_URI,
         grant_type: "authorization_code",
       }),
     });
-
-    const tokenJson = await tokenRes.json();
-    if (!tokenJson.id_token) {
-      console.error("No id_token from Google:", tokenJson);
-      return res.status(400).send("Failed to get id_token");
+    const tokenJson = await tokenRes.json().catch(() => ({}));
+    if (!tokenRes.ok || typeof tokenJson.id_token !== "string") {
+      // Only Google's error code: a successful answer carries tokens.
+      console.error("Google sign-in: no id_token from Google:", tokenRes.status, tokenJson.error ?? "");
+      return googleSignInEnded(res, { error: "GOOGLE_FAILED" });
     }
 
-    // Validate id_token with Google's tokeninfo endpoint
-    const infoRes = await fetch(
-      `https://oauth2.googleapis.com/tokeninfo?id_token=${tokenJson.id_token}`,
-    );
-    const info = await infoRes.json();
-    if (!info || !info.sub) {
-      console.error("Invalid id_token info:", info);
-      return res.status(400).send("Invalid id_token");
+    // Google checks the id token's signature and expiry and says what it holds.
+    const infoRes = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(tokenJson.id_token)}`);
+    const claims = infoRes.ok ? await infoRes.json().catch(() => null) : null;
+
+    const byGoogleId = typeof claims?.sub === "string" && claims.sub ? await getUserByGoogleId(claims.sub) : null;
+    const byEmail = !byGoogleId && typeof claims?.email === "string" && claims.email ? await getUserByEmail(claims.email) : null;
+    const decision = googleSignInDecision({ claims, clientId: GOOGLE_CLIENT_ID, byGoogleId, byEmail });
+    if (decision.refused) {
+      if (decision.refused === "GOOGLE_FAILED") console.error("Google sign-in: Google's answer about the id token was not usable");
+      return googleSignInEnded(res, { error: decision.refused });
     }
 
-    const googleId = info.sub;
-    const email = info.email;
-    const name = info.name || info.email || "Google User";
-
-    // find or create user
-    let user = await getUserByGoogleId(googleId);
-    const foundByGoogleId = Boolean(user);
-    if (!user) {
-      // try find by email first
-      user = await getUserByEmail(email);
+    let user = decision.user;
+    if (decision.link) {
+      user = await linkGoogleAccount(user.id, claims.sub, user.email);
+      if (!user) return googleSignInEnded(res, { error: "GOOGLE_FAILED" });
     }
-    if (!user) {
-      const retryAfterSeconds = await signupRefusedFor(req);
-      if (retryAfterSeconds) {
-        res.set("Retry-After", String(retryAfterSeconds));
-        return res.status(429).send(TOO_MANY_SIGNUPS);
-      }
-      user = await createUser({ name, email, google_id: googleId });
+    if (decision.create) {
+      if (await signupRefusedFor(req)) return googleSignInEnded(res, { error: "TOO_MANY_SIGNUPS" });
+      user = await createUser({ name: claims.name || claims.email, email: claims.email, google_id: claims.sub });
     }
     // An address Google says it verified needs no link (P4-7).
-    if (googleSignInConfirms(info, user, { foundByGoogleId })) await confirmEmailOf(user.id, user.email);
+    if (googleSignInConfirms(claims, decision.user ?? user, { foundByGoogleId: Boolean(byGoogleId) })) {
+      await confirmEmailOf(user.id, user.email);
+    }
 
-    const token = createToken(user);
-    const target = `${FRONTEND_ORIGIN}/?token=${encodeURIComponent(token)}`;
-    res.redirect(target);
+    const signInCode = newSecret();
+    await createGoogleSignInCode({
+      userId: user.id,
+      codeHash: sha256Hex(signInCode),
+      challenge: challengeOfState(state),
+      seconds: GOOGLE_SIGN_IN_CODE_SECONDS,
+    });
+    return googleSignInEnded(res, { code: signInCode });
   } catch (error) {
-    console.error("Google OAuth callback failed:", error);
-    res.status(500).send("Google OAuth failed");
+    console.error("Google OAuth callback failed:", error.message);
+    return googleSignInEnded(res, { error: "GOOGLE_FAILED" });
+  }
+});
+
+const GOOGLE_CODE_GONE = "This sign-in has expired or was already used. Please sign in with Google again.";
+
+// Trades the one-time code a Google sign-in ended with, and the secret of the
+// browser that started it, for the sign-in token. A code works once.
+app.post("/api/auth/google/exchange", async (req, res) => {
+  const { code, verifier } = req.body ?? {};
+  if (!isSecret(code) || !isSecret(verifier)) {
+    return res.status(400).json({ error: GOOGLE_CODE_GONE, code: "GOOGLE_CODE_INVALID" });
+  }
+  try {
+    const user = await redeemGoogleSignInCode({ codeHash: sha256Hex(code), challenge: sha256Hex(verifier) });
+    if (!user) return res.status(400).json({ error: GOOGLE_CODE_GONE, code: "GOOGLE_CODE_INVALID" });
+    res.json({ user: accountView(user), token: createToken(user) });
+  } catch (error) {
+    console.error("Google sign-in exchange failed:", error.message);
+    res.status(500).json({ error: "Google sign-in failed" });
   }
 });
 
 app.get("/api/auth/me", authenticate, async (req, res) => {
-  res.json({ user: req.user });
+  res.json({ user: accountView(req.user) });
 });
 
 // ───────────── Confirming a guest's email address (PLAN P4-7, #87) ─────────────
