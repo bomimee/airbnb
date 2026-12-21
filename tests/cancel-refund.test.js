@@ -58,7 +58,7 @@ test("cancelled and completed bookings cannot be cancelled again", async () => {
   assert.equal((await cancel(guest.token, completed)).status, 400);
 });
 
-// ───────────── Known gaps. Remove `todo` when the PLAN task is done. ─────────────
+// ───────────── Paid bookings without a payment row (#7, #8) ─────────────
 
 test("paid booking cancelled inside the free-cancellation window is refunded 100%", async () => {
   // Before P1-1 computeRefundPolicy built a Date from a pg Date object, got NaN
@@ -74,7 +74,7 @@ test("paid booking cancelled inside the free-cancellation window is refunded 100
   assert.equal(res.json.refundAmount, 386);
 });
 
-test("a booking is only marked refunded when a refund was actually issued", { todo: "PLAN P3-2" }, async () => {
+test("a booking is only marked refunded when a refund was actually issued", async () => {
   // No payment provider + no payment row here, so no money can have moved. The booking
   // must not claim payment_status='refunded'.
   const villaId = await env.seedVilla();
@@ -369,8 +369,9 @@ test("concurrent cancels of one booking by the guest and the host: exactly one g
     const statuses = results.map((res) => res.status);
     assert.equal(statuses.filter((status) => status === 200).length, 1, statuses.join(","));
     assert.ok(statuses.every((status) => [200, 400, 409].includes(status)), statuses.join(","));
+    // No payment row: nothing was refunded, so it stays paid (#8, P3-2).
     const row = await bookingRow(bookingId);
-    assert.deepEqual([row.booking_status, row.payment_status], ["cancelled", "refunded"]);
+    assert.deepEqual([row.booking_status, row.payment_status], ["cancelled", "paid"]);
   }
 });
 

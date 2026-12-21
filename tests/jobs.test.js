@@ -1,0 +1,361 @@
+// PLAN P3-4: the server's periodic jobs (lib/jobs.js), called directly. Each
+// changes only what is left to change, so two runs at once (two servers, or a
+// run overlapping the next) do the work once. No test reaches PayPal: the fake
+// adapter answers.
+import { test, before, after, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import { startTestEnv, daysFromNow } from "./helpers/testEnv.js";
+import { createFakePayPal, fakeWebhookHeaders } from "../lib/payments/fake.js";
+
+let env;
+let server;
+let jobs;
+let host;
+let guest;
+let villaId;
+let paypal;
+
+before(async () => {
+  env = await startTestEnv();
+  // Modules that use db.js only after startTestEnv points DATABASE_URL at the test database.
+  jobs = await import("../lib/jobs.js");
+  server = await import("../server.js");
+  host = await env.createUser({ role: "host" });
+});
+after(() => env?.stop());
+// A new guest, villa and PayPal for each test, so stays never share nights.
+beforeEach(async () => {
+  guest = await env.createUser();
+  villaId = await env.seedVilla({ price: 100 });
+  paypal = createFakePayPal();
+  server.setPaymentAdapter(paypal);
+});
+
+const row = async (sql, params) => (await env.pool.query(sql, params)).rows;
+const bookingRow = async (id) => (await row("SELECT * FROM bookings WHERE id = $1", [id]))[0];
+const paymentOf = async (id) => (await row("SELECT * FROM payments WHERE booking_id = $1 ORDER BY id", [id]))[0];
+const refundsOf = (id) => row("SELECT * FROM refunds WHERE booking_id = $1 ORDER BY id", [id]);
+const eventsOf = async (id) =>
+  (await row("SELECT from_status, to_status, actor, reason FROM booking_events WHERE booking_id = $1 ORDER BY id", [id])).map(
+    (event) => [event.from_status, event.to_status, event.actor, event.reason],
+  );
+const callsOf = (method) => paypal.calls.filter((call) => call.method === method);
+// As if the row last changed `minutes` ago: the jobs leave fresh rows to the
+// request or webhook still on its way.
+const age = (table, id, minutes) =>
+  env.pool.query(`UPDATE ${table} SET updated_at = NOW() - make_interval(mins => $2) WHERE id = $1`, [id, minutes]);
+const lapse = (bookingId) => env.pool.query("UPDATE bookings SET hold_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1", [bookingId]);
+
+const hold = async (who, inDays, nights = 2) => {
+  const res = await env.api("/api/bookings", {
+    token: who.token,
+    body: { villaId, checkInDate: daysFromNow(inDays), checkOutDate: daysFromNow(inDays + nights), guests: 2 },
+  });
+  assert.equal(res.status, 201, res.text);
+  return res.json.booking.id;
+};
+const order = async (who, id) => {
+  const res = await env.api(`/api/bookings/${id}/paypal-order`, { token: who.token, body: {} });
+  assert.equal(res.status, 201, res.text);
+  return res.json.orderId;
+};
+const capture = (who, id, orderId) => env.api(`/api/bookings/${id}/paypal-capture`, { token: who.token, body: { orderId } });
+// A 2-night stay paid with PayPal: 274.00 USD (2 × 100 + 50 cleaning + 24 tax).
+const paidStay = async (inDays) => {
+  const id = await hold(guest, inDays);
+  const paid = await capture(guest, id, await order(guest, id));
+  assert.equal(paid.json.outcome, "confirmed", paid.text);
+  return id;
+};
+const cancel = (who, id, body = {}) => env.api(`/api/bookings/${id}/cancel`, { token: who.token, body });
+const webhook = async (event) => {
+  const response = await fetch(`${env.baseUrl}/api/webhooks/paypal`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...fakeWebhookHeaders() },
+    body: JSON.stringify(event),
+  });
+  return { status: response.status, json: await response.json() };
+};
+// What PayPal actually gave back for a capture.
+const refundedAtPayPal = (captureId) =>
+  [...paypal.refunds.values()]
+    .filter((refund) => refund.captureId === captureId && !["FAILED", "CANCELLED"].includes(refund.status))
+    .reduce((sum, refund) => sum + refund.amountMinor, 0);
+
+test("hold expiry: lapsed holds become cancelled once, even with two runs at once; lists show them expired until then (#43)", async () => {
+  const other = await env.createUser();
+  const lapsedA = await hold(guest, 20);
+  const lapsedB = await hold(other, 30);
+  const live = await hold(await env.createUser(), 40);
+  await lapse(lapsedA);
+  await lapse(lapsedB);
+
+  // Before the job: still pending, but listed as lapsed, not as in progress.
+  const mine = (await env.api("/api/bookings/me", { token: guest.token })).json.bookings;
+  assert.deepEqual(mine.map((b) => [b.id, b.booking_status, b.hold_lapsed]), [[lapsedA, "pending", true]]);
+  assert.ok(mine[0].hold_expires_at);
+  const all = (await env.api("/api/bookings", { token: host.token })).json.bookings;
+  const listed = (id) => all.find((b) => b.id === id);
+  assert.equal(listed(lapsedB).hold_lapsed, true);
+  assert.equal(listed(live).hold_lapsed, false);
+
+  const runs = await Promise.all([jobs.runHoldExpiry(), jobs.runHoldExpiry()]);
+  assert.equal(runs[0].cancelled + runs[1].cancelled, 2, JSON.stringify(runs));
+  for (const id of [lapsedA, lapsedB]) {
+    assert.equal((await bookingRow(id)).booking_status, "cancelled");
+    assert.deepEqual((await eventsOf(id)).at(-1), ["pending", "cancelled", "system", "hold_lapsed"]);
+    assert.equal((await eventsOf(id)).filter(([, to]) => to === "cancelled").length, 1);
+  }
+  assert.equal((await bookingRow(live)).booking_status, "pending");
+  assert.deepEqual(await jobs.runHoldExpiry(), { cancelled: 0 });
+  const after = (await env.api("/api/bookings/me", { token: guest.token })).json.bookings;
+  assert.deepEqual(after.map((b) => [b.booking_status, b.hold_lapsed]), [["cancelled", false]]);
+});
+
+test("stay completion: a confirmed stay is completed on its checkout day in Bali (the date passed in), once", async () => {
+  const otherVilla = await env.seedVilla({ price: 100 });
+  const endsToday = await env.seedBooking({ villaId, guestId: guest.id, checkIn: daysFromNow(-3), checkOut: daysFromNow(0) });
+  const endedBefore = await env.seedBooking({ villaId: otherVilla, guestId: guest.id, checkIn: daysFromNow(-5), checkOut: daysFromNow(-2) });
+  const endsTomorrow = await env.seedBooking({ villaId, guestId: guest.id, checkIn: daysFromNow(0), checkOut: daysFromNow(1) });
+  const cancelledPast = await env.seedBooking({
+    villaId: otherVilla, guestId: guest.id, checkIn: daysFromNow(-9), checkOut: daysFromNow(-7), bookingStatus: "cancelled",
+  });
+
+  // "Today" is the parameter, not the database's date.
+  assert.deepEqual(await jobs.runStayCompletion({ today: daysFromNow(-3) }), { completed: 0 });
+  assert.equal((await bookingRow(endedBefore)).booking_status, "confirmed");
+
+  const runs = await Promise.all([jobs.runStayCompletion({ today: daysFromNow(0) }), jobs.runStayCompletion({ today: daysFromNow(0) })]);
+  assert.equal(runs[0].completed + runs[1].completed, 2, JSON.stringify(runs));
+  for (const id of [endsToday, endedBefore]) {
+    assert.equal((await bookingRow(id)).booking_status, "completed");
+    assert.deepEqual((await eventsOf(id)).at(-1), ["confirmed", "completed", "system", "stay_ended"]);
+  }
+  assert.equal((await bookingRow(endsTomorrow)).booking_status, "confirmed");
+  assert.equal((await bookingRow(cancelledPast)).booking_status, "cancelled");
+  // The default is Bali's today.
+  assert.deepEqual(await jobs.runStayCompletion(), { completed: 0 });
+});
+
+test("refund resend: a refund PayPal never answered is sent again after 5 minutes, with its request id, and refunded once", async () => {
+  assert.deepEqual(await jobs.runRefundResend({ adapter: null }), { skipped: "payments off" });
+
+  // No answer, and PayPal did nothing.
+  const quiet = await paidStay(20);
+  paypal.nextRefund({ error: { kind: "unknown" } });
+  assert.equal((await cancel(guest, quiet)).json.refund.status, "pending");
+  // No answer, though PayPal refunded.
+  const lost = await paidStay(30);
+  paypal.nextRefund({ error: { kind: "unknown" }, afterEffect: true });
+  assert.equal((await cancel(guest, lost)).json.refund.status, "pending");
+  const [quietRefund] = await refundsOf(quiet);
+  const [lostRefund] = await refundsOf(lost);
+  assert.equal(quietRefund.provider_refund_id, null);
+
+  // Fresh: the request may still be on its way.
+  assert.deepEqual(await jobs.runRefundResend({ adapter: paypal }), { sent: 0 });
+  assert.equal(callsOf("refundCapture").length, 2);
+
+  await age("refunds", quietRefund.id, 6);
+  await age("refunds", lostRefund.id, 6);
+  await Promise.all([jobs.runRefundResend({ adapter: paypal }), jobs.runRefundResend({ adapter: paypal })]);
+  for (const [bookingId, refund] of [[quiet, quietRefund], [lost, lostRefund]]) {
+    const [after] = await refundsOf(bookingId);
+    assert.equal(after.status, "succeeded");
+    assert.equal((await bookingRow(bookingId)).payment_status, "refunded");
+    const sent = callsOf("refundCapture").filter((call) => call.requestId === `refund-${refund.id}`);
+    assert.equal(sent.length, 2, "the unanswered call and one resend; the other run found it done");
+    assert.equal(refundedAtPayPal((await paymentOf(bookingId)).provider_capture_id), 27400, "refunded once");
+  }
+  assert.deepEqual(await jobs.runRefundResend({ adapter: paypal }), { sent: 0 });
+});
+
+test("PayPal recheck: a capture PayPal left PENDING confirms the booking once PayPal says it completed", async () => {
+  assert.deepEqual(await jobs.runPayPalRecheck({ adapter: null }), { skipped: "payments off" });
+  const id = await hold(guest, 20);
+  const orderId = await order(guest, id);
+  paypal.nextCapture({ status: "PENDING" });
+  assert.equal((await capture(guest, id, orderId)).status, 202);
+  const payment = await paymentOf(id);
+  assert.equal(payment.status, "pending");
+
+  assert.deepEqual(await jobs.runPayPalRecheck({ adapter: paypal }), { captures: 0, refunds: 0 });
+  await age("payments", payment.id, 11);
+  // Still pending at PayPal: asked, nothing changes.
+  assert.deepEqual(await jobs.runPayPalRecheck({ adapter: paypal }), { captures: 1, refunds: 0 });
+  assert.equal(callsOf("getOrderCapture").length, 1);
+  assert.equal((await bookingRow(id)).booking_status, "pending");
+
+  paypal.orders.get(orderId).capture.status = "COMPLETED";
+  await Promise.all([jobs.runPayPalRecheck({ adapter: paypal }), jobs.runPayPalRecheck({ adapter: paypal })]);
+  const booking = await bookingRow(id);
+  assert.deepEqual([booking.booking_status, booking.payment_status], ["confirmed", "paid"]);
+  assert.equal((await paymentOf(id)).status, "succeeded");
+  assert.deepEqual((await eventsOf(id)).at(-1), ["pending", "confirmed", "paypal", "payment_captured"]);
+  assert.equal(callsOf("captureOrder").length, 1, "never captured again");
+  assert.equal((await refundsOf(id)).length, 0);
+  assert.deepEqual(await jobs.runPayPalRecheck({ adapter: paypal }), { captures: 0, refunds: 0 });
+});
+
+test("PayPal recheck: a capture that completes after its hold ran out is refunded in full; the booking stays cancelled", async () => {
+  // The usual order: the recheck waits 10 minutes, so the 15-minute hold has
+  // often run out and the hold-expiry job has cancelled the booking.
+  const id = await hold(guest, 20);
+  const orderId = await order(guest, id);
+  paypal.nextCapture({ status: "PENDING" });
+  assert.equal((await capture(guest, id, orderId)).status, 202);
+  const payment = await paymentOf(id);
+  await lapse(id);
+  await jobs.runHoldExpiry();
+  assert.equal((await bookingRow(id)).booking_status, "cancelled");
+
+  await age("payments", payment.id, 11);
+  paypal.orders.get(orderId).capture.status = "COMPLETED";
+  assert.deepEqual(await jobs.runPayPalRecheck({ adapter: paypal }), { captures: 1, refunds: 0 });
+  const booking = await bookingRow(id);
+  assert.deepEqual([booking.booking_status, booking.payment_status], ["cancelled", "refunded"]);
+  const [refund] = await refundsOf(id);
+  assert.deepEqual([refund.kind, refund.status, Number(refund.amount_minor)], ["unconfirmed_payment", "succeeded", 27400]);
+  assert.equal(refundedAtPayPal(payment.provider_capture_id), 27400);
+  assert.ok(!(await eventsOf(id)).some(([, to]) => to === "confirmed"));
+  assert.deepEqual(await jobs.runPayPalRecheck({ adapter: paypal }), { captures: 0, refunds: 0 });
+});
+
+test("PayPal recheck: a capture recorded for the host to check is not asked about again", async () => {
+  const id = await hold(guest, 20);
+  const orderId = await order(guest, id);
+  // A status the server cannot act on: the host checks it in PayPal.
+  paypal.nextCapture({ status: "PARTIALLY_REFUNDED" });
+  await capture(guest, id, orderId);
+  const payment = await paymentOf(id);
+  assert.deepEqual([payment.status, payment.metadata.capture_status], ["pending", "PARTIALLY_REFUNDED"]);
+  await age("payments", payment.id, 11);
+  assert.deepEqual(await jobs.runPayPalRecheck({ adapter: paypal }), { captures: 0, refunds: 0 });
+  assert.equal(callsOf("getOrderCapture").length, 0);
+});
+
+test("PayPal recheck: when PayPal cannot be asked, the refund stays pending and the job goes on to the next", async () => {
+  const first = await paidStay(20);
+  paypal.nextRefund({ status: "PENDING" });
+  await cancel(guest, first);
+  const second = await paidStay(30);
+  paypal.nextRefund({ status: "PENDING" });
+  await cancel(guest, second);
+  const [firstRefund] = await refundsOf(first);
+  const [secondRefund] = await refundsOf(second);
+  await age("refunds", firstRefund.id, 11);
+  await age("refunds", secondRefund.id, 11);
+  paypal.refunds.get(`refund-${secondRefund.id}`).status = "COMPLETED";
+  // The first lookup (the older refund) gets no answer.
+  paypal.nextGetRefund({ error: { kind: "unknown" } });
+  const errors = console.error;
+  console.error = () => {};
+  try {
+    assert.deepEqual(await jobs.runPayPalRecheck({ adapter: paypal }), { captures: 0, refunds: 1 });
+  } finally {
+    console.error = errors;
+  }
+  assert.equal((await refundsOf(first))[0].status, "pending");
+  assert.equal((await bookingRow(first)).payment_status, "paid");
+  assert.equal((await refundsOf(second))[0].status, "succeeded");
+});
+
+test("PayPal recheck: a refund PayPal left PENDING is recorded as PayPal settles it: completed, or failed for the host", async () => {
+  const done = await paidStay(20);
+  paypal.nextRefund({ status: "PENDING" });
+  await cancel(guest, done);
+  const [doneRefund] = await refundsOf(done);
+  assert.equal(doneRefund.status, "pending");
+  assert.ok(doneRefund.provider_refund_id);
+
+  assert.deepEqual(await jobs.runPayPalRecheck({ adapter: paypal }), { captures: 0, refunds: 0 });
+  await age("refunds", doneRefund.id, 11);
+  assert.deepEqual(await jobs.runPayPalRecheck({ adapter: paypal }), { captures: 0, refunds: 1 });
+  assert.equal((await refundsOf(done))[0].status, "pending", "never succeeded while PayPal says PENDING");
+  assert.equal((await bookingRow(done)).payment_status, "paid");
+
+  paypal.refunds.get(`refund-${doneRefund.id}`).status = "COMPLETED";
+  await jobs.runPayPalRecheck({ adapter: paypal });
+  assert.equal((await refundsOf(done))[0].status, "succeeded");
+  assert.equal((await bookingRow(done)).payment_status, "refunded");
+
+  const given = await paidStay(30);
+  paypal.nextRefund({ status: "PENDING" });
+  await cancel(guest, given);
+  const [givenRefund] = await refundsOf(given);
+  await age("refunds", givenRefund.id, 11);
+  paypal.refunds.get(`refund-${givenRefund.id}`).status = "FAILED";
+  await jobs.runPayPalRecheck({ adapter: paypal });
+  const [failed] = await refundsOf(given);
+  assert.equal(failed.status, "failed");
+  assert.match(failed.last_error, /FAILED/);
+  assert.equal((await bookingRow(given)).payment_status, "paid");
+  const listed = (await env.api("/api/payments/attention", { token: host.token })).json.refunds.find((entry) => entry.id === failed.id);
+  assert.equal(listed.canRetry, true);
+  assert.equal(callsOf("refundCapture").length, 2, "the job only asks; it never refunds again");
+});
+
+test("PayPal recheck: a dashboard refund PayPal left PENDING is settled, and the booking can then be cancelled (#77)", async () => {
+  const id = await paidStay(20);
+  const { provider_capture_id: captureId } = await paymentOf(id);
+  paypal.nextRefund({ status: "PENDING" });
+  const requestId = `dash-${captureId}`;
+  const made = await paypal.refundCapture({ captureId, amountMinor: 5000, currency: "USD", requestId });
+  const event = {
+    id: `WH-P-${made.id}`,
+    event_type: "PAYMENT.REFUND.PENDING",
+    resource: {
+      id: made.id,
+      status: "PENDING",
+      amount: { currency_code: "USD", value: "50.00" },
+      links: [{ rel: "up", href: `https://api-m.sandbox.paypal.com/v2/payments/captures/${captureId}` }],
+    },
+  };
+  assert.equal((await webhook(event)).json.outcome, "refund_not_ours");
+  assert.equal((await cancel(guest, id)).json.code, "REFUND_IN_PROGRESS");
+
+  const [external] = await refundsOf(id);
+  assert.equal(external.kind, "external");
+  await age("refunds", external.id, 11);
+  paypal.refunds.get(requestId).status = "COMPLETED";
+  assert.deepEqual(await jobs.runPayPalRecheck({ adapter: paypal }), { captures: 0, refunds: 1 });
+  assert.equal((await refundsOf(id))[0].status, "succeeded");
+  assert.equal((await bookingRow(id)).payment_status, "partially_refunded");
+
+  const res = await cancel(guest, id, { expectedRefundAmount: 224 });
+  assert.equal(res.status, 200, res.text);
+  assert.equal(res.json.refund.amount, 224);
+  assert.equal(refundedAtPayPal(captureId), 27400);
+});
+
+test("the schedule runs one of each job at a time, keeps going after a failure, and stops", async () => {
+  let running = 0;
+  let most = 0;
+  let runs = 0;
+  const slow = async () => {
+    running += 1;
+    most = Math.max(most, running);
+    runs += 1;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    running -= 1;
+    if (runs === 1) throw new Error("test: the first run fails");
+    return { done: 1 };
+  };
+  const errors = console.error;
+  console.error = () => {};
+  const log = console.log;
+  console.log = () => {};
+  try {
+    const stop = jobs.startJobSchedule({ schedule: [{ name: "test", everyMinutes: 0.0002, run: slow }], firstRunDelayMs: 0 });
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    stop();
+    const stoppedAt = runs;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(most, 1, "never two at once");
+    assert.ok(stoppedAt >= 3, `kept running after the failure (${stoppedAt} runs)`);
+    assert.ok(runs <= stoppedAt + 1, "nothing new starts after stop");
+  } finally {
+    console.error = errors;
+    console.log = log;
+  }
+});

@@ -1,29 +1,16 @@
-import React, { useContext, useState } from "react";
+import { useState } from "react";
 import { createPortal } from "react-dom";
-import { AppContext } from "../context/AppContextStore";
+import { Link, useNavigate } from "react-router";
+import { useAuth, useBookings, useVillas } from "../context/contexts";
 import { formatUsd } from "../utils/villaHelpers";
-import {
-  Calendar,
-  User,
-  Mail,
-  CreditCard,
-  ChevronRight,
-  Ban,
-  CheckCircle,
-  Info,
-  Star,
-} from "lucide-react";
+import { bookingPath, checkoutPath, villaPath } from "../utils/paths";
+import { User, Mail, Ban, Star, CreditCard } from "lucide-react";
 
 export default function GuestDashboard() {
-  const {
-    currentUser,
-    bookings,
-    bookingsStatus,
-    cancelBooking,
-    setSelectedVillaId,
-    setCurrentView,
-    apiRequest,
-  } = useContext(AppContext);
+  const { currentUser, apiRequest } = useAuth();
+  const { bookings, bookingsStatus, cancelBooking } = useBookings();
+  const { villaConfigs } = useVillas();
+  const navigate = useNavigate();
   // The booking being cancelled: { id, bookingNumber, preview }, preview being
   // the server's answer to "what would cancelling do" (P3-1), null meanwhile.
   const [cancelling, setCancelling] = useState(null);
@@ -66,8 +53,7 @@ export default function GuestDashboard() {
   };
 
   const goToVilla = (villaId) => {
-    setSelectedVillaId(villaId);
-    setCurrentView(`details-${villaId}`);
+    navigate(villaPath(villaId));
   };
 
   const handleCancelClick = async (booking) => {
@@ -81,8 +67,7 @@ export default function GuestDashboard() {
 
   // Cancels for the refund shown. If it has changed meanwhile (the day turned
   // over in Bali), the new one is shown to confirm again (P3-1). Otherwise
-  // shows what the server answered: a paid booking may have to be cancelled
-  // by the host (P3-3).
+  // shows what the server answered, with what happened to the refund (P3-2).
   const confirmCancel = async () => {
     const current = cancelling;
     setCancelling(null);
@@ -93,11 +78,11 @@ export default function GuestDashboard() {
     }
     const message = !result?.ok
       ? result?.error || "The booking could not be cancelled."
-      : result.refundAmount > 0
-        ? `Your reservation has been cancelled. Refund due: ${formatUsd(result.refundAmount)}.`
+      : result.refundMessage
+        ? `Your reservation has been cancelled. ${result.refundMessage}`
         : "Your reservation has been successfully cancelled.";
     setSuccessMsg(message);
-    setTimeout(() => setSuccessMsg(""), result?.ok ? 6000 : 8000);
+    setTimeout(() => setSuccessMsg(""), result?.ok ? 10000 : 8000);
   };
 
   return (
@@ -299,6 +284,8 @@ export default function GuestDashboard() {
                 {guestBookings.map((booking) => {
                   const isConfirmed = booking.status === "Confirmed";
                   const isCompleted = booking.status === "Completed";
+                  // A hold with time left can still be paid for.
+                  const isPending = booking.status === "Pending";
                   const badgeStyle =
                     statusStyles[booking.status] || statusStyles.Cancelled;
 
@@ -324,7 +311,10 @@ export default function GuestDashboard() {
                         <div
                           style={{ fontSize: "13px", color: "var(--gray-500)" }}
                         >
-                          Reference: <strong>{booking.id}</strong>
+                          Booking{" "}
+                          <Link to={bookingPath(booking.bookingNumber)} style={{ color: "var(--primary)" }}>
+                            <strong>{booking.bookingNumber}</strong>
+                          </Link>
                         </div>
                         <span
                           style={{
@@ -359,16 +349,19 @@ export default function GuestDashboard() {
                           >
                             {booking.villaName}
                           </strong>
-                          <span
-                            style={{
-                              fontSize: "12.5px",
-                              color: "var(--gray-500)",
-                              display: "block",
-                              marginTop: "2px",
-                            }}
-                          >
-                            Uluwatu, Bali
-                          </span>
+                          {/* The villa's own location (its content settings, #84). */}
+                          {villaConfigs[booking.villaId]?.location && (
+                            <span
+                              style={{
+                                fontSize: "12.5px",
+                                color: "var(--gray-500)",
+                                display: "block",
+                                marginTop: "2px",
+                              }}
+                            >
+                              {villaConfigs[booking.villaId].location}
+                            </span>
+                          )}
                         </div>
 
                         <div>
@@ -433,6 +426,30 @@ export default function GuestDashboard() {
                             }}
                           >
                             <Ban size={14} /> Cancel Reservation
+                          </button>
+                        </div>
+                      ) : isPending ? (
+                        <div
+                          style={{
+                            padding: "12px 20px",
+                            borderTop: "1px solid var(--gray-100)",
+                            display: "flex",
+                            justifyContent: "flex-end",
+                            backgroundColor: "var(--neutral-white)",
+                          }}
+                        >
+                          <button
+                            className="btn btn-primary"
+                            onClick={() => navigate(checkoutPath(booking.id))}
+                            style={{
+                              padding: "8px 16px",
+                              fontSize: "12px",
+                              display: "flex",
+                              alignItems: "center",
+                              gap: "6px",
+                            }}
+                          >
+                            <CreditCard size={14} /> Continue to payment
                           </button>
                         </div>
                       ) : isCompleted ? (
@@ -537,23 +554,7 @@ export default function GuestDashboard() {
                   </p>
                 </>
               ) : (
-                <>
-                  <p>{cancelling.preview.reason}</p>
-                  {/* A paid booking the host cancels for now (#45): what the
-                      booking's policy gives back if the guest asks today. */}
-                  {cancelling.preview.policyRefund && (
-                    <p style={{ marginTop: "8px", color: "var(--primary)" }}>
-                      {cancelling.preview.policyRefund.refundAmount > 0 ? (
-                        <>
-                          If cancelled today, your booking&apos;s cancellation policy refunds{" "}
-                          <strong>{formatUsd(cancelling.preview.policyRefund.refundAmount)}</strong>.
-                        </>
-                      ) : (
-                        "If cancelled today, your booking's cancellation policy gives no refund."
-                      )}
-                    </p>
-                  )}
-                </>
+                <p>{cancelling.preview.reason}</p>
               )}
             </div>
             <div className="flex gap-2" style={{ width: "100%" }}>

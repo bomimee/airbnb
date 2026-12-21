@@ -177,6 +177,92 @@ test("quotes, bookings and the calendar price nights by date rule, then season, 
   assert.equal(Number(stored.json.booking.total_amount), 890);
 });
 
+// PLAN P2-9: a fixed season's own weekend price, in every place a night is priced.
+test("a fixed season's weekend price prices its Friday and Saturday nights in quotes, both calendars and holds; an edit may clear it", async () => {
+  const villaId = await env.seedVilla({ price: 100 });
+  assert.equal((await setPricing(villaId, { cleaningFee: 0, taxRate: 0 })).status, 200, "the villa has no weekend price");
+  const friday = nextWeekday(daysFromNow(70), 5);
+  const thursday = addDays(friday, -1);
+  const sunday = addDays(friday, 2);
+  const monday = addDays(friday, 3);
+  const added = await addSeason(villaId, { name: "Peak", startDate: thursday, endDate: sunday, pricePerNight: 150, weekendPricePerNight: 210 });
+  assert.equal(added.status, 201, added.text);
+  assert.equal(added.json.weekend_price, "210.00");
+  assert.equal((await seasonsOf(villaId))[0].weekend_price, "210.00");
+
+  // Wed (before), Thu, Fri, Sat (season weekend price), Sun, Mon (after).
+  const from = addDays(thursday, -1);
+  const to = addDays(monday, 1);
+  const prices = await nightly(villaId, from, to);
+  assert.deepEqual(prices, [100, 150, 210, 210, 150, 100]);
+  const calendar = await env.api(`/api/properties/${villaId}/calendar?from=${from}&to=${to}`);
+  assert.deepEqual(calendar.json.days.map((day) => day.price), prices, "the public calendar shows what is quoted");
+  const hostCalendar = await env.api(`/api/properties/${villaId}/host-calendar?from=${from}&to=${to}`, { token: host.token });
+  assert.equal(hostCalendar.status, 200, hostCalendar.text);
+  assert.deepEqual(hostCalendar.json.days.map((day) => day.price), prices, "the host calendar too");
+  assert.deepEqual(hostCalendar.json.days.map((day) => day.priceSource), ["base", "season", "season", "season", "season", "base"]);
+
+  const booked = await env.api("/api/bookings", { token: guest.token, body: { villaId, checkInDate: thursday, checkOutDate: monday, guests: 2 } });
+  assert.equal(booked.status, 201, booked.text);
+  assert.equal(Number(booked.json.booking.total_amount), 720);
+
+  // Only a fixed season has one.
+  const id = added.json.id;
+  const withRate = await editSeason(villaId, id, { name: "Peak", startDate: thursday, endDate: sunday, adjustRate: 0.5, weekendPricePerNight: 210 });
+  assert.equal(withRate.status, 400);
+  assert.match(withRate.json.error, /weekendPricePerNight/);
+  const under = await addSeason(villaId, { name: "Low", startDate: addDays(monday, 10), endDate: addDays(monday, 12), pricePerNight: 80, weekendPricePerNight: 0.5 });
+  assert.equal(under.status, 400);
+  assert.equal((await seasonsOf(villaId))[0].weekend_price, "210.00", "nothing changed");
+
+  // An edit that leaves it out keeps it: a screen from before P2-9 does not send it.
+  const renamed = await editSeason(villaId, id, { name: "Peak days", startDate: thursday, endDate: sunday, pricePerNight: 150, minNights: 2 });
+  assert.equal(renamed.status, 200, renamed.text);
+  assert.equal(renamed.json.weekend_price, "210.00");
+  assert.deepEqual(await nightly(villaId, from, to), [100, 150, 210, 210, 150, 100]);
+
+  // Cleared (null), the season's price prices every night again; the hold keeps its amount (invariant 5).
+  const cleared = await editSeason(villaId, id, { name: "Peak", startDate: thursday, endDate: sunday, pricePerNight: 150, weekendPricePerNight: null });
+  assert.equal(cleared.status, 200, cleared.text);
+  assert.equal(cleared.json.weekend_price, null);
+  assert.deepEqual(await nightly(villaId, from, to), [100, 150, 150, 150, 150, 100]);
+
+  // Turned into a percentage, the season loses its weekend price with its fixed price.
+  const again = await editSeason(villaId, id, { name: "Peak", startDate: thursday, endDate: sunday, pricePerNight: 150, weekendPricePerNight: 199 });
+  assert.equal(again.json.weekend_price, "199.00");
+  const toRate = await editSeason(villaId, id, { name: "Peak", startDate: thursday, endDate: sunday, adjustRate: 0.5 });
+  assert.equal(toRate.status, 200, toRate.text);
+  assert.deepEqual([toRate.json.price_per_night, toRate.json.weekend_price, toRate.json.adjust_rate], [null, null, "0.5000"]);
+  assert.deepEqual(await nightly(villaId, from, to), [100, 150, 150, 150, 150, 100]);
+  const stored = await env.api(`/api/bookings/${booked.json.booking.id}`, { token: guest.token });
+  assert.equal(Number(stored.json.booking.total_amount), 720);
+});
+
+test("a season's weekend price wins over the villa's on its Fridays and Saturdays, in yearly seasons too", async () => {
+  const villaId = await env.seedVilla({ price: 100 });
+  assert.equal((await setPricing(villaId, { weekendPrice: 130, cleaningFee: 0, taxRate: 0 })).status, 200);
+  const friday = nextWeekday(awayFromFebruary(daysFromNow(80)), 5);
+  const thursday = addDays(friday, -1);
+  const sunday = addDays(friday, 2);
+  // Every year, Friday's and Saturday's month-days: in years to come they may
+  // fall on other weekdays, so only this year's nights are checked.
+  const yearly = await addSeason(villaId, {
+    name: "Every year",
+    yearly: true,
+    startDate: friday,
+    endDate: sunday,
+    pricePerNight: 160,
+    weekendPricePerNight: 240,
+  });
+  assert.equal(yearly.status, 201, yearly.text);
+  assert.equal(yearly.json.weekend_price, "240.00");
+  // Thu (villa base), Fri and Sat (season weekend), Sun (season weekday), Mon (villa base).
+  const prices = await nightly(villaId, thursday, addDays(sunday, 2));
+  assert.deepEqual(prices, [100, 240, 240, 160, 100]);
+  // And a weekend outside it keeps the villa's weekend price.
+  assert.deepEqual(await nightly(villaId, addDays(friday, 7), addDays(friday, 9)), [130, 130]);
+});
+
 test("a yearly season prices its days every year; one for that year wins inside it", async () => {
   const villaId = await env.seedVilla({ price: 100 });
   const start = awayFromFebruary(daysFromNow(80));

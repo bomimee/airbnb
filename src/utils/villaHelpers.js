@@ -16,6 +16,10 @@ export const mergeVillaConfigs = (stored, defaults = {}) => {
   return merged;
 };
 
+// The colour of a villa's placeholder picture (no photo yet): one per villa,
+// by its place in the villa list (VillasProvider's villaIds).
+export const fallbackHueOf = (villaIds, villaId) => 140 + 60 * Math.max(0, villaIds.indexOf(villaId));
+
 export const getVillaImage = (villaConfig, fallbackHue = 140) => {
   if (villaConfig?.image) return villaConfig.image;
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600" viewBox="0 0 800 600">

@@ -17,6 +17,7 @@ import pkg from "pg";
 import { addDays, todayInVillaTz } from "../../lib/dates.js";
 import { PAYMENT_KEY_NAMES } from "../../lib/payments/config.js";
 import { PRICE_ADVISOR_KEY_NAMES } from "../../lib/priceAdvisor/claude.js";
+import { MAIL_KEY_NAMES } from "../../lib/mailer/config.js";
 
 const getFreePort = () =>
   new Promise((resolve, reject) => {
@@ -62,14 +63,14 @@ export const startTestEnv = async () => {
   // own X-Forwarded-For address, so the per-address sign-up limit (P1-8)
   // applies per user, as for real guests.
   process.env.TRUST_PROXY = "loopback";
-  // Payment providers and Claude stay off: tests never call the network (fake
-  // adapters only).
-  for (const key of [...PAYMENT_KEY_NAMES, ...PRICE_ADVISOR_KEY_NAMES]) {
+  // Payment providers, Claude and email stay off: tests never call the network
+  // (fake adapters only).
+  for (const key of [...PAYMENT_KEY_NAMES, ...PRICE_ADVISOR_KEY_NAMES, ...MAIL_KEY_NAMES]) {
     process.env[key] = "";
   }
 
   const db = await import("../../db.js");
-  const { app } = await import("../../server.js");
+  const { app, mailSettled } = await import("../../server.js");
   await db.migrateSchema({ log: () => {} });
 
   const server = app.listen(0, "127.0.0.1");
@@ -105,7 +106,10 @@ export const startTestEnv = async () => {
     addressCounter += 1;
     return `198.18.${Math.floor(addressCounter / 250)}.${(addressCounter % 250) + 1}`;
   };
-  const createUser = async ({ role = "guest", name = "Test User" } = {}) => {
+  // Accounts have confirmed their email address (PLAN P4-7) unless a test asks
+  // for `verified: false`. The sign-up email, when a test set a mailer, has
+  // gone out before this returns.
+  const createUser = async ({ role = "guest", name = "Test User", verified = true } = {}) => {
     const email = `${role}-${randomUUID()}@example.test`;
     const password = "correct-horse-battery";
     const res = await api("/api/auth/register", {
@@ -117,6 +121,8 @@ export const startTestEnv = async () => {
     if (role !== "guest") {
       await pool.query("UPDATE users SET role = $1 WHERE id = $2", [role, user.id]);
     }
+    if (verified) await pool.query("UPDATE users SET email_verified_at = NOW() WHERE id = $1", [user.id]);
+    await mailSettled();
     return { id: Number(user.id), email, password, token: res.json.token, role };
   };
 

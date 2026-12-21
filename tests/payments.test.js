@@ -94,6 +94,8 @@ test("PayPal captures, refunds and webhook events are read defensively", () => {
     orderId: "ORDER1",
     invoiceId: "BK-1-5",
     customId: "12",
+    // No seller_receivable_breakdown: PayPal's fee is not known (P3-7).
+    feeMinor: null,
   });
   assert.equal(captureFromOrder({ id: "ORDER1", status: "COMPLETED" }), null, "a minimal response has no capture");
   assert.equal(captureFromOrder(null), null);
@@ -107,7 +109,7 @@ test("PayPal captures, refunds and webhook events are read defensively", () => {
       amount: { currency_code: "USD", value: "274.00" },
       links: [{ rel: "self", href: "https://api-m.paypal.com/v2/payments/refunds/REF1" }, { rel: "up", href: "https://api-m.paypal.com/v2/payments/captures/CAP1" }],
     }),
-    { id: "REF1", status: "COMPLETED", amountMinor: 27400, currency: "USD", captureId: "CAP1" },
+    { id: "REF1", status: "COMPLETED", amountMinor: 27400, currency: "USD", captureId: "CAP1", feeReturnedMinor: null },
   );
 
   const event = (type, resource) => describePayPalEvent({ id: "WH-1", event_type: type, resource });

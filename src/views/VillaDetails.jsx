@@ -1,9 +1,11 @@
-import React, { useContext, useState, useEffect } from "react";
-import { AppContext } from "../context/AppContextStore";
+import { useState, useEffect } from "react";
+import { useNavigate, useParams } from "react-router";
+import { useAuth, useBookings, useVillas } from "../context/contexts";
+import { bookingCalendarPath } from "../utils/paths";
 import {
+  fallbackHueOf,
   formatUsd,
   taxPercent,
-  getCoverFromPhotos,
   getGalleryFromPhotos,
   getSpaceSectionsFromPhotos,
 } from "../utils/villaHelpers";
@@ -21,25 +23,24 @@ import {
   CalendarCheck,
 } from "lucide-react";
 
-const FALLBACK_HUES = { sunrise: 140, sunset: 200 };
-
 export default function VillaDetails({ onOpenAuth }) {
+  // The villa comes from the address (/villas/:villaId, PLAN P4-1).
+  const { villaId: selectedVillaId } = useParams();
+  const navigate = useNavigate();
+  const { currentUser } = useAuth();
+  const { bookings, searchDates } = useBookings();
   const {
-    selectedVillaId,
-    setCurrentView,
+    villaIds,
     reviews,
     fetchReviews,
     addReview,
     updateReview,
     deleteReview,
-    currentUser,
-    bookings,
     villaConfigs,
     villaProperties,
     propertyPhotos,
     propertySections,
-    searchDates,
-  } = useContext(AppContext);
+  } = useVillas();
 
   // Form State for Review
   const [rating, setRating] = useState(5);
@@ -58,7 +59,7 @@ export default function VillaDetails({ onOpenAuth }) {
     }
   }, [selectedVillaId, fetchReviews]);
 
-  const config = villaConfigs[selectedVillaId] || villaConfigs.sunrise;
+  const config = villaConfigs[selectedVillaId];
   // The price and guest limit bookings use (properties, PLAN P2-1).
   const pricing = villaProperties[selectedVillaId] || null;
   // A discount is shown only if a stay here can get it: long enough for the
@@ -78,7 +79,7 @@ export default function VillaDetails({ onOpenAuth }) {
       </div>
     );
   }
-  const fallbackHue = FALLBACK_HUES[selectedVillaId] || 140;
+  const fallbackHue = fallbackHueOf(villaIds, selectedVillaId);
   const villaName = config.name;
   const photos = propertyPhotos[selectedVillaId] || [];
   const gallery = getGalleryFromPhotos(photos, fallbackHue, config);
@@ -181,7 +182,7 @@ export default function VillaDetails({ onOpenAuth }) {
     >
       {/* Back navigation */}
       <button
-        onClick={() => setCurrentView("home")}
+        onClick={() => navigate("/#our-villas-section")}
         style={{
           display: "flex",
           alignItems: "center",
@@ -343,7 +344,7 @@ export default function VillaDetails({ onOpenAuth }) {
 
           <button
             className="btn btn-primary villa-booking-button"
-            onClick={() => setCurrentView(`booking-${selectedVillaId}`)}
+            onClick={() => navigate(bookingCalendarPath(selectedVillaId, searchDates))}
           >
             Configure Reservation <ArrowRight size={18} />
           </button>

@@ -1,6 +1,7 @@
-import { useCallback, useContext, useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { AlertTriangle, Copy, Link2, RefreshCw, Trash2 } from "lucide-react";
-import { AppContext } from "../context/AppContextStore";
+import { useAuth, useBookings } from "../context/contexts";
+import { API_BASE_URL } from "../api/client";
 
 // Channel calendars (PLAN P1-7): the villa's export link for other channels,
 // the channels' calendars imported here, and direct bookings that clash with
@@ -37,7 +38,8 @@ const conflictText = (c) =>
 // Every villa's clashes, for the top of the dashboard. Reloads when the
 // imported nights change (a sync ran).
 export function ChannelConflictBanner({ villaNames }) {
-  const { apiRequest, importedDates } = useContext(AppContext);
+  const { apiRequest } = useAuth();
+  const { importedDates } = useBookings();
   const [found, setFound] = useState({ conflicts: [], failingCalendars: [] });
 
   useEffect(() => {
@@ -98,7 +100,8 @@ export function ChannelConflictBanner({ villaNames }) {
 }
 
 export default function ChannelCalendars({ villaId, villaName }) {
-  const { apiRequest, apiBaseUrl, reloadBlockedDates } = useContext(AppContext);
+  const { apiRequest } = useAuth();
+  const { reloadBlockedDates } = useBookings();
   const [state, setState] = useState({ villaId: null, info: null, error: null });
   const [reloads, setReloads] = useState(0);
   const [form, setForm] = useState({ name: "", url: "" });
@@ -125,7 +128,7 @@ export default function ChannelCalendars({ villaId, villaName }) {
   // Another villa's answer is never shown for this one.
   const info = state.villaId === villaId ? state.info : null;
   const loadError = state.villaId === villaId ? state.error : null;
-  const exportUrl = info ? `${apiBaseUrl}${info.exportPath}` : "";
+  const exportUrl = info ? `${API_BASE_URL}${info.exportPath}` : "";
 
   const afterChange = useCallback(async () => {
     setReloads((n) => n + 1);

@@ -1,0 +1,194 @@
+// PLAN P4-3: the booking emails' wording, as pure functions (no database).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  DEFAULT_INTROS,
+  EMAIL_KINDS,
+  GUEST_EMAIL_KINDS,
+  dayText,
+  moneyText,
+  policyLinesOf,
+  priceRowsOf,
+  readEmailIntro,
+  refundStateOf,
+  renderBookingEmail,
+} from "../lib/mailer/bookingEmails.js";
+import { createResendMailer } from "../lib/mailer/resend.js";
+
+const booking = {
+  bookingNumber: "BK-ABCDEFGHJKMN",
+  checkInDate: "2027-01-15",
+  checkOutDate: "2027-01-17",
+  nights: 2,
+  guests: 2,
+  totalAmount: 274,
+  priceBreakdown: {
+    currency: "USD",
+    nights: 2,
+    nightly: [
+      { date: "2027-01-15", price: 100 },
+      { date: "2027-01-16", price: 100 },
+    ],
+    nightlyTotal: 200,
+    cleaningFee: 50,
+    taxRate: 0.12,
+    discount: null,
+    serviceTax: 24,
+    totalAmount: 274,
+  },
+  cancellationPolicy: { tiers: [{ daysBefore: 14, refundRate: 1 }, { daysBefore: 7, refundRate: 1, keepFirstNight: true }] },
+  firstNightAmount: 112,
+};
+const links = { booking: "https://stay.example/bookings/BK-ABCDEFGHJKMN", host: "https://stay.example/host" };
+const render = (kind, more = {}) =>
+  renderBookingEmail({ kind, booking, villa: { name: "Sunrise" }, details: {}, sentOn: "2026-12-18", today: "2026-12-18", links, ...more });
+
+test("dates read from the string, money from minor units", () => {
+  assert.equal(dayText("2027-01-15"), "Fri 15 Jan 2027");
+  assert.equal(dayText("2026-12-31"), "Thu 31 Dec 2026");
+  assert.equal(moneyText(27400, "USD"), "$274.00");
+  assert.equal(moneyText(5, "USD"), "$0.05");
+  assert.equal(moneyText(4000000, "IDR"), "4000000 IDR");
+});
+
+test("price lines follow the kept quote: one rate, several rates, a long-stay discount, none kept", () => {
+  assert.deepEqual(priceRowsOf(booking), [
+    ["$100.00 x 2 nights", "$200.00"],
+    ["Cleaning fee", "$50.00"],
+    ["Tax (12%)", "$24.00"],
+    ["Total (USD)", "$274.00"],
+  ]);
+  const week = {
+    ...booking,
+    totalAmount: 1001.99,
+    priceBreakdown: {
+      ...booking.priceBreakdown,
+      nights: 7,
+      nightly: [100, 100, 100, 100, 150, 150, 99.99].map((price, i) => ({ date: `2027-01-${15 + i}`, price })),
+      nightlyTotal: 799.99,
+      discount: { minNights: 7, rate: 0.1, amount: 80 },
+      serviceTax: 86,
+      taxRate: 0.12,
+    },
+  };
+  assert.deepEqual(priceRowsOf(week).slice(0, 2), [
+    ["Stay (7 nights): $100.00 x 4 nights, $150.00 x 2 nights, $99.99 x 1 night", "$799.99"],
+    ["Weekly discount (10%)", "-$80.00"],
+  ]);
+  assert.deepEqual(priceRowsOf({ ...booking, priceBreakdown: null }), [["Total (USD)", "$274.00"]]);
+});
+
+test("the kept policy is dated from today; passed tiers drop out; an unreadable one is left to the booking page", () => {
+  assert.deepEqual(policyLinesOf(booking, "2026-12-18"), [
+    "Full refund if cancelled by Fri 1 Jan 2027",
+    "Full refund except the first night ($112.00) if cancelled by Fri 8 Jan 2027",
+    "No refund after that",
+  ]);
+  assert.deepEqual(policyLinesOf(booking, "2027-01-05"), [
+    "Full refund except the first night ($112.00) if cancelled by Fri 8 Jan 2027",
+    "No refund after that",
+  ]);
+  assert.deepEqual(policyLinesOf(booking, "2027-01-10"), ["No refund if cancelled"]);
+  assert.deepEqual(policyLinesOf({ ...booking, cancellationPolicy: { tiers: [{ daysBefore: 7, refundRate: 0.5 }] } }, "2026-12-18"), [
+    "50% refund if cancelled by Fri 8 Jan 2027",
+    "No refund after that",
+  ]);
+  assert.equal(policyLinesOf({ ...booking, cancellationPolicy: { tiers: "nope" } }, "2026-12-18"), null);
+  const mail = render("booking_confirmed", { booking: { ...booking, cancellationPolicy: { tiers: "nope" } } });
+  assert.ok(mail.text.includes("Your booking page shows the cancellation policy."));
+});
+
+test("every kind renders; guest emails open with the host's paragraph or the default, host emails with none", () => {
+  const details = {
+    payment_receipt: { paymentId: 7, provider: "paypal", amountMinor: 27400, currency: "USD" },
+    host_new_booking: { amountMinor: 27400, currency: "USD" },
+    booking_cancelled: { by: "guest", refundMinor: 27400, currency: "USD", refundHow: "online" },
+    host_booking_cancelled: { by: "guest", refundMinor: 0, currency: "USD", refundHow: "none" },
+    refund_sent: { refundId: 3, kind: "cancellation", amountMinor: 27400, currency: "USD" },
+  };
+  for (const kind of EMAIL_KINDS) {
+    const mail = render(kind, { details: details[kind] ?? {} });
+    assert.ok(mail.subject.length > 0 && mail.text.endsWith("Sentilow") && mail.html.includes("<p>Sentilow</p>"), kind);
+    if (GUEST_EMAIL_KINDS.includes(kind)) {
+      assert.ok(mail.text.startsWith(`Hello,\n\n${DEFAULT_INTROS[kind]}`), kind);
+      assert.ok(render(kind, { details: details[kind] ?? {}, intro: "Custom words" }).text.startsWith("Hello,\n\nCustom words"), kind);
+    } else {
+      assert.ok(!Object.values(DEFAULT_INTROS).some((intro) => mail.text.includes(intro)), kind);
+    }
+  }
+  assert.throws(() => render("newsletter"), /No email/);
+});
+
+test("a cancel's refund is told as it stands: owed nothing, the host's to arrange, sent, at PayPal, refused, no answer yet", () => {
+  const online = { refundMinor: 16200, currency: "USD", refundHow: "online", refundId: 4 };
+  assert.equal(refundStateOf({ ...online, refundMinor: 0 }, null), "none");
+  assert.equal(refundStateOf({ ...online, refundHow: "host" }, null), "host");
+  assert.equal(refundStateOf(online, { status: "succeeded", providerRefundId: true }), "sent");
+  assert.equal(refundStateOf(online, { status: "pending", providerRefundId: true }), "processing");
+  assert.equal(refundStateOf(online, { status: "failed", providerRefundId: false }), "failed");
+  assert.equal(refundStateOf(online, { status: "pending", providerRefundId: false }), "unconfirmed");
+  assert.equal(refundStateOf(online, null), "unconfirmed");
+
+  const cancelled = (details, refund = null) => render("booking_cancelled", { details: { by: "guest", ...details }, refund });
+  const said = (details, refund) => cancelled(details, refund).text;
+  assert.equal(cancelled(online, { status: "succeeded", providerRefundId: true }).refundState, "sent");
+  assert.ok(said(online, { status: "succeeded", providerRefundId: true }).includes("Your refund of $162.00 has been sent to the account you paid with. It may take a few days to show."));
+  assert.ok(said(online, { status: "pending", providerRefundId: true }).includes("Your refund of $162.00 is being processed by PayPal."));
+  assert.ok(said(online, { status: "failed", providerRefundId: false }).includes("Your refund of $162.00 could not be sent automatically. The host will arrange it with you."));
+  assert.ok(said(online, null).includes("Your refund of $162.00 is not confirmed yet. The host will make sure it is sent."));
+  assert.ok(said({ ...online, refundHow: "host" }).includes("Your refund of $162.00 cannot be sent online. The host will arrange it with you."));
+  assert.ok(said({ ...online, refundMinor: 0, refundHow: "none" }).includes("No refund is due for this cancellation."));
+  assert.ok(render("booking_cancelled", { details: { by: "host", refundMinor: 0 } }).text.includes("The host cancelled this booking."));
+  assert.ok(!said(online, null).includes("We will email you"), "no promise the server may not keep");
+
+  const host = (details, refund = null) => render("host_booking_cancelled", { details: { ...online, ...details }, refund }).text;
+  assert.ok(host({}, { status: "succeeded", providerRefundId: true }).includes("Refund: $162.00, sent"));
+  assert.ok(host({}, { status: "failed", providerRefundId: false }).includes("Refund: $162.00, NOT sent (PayPal refused it). See the host dashboard."));
+  assert.ok(host({ refundHow: "host" }).includes("Refund: $162.00, for you to arrange"));
+  assert.ok(host({ refundMinor: 0, refundHow: "none" }).includes("Refund: none"));
+  assert.equal(render("booking_confirmed").refundState, null);
+});
+
+test("a full refund of a payment that confirmed nothing says whether the booking stands", () => {
+  const details = { kind: "unconfirmed_payment", amountMinor: 27400, currency: "USD" };
+  const second = render("refund_sent", { booking: { ...booking, bookingStatus: "confirmed" }, details }).text;
+  assert.ok(second.includes("We received a second payment of $274.00 for booking BK-ABCDEFGHJKMN, which was already paid. Your booking is confirmed and not affected."));
+  for (const status of ["cancelled", "pending"]) {
+    const none = render("refund_sent", { booking: { ...booking, bookingStatus: status }, details }).text;
+    assert.ok(none.includes("Your payment of $274.00 did not confirm booking BK-ABCDEFGHJKMN, so all of it has been refunded"), status);
+  }
+  const cancellation = render("refund_sent", { booking: { ...booking, bookingStatus: "cancelled" }, details: { ...details, kind: "cancellation" } }).text;
+  assert.ok(cancellation.includes("$274.00 for booking BK-ABCDEFGHJKMN has been refunded to the account you paid with."));
+});
+
+test("the HTML escapes what the host and villa wrote; the subject stays one line", () => {
+  const mail = render("pre_arrival", {
+    villa: { name: 'Sun "&" <rise>\r\nBcc: x@y.test' },
+    intro: "<script>alert(1)</script>\nLine two",
+  });
+  assert.equal(mail.subject, 'Your stay at Sun "&" <rise> Bcc: x@y.test starts Fri 15 Jan 2027');
+  assert.ok(!mail.html.includes("<script>") && !mail.html.includes("<rise>"));
+  assert.ok(mail.html.includes("<p>&lt;script&gt;alert(1)&lt;/script&gt;<br>Line two</p>"));
+  assert.ok(mail.html.includes("Sun &quot;&amp;&quot; &lt;rise&gt;"));
+  assert.ok(mail.html.includes(`<a href="${links.booking}">View your booking</a>`));
+});
+
+test("the host's wording is trimmed, 1 to 1000 characters", () => {
+  assert.equal(readEmailIntro("  Hi\r\nthere  "), "Hi\nthere");
+  assert.equal(readEmailIntro("x".repeat(1000)).length, 1000);
+  for (const bad of ["", "   ", "x".repeat(1001), null, undefined, 5, {}]) assert.equal(readEmailIntro(bad), null);
+});
+
+test("Resend gets the outbox row's idempotency key, and none when not given", async () => {
+  const requests = [];
+  const fetchImpl = async (url, init) => {
+    requests.push(init);
+    return new Response(JSON.stringify({ id: "re_1" }), { status: 200 });
+  };
+  const resend = createResendMailer({ apiKey: "test-key", from: "Sentilow <stay@sentilow.test>", fetchImpl });
+  await resend.send({ to: "g@example.test", subject: "s", text: "t", html: "h", idempotencyKey: "sentilow-email-9" });
+  await resend.send({ to: "g@example.test", subject: "s", text: "t", html: "h" });
+  assert.equal(requests[0].headers["Idempotency-Key"], "sentilow-email-9");
+  assert.ok(!("Idempotency-Key" in requests[1].headers));
+  assert.deepEqual(Object.keys(JSON.parse(requests[0].body)), ["from", "to", "subject", "text", "html"]);
+});

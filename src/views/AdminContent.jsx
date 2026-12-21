@@ -1,14 +1,11 @@
-import React, { useContext, useState, useEffect, useRef, useCallback } from "react";
-import { AppContext } from "../context/AppContextStore";
+import { useState, useEffect, useRef } from "react";
+import { useVillas } from "../context/contexts";
 import VillaPricingForm from "../components/VillaPricingForm";
 import CancellationPolicyForm from "../components/CancellationPolicyForm";
 import CompetitorListings from "../components/CompetitorListings";
+import EmailTexts from "../components/EmailTexts";
 import HostPriceCalendar from "../components/HostPriceCalendar";
-import {
-  getCoverFromPhotos,
-  getGalleryFromPhotos,
-  getSpaceSectionsFromPhotos,
-} from "../utils/villaHelpers";
+import { fallbackHueOf } from "../utils/villaHelpers";
 import {
   Save,
   Upload,
@@ -27,8 +24,6 @@ import {
   ArrowDown,
 } from "lucide-react";
 
-const VILLA_IDS = ["sunrise", "sunset"];
-const VILLA_LABELS = { sunrise: "Sunrise Villa", sunset: "Sunset Villa" };
 const SPACE_OPTIONS = [
   { id: "living-room", label: "거실" },
   { id: "entry", label: "현관" },
@@ -46,6 +41,7 @@ const SPACE_OPTIONS = [
 
 export default function AdminContent() {
   const {
+    villaIds,
     villaConfigs,
     villaProperties,
     updateVillaConfig,
@@ -64,8 +60,11 @@ export default function AdminContent() {
     setPropertyCover,
     reorderPropertyPhotos,
     reorderPropertySections,
-  } = useContext(AppContext);
-  const [activeVilla, setActiveVilla] = useState("sunrise");
+  } = useVillas();
+  // The villa being edited: the one picked, else the first (PLAN P4-1).
+  const [pickedVilla, setActiveVilla] = useState("");
+  const activeVilla = villaIds.includes(pickedVilla) ? pickedVilla : villaIds[0] || "";
+  const villaLabel = (id) => villaConfigs[id]?.name || id;
   const [saved, setSaved] = useState(false);
   const [saveError, setSaveError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -78,6 +77,18 @@ export default function AdminContent() {
   const galleryInputRef = useRef(null);
   const spaceInputRefs = useRef({});
 
+  // Before the page waits for the villa below: hooks run on every render.
+  useEffect(() => {
+    if (activeVilla) fetchPropertyPhotos(activeVilla);
+  }, [activeVilla, fetchPropertyPhotos]);
+
+  useEffect(() => {
+    setSelectedGallery(new Set());
+  }, [activeVilla, (propertyPhotos[activeVilla] || []).length]);
+
+  useEffect(() => {
+    setContactDraft(contactEmail);
+  }, [contactEmail]);
 
   const config = villaConfigs[activeVilla];
   if (!config) {
@@ -87,7 +98,7 @@ export default function AdminContent() {
       </div>
     );
   }
-  const fallbackHue = activeVilla === "sunrise" ? 140 : 200;
+  const fallbackHue = fallbackHueOf(villaIds, activeVilla);
   const photos = propertyPhotos[activeVilla] || [];
   const coverPhoto = photos.find((p) => p.is_cover && !p.section_id) || null;
   const galleryPhotos = photos.filter((p) => !p.is_cover && !p.section_id);
@@ -116,18 +127,6 @@ export default function AdminContent() {
       setStatusMessage("");
     }, 4000);
   };
-
-  useEffect(() => {
-    fetchPropertyPhotos(activeVilla);
-  }, [activeVilla, fetchPropertyPhotos]);
-
-  useEffect(() => {
-    setSelectedGallery(new Set());
-  }, [activeVilla, (propertyPhotos[activeVilla] || []).length]);
-
-  useEffect(() => {
-    setContactDraft(contactEmail);
-  }, [contactEmail]);
 
   const handleFieldChange = (field, value) => {
     updateVillaConfig(activeVilla, { [field]: value });
@@ -406,7 +405,7 @@ export default function AdminContent() {
 
       {/* Villa Selector */}
       <div className="flex gap-2" style={{ marginBottom: "28px" }}>
-        {VILLA_IDS.map((id) => (
+        {villaIds.map((id) => (
           <button
             key={id}
             className="btn btn-secondary"
@@ -422,7 +421,7 @@ export default function AdminContent() {
               borderColor: "var(--primary)",
             }}
           >
-            {VILLA_LABELS[id]}
+            {villaLabel(id)}
           </button>
         ))}
       </div>
@@ -431,7 +430,7 @@ export default function AdminContent() {
       <HostPriceCalendar key={activeVilla} villaId={activeVilla} />
 
       {/* Other channels' listings like this villa, against its prices (PLAN P2-6). */}
-      <CompetitorListings villaId={activeVilla} villaName={VILLA_LABELS[activeVilla] || activeVilla} />
+      <CompetitorListings villaId={activeVilla} villaName={villaLabel(activeVilla)} />
 
       <div className="grid grid-cols-2 gap-4" style={{ alignItems: "start" }}>
         {/* Left: Basic Info & Pricing */}
@@ -1313,6 +1312,9 @@ export default function AdminContent() {
           </button>
         </div>
       </div>
+
+      {/* The guest emails' opening paragraphs (PLAN P4-3), for every villa. */}
+      <EmailTexts />
     </div>
   );
 }

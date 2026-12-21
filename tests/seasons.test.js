@@ -11,13 +11,14 @@ import { checkInput, seasonEditSchema, seasonSchema } from "../lib/validation.js
 import { addDays, todayInVillaTz } from "../lib/dates.js";
 
 // Rows as db.js returns them: dates as text, NUMERIC as strings.
-const season = ({ start, end, yearly = false, price = null, rate = null, minNights = null, id = "1" }) => ({
+const season = ({ start, end, yearly = false, price = null, weekendPrice = null, rate = null, minNights = null, id = "1" }) => ({
   id,
   name: "Season",
   start_date: start,
   end_date: end,
   yearly,
   price_per_night: price === null ? null : price.toFixed(2),
+  weekend_price: weekendPrice === null ? null : weekendPrice.toFixed(2),
   adjust_rate: rate === null ? null : rate.toFixed(4),
   min_nights: minNights,
 });
@@ -113,6 +114,29 @@ test("a night's rate: date rule, then season, then weekend price, then base pric
   assert.equal(nightlyRate("2031-07-21", 100, []), 100, "seasons are optional");
 });
 
+// PLAN P2-9: a fixed season may price its Friday and Saturday nights apart.
+test("a fixed season's weekend price prices its Friday and Saturday nights; without one, its price prices every night", () => {
+  const days = { start: "2031-07-10", end: "2031-07-20" };
+  const both = season({ ...days, price: 150, weekendPrice: 210.55 });
+  assert.equal(seasonNightCents(both, 20000, true), 21055);
+  assert.equal(seasonNightCents(both, 20000, false), 15000);
+  assert.equal(seasonNightCents(both, 20000), 15000, "a weekday unless told otherwise");
+  assert.equal(seasonNightCents(season({ ...days, price: 150 }), 20000, true), 15000, "no weekend price: the same every night");
+  const up = season({ ...days, rate: 0.1 });
+  assert.equal(seasonNightCents(up, 20000, true), 22000, "a percentage still adjusts the night's usual rate");
+
+  // 2031-07-10 is a Thursday: Thu, Fri, Sat, Sun nights. The villa's own
+  // weekend price does not matter inside the season, nor whether it has one.
+  const fixed = [both];
+  const week = ["2031-07-10", "2031-07-11", "2031-07-12", "2031-07-13"];
+  assert.deepEqual(week.map((night) => nightlyRate(night, 100, [], null, fixed)), [150, 210.55, 210.55, 150]);
+  assert.deepEqual(week.map((night) => nightlyRate(night, 100, [], 300, fixed)), [150, 210.55, 210.55, 150]);
+  const rules = [{ start_date: "2031-07-11", end_date: "2031-07-11", price_per_night: "90.00" }];
+  assert.equal(nightlyRate("2031-07-11", 100, rules, null, fixed), 90, "a date rule still wins");
+  assert.equal(nightlyRate("2031-07-11", 100, [], null, [up]), 110, "no villa weekend price: +10% of the base price");
+  assert.equal(nightlyRate("2031-07-18", 100, [], 300, [season({ start: "2031-07-18", end: "2031-07-18", yearly: false, price: 150, weekendPrice: 210 })]), 210);
+});
+
 test("a stay through a season is quoted night by night; discounts and tax apply as before", () => {
   const seasons = [season({ start: "2031-07-10", end: "2031-07-11", rate: -0.2 })];
   const rateFor = (night) => nightlyRate(night, 125, [], null, seasons);
@@ -149,11 +173,22 @@ test("a season's fields: a name, dates for one year (from today) or every year, 
   const today = todayInVillaTz();
   const valid = { name: "High", startDate: addDays(today, 10), endDate: addDays(today, 20), pricePerNight: 250 };
   assert.deepEqual(checkInput(seasonSchema, valid), {
-    data: { name: "High", startDate: addDays(today, 10), endDate: addDays(today, 20), yearly: false, pricePerNight: 250, adjustRate: null, minNights: null },
+    data: {
+      name: "High",
+      startDate: addDays(today, 10),
+      endDate: addDays(today, 20),
+      yearly: false,
+      pricePerNight: 250,
+      weekendPricePerNight: undefined,
+      adjustRate: null,
+      minNights: null,
+    },
   });
+  assert.equal(checkInput(seasonSchema, { ...valid, weekendPricePerNight: 320.5 }).data.weekendPricePerNight, 320.5);
+  assert.equal(checkInput(seasonSchema, { ...valid, weekendPricePerNight: null }).data.weekendPricePerNight, null, "cleared");
   assert.deepEqual(
     checkInput(seasonSchema, { name: "  Low ", startDate: "2020-01-10", endDate: "2020-03-31", yearly: true, adjustRate: -0.15, minNights: 1 }).data,
-    { name: "Low", startDate: "2020-01-10", endDate: "2020-03-31", yearly: true, pricePerNight: null, adjustRate: -0.15, minNights: 1 },
+    { name: "Low", startDate: "2020-01-10", endDate: "2020-03-31", yearly: true, pricePerNight: null, weekendPricePerNight: undefined, adjustRate: -0.15, minNights: 1 },
     "a yearly season may have dates in a past year",
   );
   assert.equal(checkInput(seasonSchema, { ...valid, pricePerNight: undefined, adjustRate: 0, minNights: 7 }).error, undefined, "only a minimum stay");
@@ -173,6 +208,13 @@ test("a season's fields: a name, dates for one year (from today) or every year, 
   assert.match(refused({ adjustRate: 0.1 }), /either pricePerNight or adjustRate/);
   assert.match(refused({ pricePerNight: undefined }), /either pricePerNight or adjustRate/);
   assert.match(refused({ pricePerNight: 0.99 }), /^pricePerNight: /);
+  assert.match(refused({ weekendPricePerNight: 0.99 }), /^weekendPricePerNight: /);
+  assert.match(refused({ weekendPricePerNight: "300" }), /^weekendPricePerNight: /);
+  assert.match(
+    refused({ pricePerNight: undefined, adjustRate: 0.1, weekendPricePerNight: 300 }),
+    /weekendPricePerNight: only a fixed price/,
+    "a percentage season has no weekend price of its own",
+  );
   assert.match(refused({ pricePerNight: undefined, adjustRate: -0.51 }), /^adjustRate: /);
   assert.match(refused({ pricePerNight: undefined, adjustRate: 3.01 }), /^adjustRate: /);
   assert.match(refused({ pricePerNight: undefined, adjustRate: 0.12345 }), /^adjustRate: /);
