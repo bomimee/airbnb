@@ -55,6 +55,28 @@ const pool = new Pool({
   connectionTimeoutMillis: 10000,
 });
 
+// The database closes connections on its own: Neon restarting or suspending a
+// compute, maintenance, a network drop. node-postgres then raises 'error' on
+// the connection's client, and on the pool too while the client sits idle
+// there; an 'error' with no listener ended the server process (PLAN #119).
+// Every client gets a listener for its whole life, so one taken from the pool
+// (a transaction, a capture waiting for PayPal) is covered as well: the query
+// it was running or runs next fails, the pool drops the client when it is
+// released, and the next query opens a new connection. One log line per lost
+// connection (a client can raise 'error' twice: the server's message, then the
+// socket closing).
+pool.on("connect", (client) => {
+  let logged = false;
+  client.on("error", (error) => {
+    if (logged) return;
+    logged = true;
+    console.error(`[db] lost a database connection: ${error.message}`);
+  });
+});
+// The client's own listener above logs it; the pool needs one of its own, or
+// pool.emit("error") throws.
+pool.on("error", () => {});
+
 export const closePool = () => pool.end();
 
 // Schema lives in sql/migrations (PLAN P1-2). Booting never changes it:
