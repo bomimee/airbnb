@@ -9,8 +9,10 @@ import cors from "cors";
 import helmet from "helmet";
 import { CORS_ORIGINS, FRONTEND_ORIGIN, PORT } from "./services/config.js";
 import { providers } from "./services/providers.js";
-import { getSchemaStatus, migrateVillaConfigsToNewTables } from "./db.js";
+import { getSchemaStatus, migrateVillaConfigsToNewTables, pingDatabase } from "./db.js";
 import { trustProxyFromEnv } from "./lib/clientAddress.js";
+import { makeHealthCheck } from "./lib/healthCheck.js";
+import { jsonLine, requestLog } from "./lib/requestLog.js";
 import { unhandledErrorAnswer } from "./lib/httpErrors.js";
 import { mailSettings } from "./lib/mailer/config.js";
 import { describeSchemaProblems } from "./lib/migrations.js";
@@ -35,6 +37,15 @@ export { setMailer, setPaymentAdapter, setPhotoStorage, setPriceAdvisor } from "
 export { mailSettled } from "./services/afterAnswering.js";
 
 const app = express();
+// An X-Request-Id on every answer; in production a JSON line per request too
+// (PLAN P6-3). Render asks /api/health every few seconds: only a failing
+// answer is worth a line.
+app.use(
+  requestLog({
+    write: process.env.NODE_ENV === "production" ? (line) => console.log(line) : null,
+    skip: ({ route, status }) => route === "/api/health" && status < 500,
+  }),
+);
 // req.ip is the guest's address behind TRUST_PROXY proxies (P1-8). Throws at
 // import for a setting that would let guests choose their own address.
 // A deployed site (https FRONTEND_ORIGIN) must set it, 0 for no proxy (P5-2).
@@ -69,8 +80,28 @@ app.use(paymentWebhookRoutes);
 // body over the limit is a 413.
 app.use(express.json({ limit: "1mb" }));
 
+// Render's health check (PLAN P6-3): the process answers. It asks every few
+// seconds, so this does not touch the database (that would keep the Neon
+// compute awake for good). A new version reaches this only after startServer
+// has read the database and found every migration applied, so a version
+// without its database never gets traffic.
 app.get("/api/health", (req, res) => {
+  res.set("Cache-Control", "no-store");
   res.json({ status: "ok" });
+});
+// Whether the database answers, for a person or an uptime monitor: asked at
+// most every 5 seconds, 503 after 3 seconds without an answer.
+const databaseAnswers = makeHealthCheck({
+  ping: pingDatabase,
+  onChange: ({ ok, problem }) =>
+    ok
+      ? console.log(jsonLine("info", "health", { database: "answers again" }))
+      : console.error(jsonLine("error", "health", { database: "does not answer", problem })),
+});
+app.get("/api/health/db", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  if (await databaseAnswers()) return res.json({ status: "ok" });
+  res.status(503).json({ status: "unavailable" });
 });
 
 // Each router checks a :villaId in its paths first (services/requests.js
@@ -100,7 +131,18 @@ app.use((err, req, res, _next) => {
   // are the client's mistake, not a server error (P1-5).
   // A server error tells the guest nothing of its cause; the log has it (P5-2).
   const { status, body } = unhandledErrorAnswer(err);
-  if (status >= 500) console.error("Unhandled error:", err);
+  if (status >= 500) {
+    const error = err instanceof Error ? err.stack || err.message : String(err);
+    // Fields that name the failure and carry nothing about the guest: a
+    // database error's code and constraint, PayPal's status, issue and debug
+    // id (lib/payments/paypal.js). Not pg's `detail`, which quotes row values.
+    const known = Object.fromEntries(
+      ["code", "constraint", "status", "issue", "debugId"]
+        .map((key) => [key, err?.[key]])
+        .filter(([, value]) => typeof value === "string" || typeof value === "number"),
+    );
+    console.error(jsonLine("error", "unhandled-error", { requestId: res.locals.requestId, ...known, error }));
+  }
   res.status(status).json(body);
 });
 

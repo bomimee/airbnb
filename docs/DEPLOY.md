@@ -1,0 +1,133 @@
+# 배포와 운영 (Render + Neon)
+
+소유자가 직접 하는 배포 절차다. 결정: 호스팅은 Render, 지역은 싱가포르. DB는 Neon(싱가포르)이다(PLAN D16). 설정 파일은 [render.yaml](../render.yaml)이다.
+
+## 구성
+
+| 서비스 | 무엇 | 요금제 |
+|---|---|---|
+| `sentilow-api` | API 서버(`node server.js`) | Render Web Service, 싱가포르, `0.5c-512mb`(유료) |
+| `sentilow-web` | 사이트(`npm run build`로 만든 파일) | Render Static Site(무료, CDN) |
+| DB | PostgreSQL | Neon, 싱가포르 |
+
+API 서버 설정:
+- **항상 켜져 있어야 한다.** 서버 안에서 15분마다 홀드 만료, 메일 발송, PayPal 결제 재확인이 돈다([lib/jobs.js](../lib/jobs.js)). 무료 요금제는 잠들어서 이 작업이 멈춘다.
+- **서버는 1대만 둔다.** 2대로 늘리면 같은 작업이 두 번 돈다.
+
+`main`에 머지하면 GitHub Actions의 `verify`가 통과한 뒤에만 두 서비스가 새로 배포된다(`autoDeployTrigger: checksPass`). Node 버전은 [.node-version](../.node-version)(24)이 정한다.
+
+## 처음 배포
+
+순서대로 한다.
+
+### 1. DB 준비 (로컬 터미널)
+
+`.env`의 `DATABASE_URL`이 운영 DB(Neon `main` 브랜치)를 가리키는지 확인한 뒤 실행한다. 출시 전까지는 `.env`가 운영 DB를 가리킨다(D1). 출시 뒤에는 아래 "로컬 `.env`와 운영 DB"를 따른다.
+
+1. **백업**: Neon 콘솔 → Branches → `main`에서 새 브랜치를 만든다(예: `backup-2026-12-22`). 지금 상태가 그대로 남는다.
+2. **마이그레이션 조회**: `npm run migrate -- --status`
+3. **마이그레이션 적용**: `npm run migrate`. 서버는 적용 안 된 마이그레이션이 있으면 시작하지 않는다.
+   - 028이 남아 있다면, 적용 전에 Neon SQL Editor에서 대소문자만 다른 중복 이메일이 없는지 본다: `SELECT lower(email), array_agg(id ORDER BY id) FROM users GROUP BY lower(email) HAVING COUNT(*) > 1;` 결과가 있으면 028이 아무것도 바꾸지 않고 멈춘다. 그때 알려 주면 합칠 방법을 정한다.
+
+### 2. Render에 서비스 만들기
+
+1. Render 가입 → GitHub 계정 연결(저장소 `bomimee/airbnb` 접근 허용).
+2. **New → Blueprint** → 저장소 선택 → 브랜치 `main`. `render.yaml`을 읽어 두 서비스를 보여 준다.
+3. 값을 넣으라는 칸이 나온다(아래 표). 아직 모르는 주소는 Render가 줄 기본 주소로 넣는다:
+   - API: `https://sentilow-api.onrender.com`
+   - 사이트: `https://sentilow-web.onrender.com`
+
+   이름이 이미 쓰이고 있으면 Render가 뒤에 글자를 붙인다. 만든 뒤 실제 주소를 확인하고 다르면 고친다.
+4. **Apply**를 누르면 빌드와 배포가 시작된다.
+   - API는 서버가 시작해 `/api/health`가 ok를 돌려줘야 배포가 끝난다. 서버는 시작하기 전에 DB에 접속해 마이그레이션이 모두 적용됐는지 확인한다.
+   - 실패하면 Logs 탭에 이유가 나온다. 흔한 원인은 마이그레이션 미적용과 빠진 환경변수다.
+
+### 3. 환경변수
+
+**API (`sentilow-api`)**
+
+| 이름 | 넣을 값 |
+|---|---|
+| `DATABASE_URL` | Neon `main` 브랜치의 연결 문자열. Neon 콘솔 → Connect에서 pooled(호스트에 `-pooler`) 연결을 고른다. `?sslmode=require` 포함 |
+| `JWT_SECRET` | 비워 둔다. Render가 무작위 값을 만든다 |
+| `FRONTEND_ORIGIN` | 사이트 주소. 예: `https://sentilow-web.onrender.com` |
+| `CORS_ORIGIN` | 사이트 주소들, 쉼표로 구분. 처음에는 `FRONTEND_ORIGIN`과 같다. 도메인을 붙이면 `https://도메인,https://www.도메인` |
+| `TRUST_PROXY` | 처음에는 `1`. 비워 두면 서버가 시작하지 않는다. **배포 뒤 맞는지 확인하기 전에는 다른 채널(Airbnb 등)에 내보내기 달력 주소를 연결하지 않고, PayPal을 `live`로 바꾸지 않는다.** 틀리면 주소별 요청 수 제한이 모든 사람에게 한꺼번에 걸린다: 누군가 시간당 120번 잘못된 달력 요청을 보내면 채널이 달력을 받지 못해 예전 가용일로 중복 예약을 받을 수 있고, 로그인도 모두 막힐 수 있다. 반대로 값이 크면 제한을 우회할 수 있다 |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Google Cloud 콘솔의 OAuth 클라이언트 |
+| `GOOGLE_REDIRECT_URI` | `https://<API 주소>/auth/google/callback`. 같은 주소를 Google Cloud 콘솔 → 사용자 인증 정보 → 승인된 리디렉션 URI에도 추가한다 |
+| `PAYPAL_ENV` | 처음 확인은 `sandbox`, 출시 때 `live` |
+| `PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET` | developer.paypal.com의 앱(sandbox 앱 또는 live 앱) |
+| `PAYPAL_WEBHOOK_ID` | 같은 앱의 Webhooks에 URL `https://<API 주소>/api/webhooks/paypal`로 웹훅을 만들고 그 ID를 넣는다. 이벤트는 11개를 고른다: `PAYMENT.CAPTURE.COMPLETED`, `PAYMENT.CAPTURE.PENDING`, `PAYMENT.CAPTURE.DECLINED`, `PAYMENT.CAPTURE.DENIED`, `PAYMENT.CAPTURE.REFUNDED`, `PAYMENT.CAPTURE.REVERSED`, `PAYMENT.REFUND.PENDING`, `PAYMENT.REFUND.FAILED`, `CUSTOMER.DISPUTE.CREATED`, `CUSTOMER.DISPUTE.UPDATED`, `CUSTOMER.DISPUTE.RESOLVED`(분쟁은 호스트 화면의 "PayPal에서 확인할 일"에 뜬다). `live`에서는 필수다. 없으면 결제가 꺼진다 |
+| `MAIL_PROVIDER` | 미리 `resend`로 들어가 있다 |
+| `RESEND_API_KEY` | Resend의 API 키 |
+| `MAIL_FROM` | 예: `Sentilow <bookings@도메인>`. Resend에서 확인을 마친 도메인이어야 한다 |
+| `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` | Cloudinary 콘솔 → Settings → API Keys |
+| `CLOUDINARY_FOLDER` | 미리 `sentilow`로 들어가 있다. `move-photos`를 실행할 때 `.env`에 쓴 값과 같아야 한다. 다르면 옮긴 사진을 지우지 못한다 |
+| `ANTHROPIC_API_KEY` | 선택. 비워 두면 가격 비교 요약 버튼이 꺼진다 |
+| `NODE_ENV` | 미리 `production`으로 들어가 있다. 요청 로그를 켠다 |
+
+`PORT`는 넣지 않는다. Render가 정한다.
+
+**사이트 (`sentilow-web`)**
+
+| 이름 | 넣을 값 |
+|---|---|
+| `VITE_API_BASE_URL` | API 주소. 예: `https://sentilow-api.onrender.com`. 빌드할 때 사이트에 들어가므로, 바꾸면 사이트를 다시 배포해야 한다(Render가 저장할 때 묻는다) |
+
+환경변수를 바꾸면 Render가 그 서비스를 다시 시작하거나 다시 배포한다.
+
+### 4. 배포 뒤 확인
+
+1. `https://<API 주소>/api/health`와 `https://<API 주소>/api/health/db` → 둘 다 `{"status":"ok"}`
+2. 사이트를 열고 빌라 페이지에서 새로고침한다. 404가 아니어야 한다.
+3. 호스트 계정으로 로그인한다. 계정이 없으면 로컬 터미널에서 `npm run create-host`로 만든다.
+4. `PAYPAL_ENV=sandbox` 상태에서 sandbox 계정으로 예약 → 결제 → 취소(환불)를 한 번 해 본다. 확정 메일이 오는지 본다.
+5. `TRUST_PROXY`가 맞는지 확인한다(P6-3에서 호스트 화면에 확인 기능을 추가한다).
+6. 출시 직전: 백업 브랜치를 만들고 출시 전 초기화로 테스트 예약·결제·게스트 계정을 지운다(P6-3에서 스크립트를 추가한다). sandbox로 만든 예약이 남아 있으면 달력의 밤을 막고 내보내기 달력에도 나간다. 그다음 PayPal을 `live` 키와 웹훅 ID로 바꾼다.
+
+## 이후 배포
+
+1. 변경은 PR로 올라오고, CI(`verify`)가 통과해야 머지할 수 있다(`main` 보호).
+2. 머지하면 CI가 `main`에서 다시 돈 뒤 Render가 자동으로 배포한다.
+3. **마이그레이션이 들어 있는 PR**은 머지하기 전에 로컬에서 운영 DB에 `npm run migrate`로 먼저 적용한다(아래 "로컬 `.env`와 운영 DB").
+   - 마이그레이션은 이전 버전 코드와도 함께 돌 수 있게 추가형으로만 쓴다.
+   - 머지를 먼저 하면 새 버전이 시작을 거부한다. 이전 버전이 계속 서비스하므로 사이트는 멈추지 않는다. 적용한 뒤 Render에서 **Manual Deploy → Deploy latest commit**을 누른다.
+
+## 로컬 `.env`와 운영 DB
+
+- 출시 전에는 `.env`가 운영 DB를 가리킨다(D1). **출시 뒤에는 `.env`를 Neon의 dev 브랜치 연결 문자열로 바꾼다.**
+- 운영 DB에 하는 명령(마이그레이션, `create-host`, `move-photos`, 출시 전 초기화)은 그 터미널에만 운영 연결 문자열을 넣고 실행한다. 이 값은 `.env`보다 우선하고, 터미널을 닫으면 사라진다:
+  ```powershell
+  $env:DATABASE_URL = "<운영 연결 문자열>"
+  npm run migrate -- --status
+  ```
+- **운영 DB로 로컬 서버(`npm run server`)를 띄우지 않는다.** Render의 서버와 함께 정기 작업과 환불 재전송이 두 번 돈다. 그리고 `.env`의 sandbox PayPal 키로 실제 환불을 보내 실패로 기록될 수 있다.
+
+## 되돌리기
+
+- **코드**: Render → 서비스 → Events에서 이전 배포를 골라 **Rollback**한다. 롤백 뒤 자동 배포가 꺼졌는지 Settings에서 확인하고, 고친 코드가 머지되면 다시 켠다.
+- **DB**: 마이그레이션은 되돌리지 않는다(전진 전용). 데이터가 잘못되었으면 Neon의 복원을 쓴다(아래).
+
+## 백업과 복구 (Neon)
+
+- **자동**: Neon은 정해진 기간 동안 모든 변경 기록을 보관한다. 보관 기간은 요금제마다 다르므로 콘솔 → Settings에서 확인한다. 그 기간 안의 아무 시점으로 되돌릴 수 있다.
+- **위험한 작업 전**: 운영 DB를 바꾸는 작업(마이그레이션, `move-photos -- --apply`, 출시 전 초기화) 전에는 `main`에서 백업 브랜치를 만든다. 브랜치를 만드는 데는 몇 초면 된다.
+- **복구 방법**: 두 가지가 있다.
+  - Neon 콘솔 → Branches → `main` → **Restore**로 특정 시점이나 백업 브랜치의 상태로 되돌린다.
+  - 데이터 일부만 필요하면 그 시점으로 새 브랜치를 만들어 조회한 뒤 필요한 행만 옮긴다.
+- **복구 뒤 확인**: 마이그레이션 상태를 다시 본다(`npm run migrate -- --status`). 복원한 시점이 마이그레이션 전이면 다시 적용해야 서버가 시작한다.
+
+## 로그와 문제 찾기
+
+- **보는 곳**: Render → `sentilow-api` → Logs.
+- **요청 로그**: 요청마다 JSON 한 줄이 남는다.
+  - 예: `{"time":…,"level":"info","event":"request","requestId":…,"method":"GET","route":"/api/bookings/:id","status":200,"ms":12}`
+  - 주소에 들어 있는 값(토큰 등)이나 게스트 정보는 남기지 않는다.
+  - 성공한 `/api/health` 요청은 남기지 않는다.
+- **오류 찾기**:
+  - 서버 오류는 `"event":"unhandled-error"` 줄로 남는다. 같은 `requestId`로 검색하면 그 요청의 요청 줄(어느 경로, 몇 ms)이 나온다.
+  - 각 경로가 스스로 잡은 오류는 예전처럼 `Failed to ...` 줄로 id 없이 남는다. 이 줄에는 DB 오류의 상세(행 값)가 들어갈 수 있으니 로그에는 개인정보가 있다고 보고 다룬다.
+- **DB 연결**:
+  - DB 연결이 끊기면 `[db] lost a database connection` 줄이 남는다. 서버는 계속 돌고 다음 요청에서 새로 연결한다.
+  - DB가 응답하지 않으면 `/api/health/db`가 503을 주고 `"event":"health"` 줄이 남는다(이 주소를 누가 열었을 때). Render의 확인(`/api/health`)은 DB를 보지 않으므로 DB 때문에 서버를 다시 시작하지 않는다. 다시 시작해도 DB가 돌아오지는 않는다.
+  - `/api/health/db`를 외부 감시 서비스로 자주 부르면 Neon이 잠들지 않는다. 감시를 붙인다면 간격을 길게(예: 15분) 둔다.

@@ -50,11 +50,12 @@ GitHub Actions([.github/workflows/ci.yml](.github/workflows/ci.yml))가 pull req
 | `JWT_SECRET` | 로그인 토큰 서명 |
 | `FRONTEND_ORIGIN`, `CORS_ORIGIN`, `VITE_API_BASE_URL` | 사이트 주소와 API 주소 |
 | `TRUST_PROXY` | 프록시·CDN 뒤에서 게스트 주소를 읽는 방법(https 배포에서 필수) |
-| `PAYPAL_ENV`, `PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET`, `PAYPAL_WEBHOOK_ID`, `VITE_PAYPAL_CLIENT_ID` | 결제 |
+| `PAYPAL_ENV`, `PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET`, `PAYPAL_WEBHOOK_ID` | 결제(사이트의 PayPal client id는 서버가 준다) |
 | `MAIL_PROVIDER`, `RESEND_API_KEY`, `MAIL_FROM` | 메일 |
 | `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET`, `CLOUDINARY_FOLDER` | 사진 저장소 |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI` | Google 로그인 |
 | `ANTHROPIC_API_KEY` | 가격 비교 요약(선택) |
+| `NODE_ENV` | 운영에서 `production`: 요청마다 JSON 로그 한 줄 |
 
 설정이 빠진 기능은 꺼진 채로 동작한다(예: 결제 키가 없으면 결제 대신 안내가 나오고, 사진 저장소가 없으면 업로드를 받지 않는다).
 
@@ -67,7 +68,8 @@ npm run migrate -- --status   # 적용 안 된 마이그레이션 조회(바꾸�
 npm run migrate               # 마이그레이션 적용. 새 코드를 배포하기 전에 한다
 npm run create-host -- --email ... --name "..."   # 호스트 계정 만들기
 npm run move-photos           # DB에 남은 사진을 Cloudinary로 옮길 수 있는지 세기(-- --apply로 옮김)
-npm run server                # API 서버 실행
 ```
 
-서버는 적용 안 된 마이그레이션이 있으면 부팅하지 않는다. 마이그레이션은 전진 전용이다. 적용된 파일은 고치지 않고 다음 번호의 새 파일로만 바꾼다. 배포 순서와 남은 준비는 [docs/PLAN.md](docs/PLAN.md)의 P6-3에 있다.
+운영 서버는 Render가 돌린다([docs/DEPLOY.md](docs/DEPLOY.md)). 운영 DB를 가리키는 `.env`로 로컬 서버(`npm run server`)를 띄우지 않는다. 정기 작업과 환불 재전송이 Render의 서버와 두 번 돌고, `.env`의 sandbox PayPal 키로 실제 환불을 보내 실패로 남을 수 있다.
+
+서버는 적용 안 된 마이그레이션이 있으면 부팅하지 않는다. 마이그레이션은 전진 전용이다. 적용된 파일은 고치지 않고 다음 번호의 새 파일로만 바꾼다. Render에 배포하는 절차, 환경변수에 넣을 값, 되돌리기와 백업은 [docs/DEPLOY.md](docs/DEPLOY.md)에 있다.

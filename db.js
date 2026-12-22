@@ -79,6 +79,11 @@ pool.on("error", () => {});
 
 export const closePool = () => pool.end();
 
+// Resolves once the database answers a query (GET /api/health, PLAN P6-3).
+export const pingDatabase = async () => {
+  await pool.query("SELECT 1");
+};
+
 // Schema lives in sql/migrations (PLAN P1-2). Booting never changes it:
 // server.js only checks the status; `npm run migrate` applies.
 export const migrateSchema = (options) => runMigrations(pool, options);

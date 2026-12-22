@@ -8,10 +8,14 @@ before(async () => {
 });
 after(() => env?.stop());
 
-test("health endpoint responds", async () => {
-  const res = await env.api("/api/health");
-  assert.equal(res.status, 200);
-  assert.equal(res.json.status, "ok");
+test("health endpoints: the process (Render's check) and the database, never from a cache, with a request id (PLAN P6-3)", async () => {
+  for (const path of ["/api/health", "/api/health/db"]) {
+    const res = await env.api(path);
+    assert.equal(res.status, 200, path);
+    assert.equal(res.json.status, "ok", path);
+    assert.equal(res.headers.get("cache-control"), "no-store", path);
+    assert.match(res.headers.get("x-request-id"), /^[0-9a-f-]{36}$/, path);
+  }
 });
 
 test("register → login → me round trip", async () => {
