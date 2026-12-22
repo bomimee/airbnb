@@ -248,6 +248,8 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
 
 122. (C) 서버에 SIGTERM 처리가 없다. Render는 배포할 때마다 새 버전이 뜬 뒤 이전 서버에 SIGTERM을 보내는데, Node가 바로 끝나 처리 중인 요청(PayPal 응답을 기다리는 캡처, 보내는 중인 환불)이 끊긴다. 돈은 맞다(결과는 pending이거나 웹훅으로 오고, 다시 보내기는 멱등). 하지만 결제한 게스트가 오류 화면을 본다. `main` 머지마다 자동 배포하므로 자주 생긴다. 보강: SIGTERM에 새 요청을 받지 않고(`server.close`), 정기 작업·채널 동기화 타이머를 멈추고, 진행 중인 요청과 작업이 끝나기를(Render의 종료 대기 30초 안에서) 기다린 뒤 풀을 닫는다 → P6-3(출시 전) (1/4 보안 리뷰)
 123. (C) 사이트(정적)에 CSP가 없다. 로그인 토큰이 `localStorage`에 있어 스크립트 주입이 생기면 토큰을 읽힌다. CSP는 PayPal(`paypal.com` 스크립트·iframe), API 주소, Cloudinary(이미지·업로드)를 허용해야 하고 결제 흐름으로 확인해야 한다 → P6-4 이후(출시 뒤 가능) (1/4 보안 리뷰)
+124. (C) 출시 전 초기화 스크립트(`npm run reset-for-launch`)가 출시 뒤에도 저장소에 남는다. 운영 DB를 가리킨 터미널에서 `--apply`를 하면 실제 예약·결제·환불 기록과 게스트 계정이 지워진다. 호스트와 예약 수를 입력해야 하지만 실수를 막는 장치는 그것뿐이다 → 출시 뒤 스크립트·`lib/launchReset.js`·테스트·guard 규칙·package.json 항목을 지운다 (3/4 리뷰)
+125. (D) guard는 따옴표로 감싼 npm 스크립트 이름(`npm run "migrate"` 등)을 막지 못한다. migrate·create-host·move-photos 규칙에 남아 있다(reset-for-launch는 3/4에서 막음). guard는 보안 경계가 아니라 실수 방지다 → P6 정리 때 (3/4 리뷰)
 
 참고: `test` 브랜치에 `createApp({ env, db })` 주입 구조, 인증 복구, 마이그레이션 시도가 남아 있다. main과 갈라져 있어 병합 대상은 아니고, 설계 참고용으로만 본다.
 
@@ -1078,7 +1080,15 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
   - 진행(2026-12-22): 호스팅 결정 D16(Render·싱가포르). 코드 쪽은 네 번에 나눠 커밋한다. 배포 자체(Render 가입, 환경변수, 마이그레이션, 초기화 실행)는 소유자가 한다.
     - 1/4 배포 설정·상태 확인·로그: [render.yaml](../render.yaml)(API 싱가포르 `0.5c-512mb` 1대, `autoDeployTrigger: checksPass`, `healthCheckPath: /api/health`, `npm ci --omit=dev`; 사이트 정적·rewrite·캐시와 보안 헤더), [.node-version](../.node-version)(24, CI도 이 파일을 읽는다), `/api/health`는 프로세스만(Render용, Neon이 잠들 수 있게), `/api/health/db`가 DB 응답까지 확인([lib/healthCheck.js](../lib/healthCheck.js): 5초마다 한 번만 묻고, 3초 안에 답이 없으면 503), 요청마다 `X-Request-Id`와 운영(`NODE_ENV=production`)에서 요청 로그 JSON 한 줄([lib/requestLog.js](../lib/requestLog.js): 경로 대신 라우트 패턴, 게스트 정보 없음), 서버 오류 로그도 JSON(같은 요청 id), [docs/DEPLOY.md](DEPLOY.md)(처음 배포, 환경변수 표, 이후 배포와 마이그레이션 순서, 되돌리기, Neon 백업·복구, 로그 보는 법). #85 해결.
     - 2/4 `TRUST_PROXY` 확인: Render는 앞단 프록시 수를 문서에 밝히지 않는다. 호스트 대시보드의 "방문자 주소 설정 확인"([src/components/ProxyCheck.jsx](../src/components/ProxyCheck.jsx))이 화면을 열 때마다 `GET /api/host/request-address`(호스트·관리자만, 자기 요청만: `req.ip`, `X-Forwarded-For` 목록, 연결 주소, 설정값)를 두 번 부른다. 한 번은 평소대로, 한 번은 가짜 `X-Forwarded-For: 198.51.100.7`(TEST-NET-2)로. [src/utils/proxyCheck.js](../src/utils/proxyCheck.js)가 맞음·작음(프록시 주소를 봄)·큼(적힌 주소를 믿음)·3개 초과를 가리고 맞는 값(목록 길이)을 알려 준다. 틀리면 펼쳐진 경고, 맞으면 접힌 한 줄. 테스트는 실제 Express로 프록시 1~3개 × 설정 5가지를 흉내 내 판정이 Express의 계산과 같음을 확인한다. `apiFetch`에 `headers` 옵션. 화면 확인: 로컬(프록시 없음)은 접힌 회색 줄, `TRUST_PROXY=loopback`은 펼쳐진 경고와 권장값 0, 콘솔 오류 없음.
-    - 3/4 출시 전 초기화 스크립트(D1).
+    - 3/4 출시 전 초기화(D1): [lib/launchReset.js](../lib/launchReset.js)가 지우는 테이블 14개(외래키 순서)와 남기는 테이블 14개를 적어 두고, 게스트 계정만 지운다(호스트·관리자는 남김). 한 트랜잭션. 사진 행은 건드리지 않아 Cloudinary도 그대로다. `npm run reset-for-launch`([scripts/reset-for-launch.mjs](../scripts/reset-for-launch.mjs))는 기본이 미리보기(테이블별 행 수, 남는 계정), `-- --apply`는 터미널에서 DB 호스트를 입력해야 지운다. guard가 `allow-remote-db`가 있어도 에이전트의 실행을 막는다. 테스트: 모든 테이블이 두 목록 중 하나에 있다(새 테이블이 생기면 실패), 지우고 남기는 것, 남은 호스트 로그인·지운 게스트 토큰 거부, 도중 실패 시 그대로, 스크립트를 임시 DB로(미리보기, 터미널 아닌 `--apply` 거부, 모르는 옵션). 절차는 [docs/DEPLOY.md](DEPLOY.md) "출시 전 초기화".
+      - booking-reviewer(꼭 고칠 것 없음, 중요 6건 반영). 대상 DB는 마이그레이션보다 오래돼 테스트 DB와 다를 수 있어, 초기화가 그 DB를 직접 확인한다.
+        - 시작할 때 모든 대상 테이블을 `EXCLUSIVE`로 잠근다. API가 아직 쓰고 있으면 지우지 않고 실패한다.
+        - 목록에 없는 테이블이 있으면 거부한다. 남길 테이블의 행 수가 하나라도 바뀌면 되돌린다(예전 `ON DELETE CASCADE` 등).
+        - 스크립트는 `DATABASE_URL`을 어디서 읽었는지(셸/.env), DB 이름, 빌라 id를 보여 준다. 남는 호스트 계정이 게스트 정보를 본다고 경고한다.
+        - `--apply`는 DB 호스트와 지울 예약 수를 입력받는다. 미리보기 뒤 예약·게스트 수가 바뀌었으면 되돌린다. 미리보기는 읽기 전용 트랜잭션이다.
+        - 테스트가 지우는 14개 테이블 모두에 행을 넣고(호스트 본인 예약·토큰 포함), 외래키 순서를 카탈로그로 확인한다. 낯선 테이블, 예전 연쇄 삭제, 쓰는 중인 연결의 세 경우도 확인한다.
+        - DEPLOY: 남는 계정은 모두 소유자 것이어야 하고 아니면 게스트로 바꾼다. 채널 달력·내보내기 주소를 확인한다. PowerShell에서 실행한다.
+        - 남은 것은 #124·#125.
     - 4/4 bcrypt 6(#64, Linux에서 설치와 기존 해시 로그인 확인).
     - 1/4 보안 리뷰(심각 없음): health check가 DB를 물으면 Neon이 잠들지 못함 → Render용은 DB 없이, DB는 `/api/health/db`. `TRUST_PROXY` 확인 전에는 채널 달력 연결과 live 전환을 하지 않는다고 문서에 명시. 출시 뒤 `.env`는 dev 브랜치, 운영 DB 명령은 터미널 변수로, 운영 DB로 로컬 서버 금지(README에서 `npm run server` 줄 제거). 분쟁 웹훅 이벤트 3개. 오류 줄에 `code`·`constraint`·`status`·`issue`·`debugId`. health check 상태를 `onChange` 전에 정리, 단조 시계. 남은 것은 #122·#123.
     - Sentry: 계정이 필요해 보류한다(소유자 결정). 그동안 오류는 Render 로그의 `unhandled-error` 줄과 `/api/health/db`로 본다.
@@ -1154,3 +1164,4 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
 - 2026-12-22 · #119 · DB 연결이 끊겨도 서버가 죽지 않는다. db.js 풀의 모든 클라이언트에 `error` 리스너(끊긴 연결마다 로그 한 줄), 풀에 빈 리스너. 쉬는 연결·쿼리 사이·쿼리 중 세 경우를 `pg_terminate_backend`로 테스트(고치기 전 셋 다 실패). 테스트 헬퍼의 풀에도 빈 리스너. booking-reviewer: 꼭 고칠 것 없음, 테스트 경쟁 조건 1건·결정적 대기 반영. 새 항목 #120(keepAlive, FATAL 뒤 ROLLBACK)·#121(발송 기록 실패) · passed 583 · failed 0 · todo 0 · 소유자 할 일 없음
 - 2026-12-22 · P6-3 1/4 · Render 배포 설정. D16(Render·싱가포르, Neon 싱가포르). `render.yaml`(API 1대 `0.5c-512mb`, CI 통과 뒤 자동 배포, 사이트 정적·SPA rewrite #85 해결), `.node-version` 24(CI도 사용), `/api/health`(프로세스, Render용)·`/api/health/db`(DB, 5초 캐시·3초 제한), `X-Request-Id`와 운영 요청 로그 JSON(라우트 패턴만), 서버 오류 JSON 줄, `docs/DEPLOY.md`, README 정리. 보안 리뷰: 심각 없음, 중요 5건 반영(Neon이 잠들 수 있게 health를 둘로, `TRUST_PROXY` 확인 전 채널·live 금지, 출시 뒤 `.env`는 dev, 분쟁 이벤트, 오류 필드). 새 항목 #122(SIGTERM)·#123(사이트 CSP) · passed 592 · failed 0 · todo 0 · 소유자: Render 가입·Blueprint·환경변수(DEPLOY.md), 🔶 Sentry 보류
 - 2026-12-22 · P6-3 2/4 · `TRUST_PROXY` 확인. 호스트 대시보드가 `GET /api/host/request-address`(호스트만, 자기 요청만)를 평소대로 한 번, 가짜 `X-Forwarded-For`로 한 번 불러 설정이 맞는지·작은지·큰지와 맞는 값을 보여 준다. 판정은 실제 Express로 프록시 1~3개 × 설정 5가지를 흉내 내 확인. 화면 확인(로컬 정상, loopback 경고). passed 595 · failed 0 · todo 0 · 소유자: 배포 뒤 대시보드에서 확인(DEPLOY.md 5번)
+- 2026-12-22 · P6-3 3/4 · 출시 전 초기화(D1). `lib/launchReset.js`(지우는 14개·남기는 14개 테이블, 게스트 계정만 삭제, 한 트랜잭션), `npm run reset-for-launch`(기본 미리보기, `--apply`는 터미널에서 DB 호스트와 예약 수 입력). 초기화가 대상 DB를 직접 확인한다: 테이블 잠금, 낯선 테이블 거부, 남길 행 수가 바뀌면 되돌림. guard가 에이전트의 실행을 막는다. DEPLOY.md "출시 전 초기화". booking-reviewer: 꼭 고칠 것 없음, 중요 6건 반영. 새 항목 #124(출시 뒤 스크립트 제거)·#125 · passed 602 · failed 0 · todo 0 · 소유자: 출시 직전 백업 뒤 실행(DEPLOY.md), 남는 계정이 모두 본인 것인지 확인

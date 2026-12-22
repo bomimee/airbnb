@@ -12,6 +12,7 @@
     "migrate": "node scripts/migrate.mjs",
     "create-host": "node scripts/create-host.mjs",
     "move-photos": "node scripts/move-photos-to-storage.mjs",
+    "reset-for-launch": "node scripts/reset-for-launch.mjs",
     "test": "node scripts/harness/run-tests.mjs",
     "verify": "node scripts/harness/verify.mjs",
     "dev:local": "node scripts/harness/dev-local.mjs",

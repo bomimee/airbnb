@@ -68,6 +68,7 @@ npm run migrate -- --status   # 적용 안 된 마이그레이션 조회(바꾸�
 npm run migrate               # 마이그레이션 적용. 새 코드를 배포하기 전에 한다
 npm run create-host -- --email ... --name "..."   # 호스트 계정 만들기
 npm run move-photos           # DB에 남은 사진을 Cloudinary로 옮길 수 있는지 세기(-- --apply로 옮김)
+npm run reset-for-launch      # 출시 직전 한 번: 지울 테스트 데이터 세기(-- --apply로 지움, docs/DEPLOY.md)
 ```
 
 운영 서버는 Render가 돌린다([docs/DEPLOY.md](docs/DEPLOY.md)). 운영 DB를 가리키는 `.env`로 로컬 서버(`npm run server`)를 띄우지 않는다. 정기 작업과 환불 재전송이 Render의 서버와 두 번 돌고, `.env`의 sandbox PayPal 키로 실제 환불을 보내 실패로 남을 수 있다.
