@@ -6,8 +6,26 @@ import {
   blockRequestSchema,
   calendarQuerySchema,
   checkInput,
+  propertyRoomsOf,
   villaParamSchema,
 } from "../lib/validation.js";
+
+test("the room counts and pool type copied to properties: only values that fit its columns (#63)", () => {
+  assert.deepEqual(propertyRoomsOf({ bedrooms: "4", baths: 3.5, poolType: "Private infinity pool" }), {
+    bedrooms: 4,
+    baths: 3.5,
+    poolType: "Private infinity pool",
+  });
+  assert.deepEqual(propertyRoomsOf({ bedrooms: " 2 ", baths: "2.25", poolType: "" }), { bedrooms: 2, baths: 2.3, poolType: "" });
+  assert.deepEqual(propertyRoomsOf({ bedrooms: "4 + den", baths: 100, poolType: "x".repeat(101) }), {
+    bedrooms: null,
+    baths: null,
+    poolType: null,
+  });
+  assert.deepEqual(propertyRoomsOf({ bedrooms: 0, baths: -1 }), { bedrooms: null, baths: null, poolType: null });
+  assert.deepEqual(propertyRoomsOf({ bedrooms: 2.5 }), { bedrooms: null, baths: null, poolType: null });
+  assert.deepEqual(propertyRoomsOf(null), { bedrooms: null, baths: null, poolType: null });
+});
 
 test("villa ids are short slugs: NUL bytes, paths, spaces and long ids are refused", () => {
   for (const ok of ["sunrise", "villa-1a2b3c4d", "Villa_2", "a".repeat(50)]) {

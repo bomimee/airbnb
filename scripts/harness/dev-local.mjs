@@ -13,6 +13,9 @@
 // call; `npm run dev:local -- --claude` keeps it.
 // Emails are printed to this console, never sent (P4-2): the booking lookup's
 // link shows up here.
+// Photo uploads are off (P5-4): Cloudinary keys in .env are blanked.
+// `npm run dev:local -- --cloudinary` keeps them and uploads to the folder
+// "<CLOUDINARY_FOLDER>-dev", apart from the site's photos.
 import { existsSync } from "node:fs";
 import path from "node:path";
 import dotenv from "dotenv";
@@ -22,6 +25,7 @@ import pkg from "pg";
 import { devLocalPaymentEnv } from "../../lib/payments/config.js";
 import { devLocalAdvisorEnv } from "../../lib/priceAdvisor/claude.js";
 import { devLocalMailEnv } from "../../lib/mailer/config.js";
+import { devLocalPhotoStorageEnv } from "../../lib/photoStorage/config.js";
 
 const PG_PORT = Number(process.env.DEV_PG_PORT || 54329);
 
@@ -35,11 +39,13 @@ try {
   const payment = devLocalPaymentEnv(process.env, { paypalSandbox: process.argv.includes("--paypal-sandbox") });
   const advisor = devLocalAdvisorEnv(process.env, { claude: process.argv.includes("--claude") });
   const mail = devLocalMailEnv();
+  const photos = devLocalPhotoStorageEnv(process.env, { cloudinary: process.argv.includes("--cloudinary") });
   // Blank, not deleted: db.js and server.js call dotenv.config() again.
-  Object.assign(process.env, payment.overrides, advisor.overrides, mail.overrides);
+  Object.assign(process.env, payment.overrides, advisor.overrides, mail.overrides, photos.overrides);
   console.log(`[dev-local] ${payment.notice}`);
   console.log(`[dev-local] ${advisor.notice}`);
   console.log(`[dev-local] ${mail.notice}`);
+  console.log(`[dev-local] ${photos.notice}`);
 } catch (error) {
   console.error(`[dev-local] ${error.message}`);
   process.exit(1);

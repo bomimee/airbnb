@@ -11,7 +11,14 @@ import {
   nextHoldTerms,
   REHOLD_WINDOW_MINUTES,
 } from "./lib/holds.js";
-import { checkInput, villaCapacitySchema, villaPriceSchema } from "./lib/validation.js";
+import {
+  VILLA_CONFIG_PHOTO_KEYS,
+  VILLA_CONTENT_KEYS,
+  checkInput,
+  propertyRoomsOf,
+  villaCapacitySchema,
+  villaPriceSchema,
+} from "./lib/validation.js";
 import { PAYPAL_ACTOR, STATUS_REASONS, SYSTEM_ACTOR } from "./lib/bookingStatus.js";
 import { newBookingNumber } from "./lib/bookingNumber.js";
 
@@ -57,17 +64,7 @@ export const getSchemaStatus = () => getMigrationStatus(pool);
 
 export const getAllVillaConfigs = async () => {
   const result = await pool.query("SELECT villa_id, config FROM villa_configs");
-  const configs = {};
-  for (const row of result.rows) {
-    const configSize = JSON.stringify(row.config).length;
-    console.log(
-      `[DB getAll] villaId=${row.villa_id} ` +
-      `configSize=${(configSize / 1024 / 1024).toFixed(2)}MB ` +
-      `hasImage=${!!row.config.image} galleryCount=${(row.config.gallery || []).length}`
-    );
-    configs[row.villa_id] = row.config;
-  }
-  return configs;
+  return Object.fromEntries(result.rows.map((row) => [row.villa_id, row.config]));
 };
 
 // PLAN P2-1: a villa's price and guest limit live in properties, which is what
@@ -83,6 +80,13 @@ const CONFIG_FIELDS_IN_PROPERTIES = [
   { key: "capacity", column: "capacity", schema: villaCapacitySchema },
 ];
 
+// What a save keeps of the stored config besides the content it sends (PLAN
+// P5-4): the old photo fields (photos live in property_photos; the page no
+// longer sees or sends these) and fields earlier screens wrote that the page
+// no longer shows.
+const keptOnSave = (stored) =>
+  Object.fromEntries(Object.entries(stored ?? {}).filter(([key]) => !VILLA_CONTENT_KEYS.includes(key)));
+
 export const upsertVillaConfigs = async (configs) => {
   const client = await pool.connect();
   try {
@@ -91,7 +95,8 @@ export const upsertVillaConfigs = async (configs) => {
       const stored = (
         await client.query("SELECT config FROM villa_configs WHERE villa_id = $1 FOR UPDATE", [villaId])
       ).rows[0]?.config;
-      const config = { ...incoming };
+      const content = Object.fromEntries(Object.entries(incoming).filter(([key]) => !VILLA_CONFIG_PHOTO_KEYS.includes(key)));
+      const config = { ...keptOnSave(stored), ...content };
       for (const { key, column, schema } of CONFIG_FIELDS_IN_PROPERTIES) {
         if (!(key in incoming)) {
           if (stored && key in stored) config[key] = stored[key];
@@ -105,11 +110,6 @@ export const upsertVillaConfigs = async (configs) => {
           [villaId, data],
         );
       }
-      const configJson = JSON.stringify(config);
-      console.log(
-        `[DB upsert] villaId=${villaId} jsonLength=${configJson.length} ` +
-        `hasImage=${!!config.image} galleryCount=${(config.gallery || []).length}`
-      );
       await client.query(
         `INSERT INTO villa_configs (villa_id, config)
          VALUES ($1, $2)
@@ -117,22 +117,31 @@ export const upsertVillaConfigs = async (configs) => {
          DO UPDATE SET config = EXCLUDED.config, updated_at = NOW()`,
         [villaId, config],
       );
-      console.log(`[DB upsert] villaId=${villaId} saved OK`);
+      // The properties row's copy of the room counts and pool type follows the
+      // content (#63); before, it kept what the first boot copied.
+      const rooms = propertyRoomsOf(config);
+      await client.query(
+        `UPDATE properties
+            SET bedrooms = COALESCE($2, bedrooms), baths = COALESCE($3, baths), pool_type = COALESCE($4, pool_type), updated_at = NOW()
+          WHERE villa_id = $1
+            AND (bedrooms IS DISTINCT FROM COALESCE($2, bedrooms) OR baths IS DISTINCT FROM COALESCE($3, baths)
+                 OR pool_type IS DISTINCT FROM COALESCE($4, pool_type))`,
+        [villaId, rooms.bedrooms, rooms.baths, rooms.poolType],
+      );
     }
     await client.query("COMMIT");
-    console.log("[DB upsert] COMMIT OK");
   } catch (error) {
     await client.query("ROLLBACK");
-    console.error("[DB upsert] ROLLBACK:", error.message);
     throw error;
   } finally {
     client.release();
   }
 };
 
+// An address finds its account in any letter case (#90, users_email_lower).
 export const getUserByEmail = async (email) => {
   const result = await pool.query(
-    `SELECT id, email, name, google_id, password_hash, role, email_verified_at FROM users WHERE email = $1 LIMIT 1`,
+    `SELECT id, email, name, google_id, password_hash, role, email_verified_at, token_version FROM users WHERE lower(email) = lower($1) LIMIT 1`,
     [email],
   );
   return result.rows[0] || null;
@@ -140,7 +149,7 @@ export const getUserByEmail = async (email) => {
 
 export const getUserByGoogleId = async (googleId) => {
   const result = await pool.query(
-    `SELECT id, email, name, google_id, role, email_verified_at FROM users WHERE google_id = $1 LIMIT 1`,
+    `SELECT id, email, name, google_id, role, email_verified_at, token_version FROM users WHERE google_id = $1 LIMIT 1`,
     [googleId],
   );
   return result.rows[0] || null;
@@ -148,7 +157,7 @@ export const getUserByGoogleId = async (googleId) => {
 
 export const getUserById = async (id) => {
   const result = await pool.query(
-    `SELECT id, email, name, google_id, role, email_verified_at FROM users WHERE id = $1 LIMIT 1`,
+    `SELECT id, email, name, google_id, role, email_verified_at, token_version FROM users WHERE id = $1 LIMIT 1`,
     [id],
   );
   return result.rows[0] || null;
@@ -164,10 +173,171 @@ export const createUser = async ({
   const result = await pool.query(
     `INSERT INTO users (name, email, google_id, password_hash, role)
      VALUES ($1, $2, $3, $4, $5)
-     RETURNING id, email, name, google_id, role, email_verified_at`,
+     RETURNING id, email, name, google_id, role, email_verified_at, token_version`,
     [name, email, google_id, password_hash, role],
   );
   return result.rows[0];
+};
+
+// ───────────── Signing in with Google (PLAN P5-1) ─────────────
+
+// Links a Google account to an account with this address that has neither a
+// Google account nor a password (lib/googleSignIn.js says why): the account as
+// it is now, or null when that is no longer so (another sign-in linked it
+// first, or it changed since it was read).
+export const linkGoogleAccount = async (userId, googleId, email) => {
+  const result = await pool.query(
+    `UPDATE users SET google_id = $2
+      WHERE id = $1 AND email = $3 AND google_id IS NULL AND password_hash IS NULL
+     RETURNING id, email, name, google_id, role, email_verified_at, token_version`,
+    [userId, googleId, email],
+  );
+  return result.rows[0] || null;
+};
+
+// Keeps the one-time code a Google sign-in ended with, for `seconds`. Only its
+// SHA-256 is stored, with the challenge of the browser that started the sign-in.
+export const createGoogleSignInCode = async ({ userId, codeHash, challenge, seconds }) => {
+  await pool.query(
+    `INSERT INTO google_sign_in_codes (user_id, code_hash, challenge, expires_at)
+     VALUES ($1, $2, $3, NOW() + make_interval(secs => $4))`,
+    [userId, codeHash, challenge, seconds],
+  );
+};
+
+// Uses a one-time code: its account, or null when there is no such code for
+// this challenge, or it has expired or been used. One statement, so of two
+// requests with one code only one signs in.
+export const redeemGoogleSignInCode = async ({ codeHash, challenge }) => {
+  const result = await pool.query(
+    `WITH used AS (
+       UPDATE google_sign_in_codes SET used_at = NOW()
+        WHERE code_hash = $1 AND challenge = $2 AND used_at IS NULL AND expires_at > NOW()
+       RETURNING user_id
+     )
+     SELECT u.id, u.email, u.name, u.google_id, u.role, u.email_verified_at, u.token_version
+       FROM users u JOIN used ON used.user_id = u.id`,
+    [codeHash, challenge],
+  );
+  return result.rows[0] || null;
+};
+
+// ───────────── Resetting a forgotten password (PLAN P5-3) ─────────────
+
+// Keeps a link that sets a new password for the account at `email`, for
+// `minutes`. Only the SHA-256 of the link's token is stored.
+export const createPasswordReset = async ({ userId, email, tokenHash, minutes }) => {
+  await pool.query(
+    `INSERT INTO password_resets (user_id, email, token_hash, expires_at)
+     VALUES ($1, $2, $3, NOW() + make_interval(mins => $4))`,
+    [userId, email, tokenHash, minutes],
+  );
+};
+
+// The account a reset link would change ({ id, email, role }), or null when
+// there is no such link, it has expired or been used, or the account's
+// address is no longer the one it was sent to. Changes nothing: the password
+// is checked against the account's address and role before the link is used.
+export const passwordResetAccount = async (tokenHash) => {
+  const result = await pool.query(
+    `SELECT u.id, u.email, u.role
+       FROM password_resets r JOIN users u ON u.id = r.user_id AND u.email = r.email
+      WHERE r.token_hash = $1 AND r.used_at IS NULL AND r.expires_at > NOW()`,
+    [tokenHash],
+  );
+  return result.rows[0] || null;
+};
+
+// Uses a reset link: sets the account's new password, ends every sign-in made
+// before it (token_version), confirms the address the link was sent to, and
+// spends the account's other reset links. The account as it is now, or null
+// when the link no longer works (as passwordResetAccount). The account's row
+// is locked first, so two requests with one link, or with two links for one
+// account, take turns (never a deadlock): the second finds its link spent.
+export const redeemPasswordReset = async ({ tokenHash, passwordHash }) => {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const link = await client.query("SELECT user_id FROM password_resets WHERE token_hash = $1", [tokenHash]);
+    if (!link.rows[0]) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+    await client.query("SELECT id FROM users WHERE id = $1 FOR UPDATE", [link.rows[0].user_id]);
+    const used = await client.query(
+      `UPDATE password_resets r SET used_at = NOW()
+         FROM users u
+        WHERE r.token_hash = $1 AND r.used_at IS NULL AND r.expires_at > NOW()
+          AND u.id = r.user_id AND u.email = r.email
+       RETURNING r.user_id, r.email`,
+      [tokenHash],
+    );
+    if (!used.rows[0]) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+    const { user_id: userId, email } = used.rows[0];
+    const changed = await client.query(
+      `UPDATE users
+          SET password_hash = $3, token_version = token_version + 1,
+              email_verified_at = COALESCE(email_verified_at, NOW()), updated_at = NOW()
+        WHERE id = $1 AND email = $2
+       RETURNING id, email, name, google_id, role, email_verified_at, token_version`,
+      [userId, email, passwordHash],
+    );
+    await client.query("UPDATE password_resets SET used_at = NOW() WHERE user_id = $1 AND used_at IS NULL", [userId]);
+    await client.query("COMMIT");
+    return changed.rows[0] || null;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+};
+
+// ───────────── Host accounts (PLAN P5-3, npm run create-host) ─────────────
+
+// A new host account whose address the owner vouches for. Null when an
+// account already has the address (in any letter case).
+export const createHostUser = async ({ name, email, passwordHash }) => {
+  const result = await pool.query(
+    `INSERT INTO users (name, email, password_hash, role, email_verified_at)
+     VALUES ($1, $2, $3, 'host', NOW())
+     ON CONFLICT DO NOTHING
+     RETURNING id, email, name, role, email_verified_at, token_version`,
+    [name, email, passwordHash],
+  );
+  return result.rows[0] || null;
+};
+
+// Makes the guest account at `email` a host with a new password, ending every
+// sign-in made before (token_version): whoever chose its old password, a
+// guest's 8 characters or someone who signed up with the owner's address
+// first, cannot sign in as the host. Only an account whose address was
+// confirmed. { user } when it was promoted; { role } when it is a host or
+// admin already; { unconfirmed: true } when its address was never confirmed;
+// null when there is no such account.
+export const promoteUserToHost = async ({ email, passwordHash }) => {
+  const result = await pool.query(
+    `WITH found AS (SELECT id, role, email_verified_at FROM users WHERE lower(email) = lower($1) FOR UPDATE),
+          promoted AS (
+            UPDATE users
+               SET role = 'host', password_hash = $2, token_version = users.token_version + 1, updated_at = NOW()
+              FROM found
+             WHERE users.id = found.id AND found.role = 'guest' AND found.email_verified_at IS NOT NULL
+            RETURNING users.id, users.email, users.name, users.role, users.email_verified_at, users.token_version
+          )
+     SELECT (SELECT row_to_json(promoted) FROM promoted) AS user,
+            (SELECT role FROM found) AS role,
+            (SELECT email_verified_at IS NOT NULL FROM found) AS confirmed`,
+    [email, passwordHash],
+  );
+  const row = result.rows[0];
+  if (!row.role) return null;
+  if (row.user) return { user: row.user };
+  if (row.role === "guest" && !row.confirmed) return { unconfirmed: true };
+  return { role: row.role };
 };
 
 // ───────────── Confirming an email address (PLAN P4-7) ─────────────
@@ -214,6 +384,29 @@ export const confirmEmailOf = async (userId, email) => {
   );
 };
 
+// ───────────── Spent account links (PLAN P6-1, #96, #105) ─────────────
+
+// Deletes Google sign-in codes, address confirmation links and password reset
+// links that stopped working more than `keepDays` ago. A row past its
+// expires_at never works again, used or not, so deleting it changes no
+// answer; the counts that limit how many links go out are kept elsewhere
+// (rate_limit_events). The counts of rows deleted from each table.
+export const deleteSpentAccountLinks = async ({ keepDays }) => {
+  const counts = {};
+  for (const [name, table] of [
+    ["googleCodes", "google_sign_in_codes"],
+    ["emailLinks", "email_verifications"],
+    ["passwordLinks", "password_resets"],
+  ]) {
+    const result = await pool.query(
+      `DELETE FROM ${table} WHERE expires_at < NOW() - make_interval(days => $1)`,
+      [keepDays],
+    );
+    counts[name] = result.rowCount;
+  }
+  return counts;
+};
+
 // ───────────── Rate limits (PLAN P1-8; P5-2 builds on this) ─────────────
 
 // Events older than this are deleted: no limit looks back further.
@@ -222,8 +415,8 @@ const RATE_LIMIT_KEEP_HOURS = 24;
 // Counts `subject`'s events in `bucket` over the last `windowMinutes` and, when
 // there are fewer than `limit`, records one more. Under a lock on the bucket
 // and subject, so concurrent requests (on any server instance) cannot both
-// take the last slot. Returns { allowed: true } or
-// { allowed: false, retryAfterSeconds }.
+// take the last slot. Returns { allowed: true, id } (the event, for
+// releaseRateLimitSlot) or { allowed: false, retryAfterSeconds }.
 export const takeRateLimitSlot = ({ bucket, subject, limit, windowMinutes }) =>
   withLocks([`rate:${bucket}:${subject}`], async (client) => {
     const window = await client.query(
@@ -236,10 +429,18 @@ export const takeRateLimitSlot = ({ bucket, subject, limit, windowMinutes }) =>
     if (window.rows[0].n >= limit) {
       return { allowed: false, retryAfterSeconds: Math.max(1, Math.ceil(window.rows[0].seconds_to_slot)) };
     }
-    await client.query("INSERT INTO rate_limit_events (bucket, subject) VALUES ($1, $2)", [bucket, subject]);
+    const event = await client.query("INSERT INTO rate_limit_events (bucket, subject) VALUES ($1, $2) RETURNING id", [bucket, subject]);
     await client.query("DELETE FROM rate_limit_events WHERE created_at < NOW() - make_interval(hours => $1)", [RATE_LIMIT_KEEP_HOURS]);
-    return { allowed: true };
+    return { allowed: true, id: event.rows[0].id };
   });
+
+// Gives back a slot takeRateLimitSlot took, for limits that count only some
+// outcomes (a failed sign-in, PLAN P5-3): the slot is taken before the work,
+// so concurrent requests cannot all pass, and given back when the outcome
+// is one that does not count.
+export const releaseRateLimitSlot = async (id) => {
+  await pool.query("DELETE FROM rate_limit_events WHERE id = $1", [id]);
+};
 
 // A payment hold whose time is up, before the hold-expiry job (or the next
 // write to the villa) marks it cancelled: lists show it as expired, not as a
@@ -262,12 +463,18 @@ export const getBookingsByUserId = async (userId) => {
 export const getAllBookings = async () => {
   const result = await pool.query(
     `SELECT b.id, b.booking_number, b.villa_id, b.guest_id, u.email AS guest_email, b.check_in_date, b.check_out_date, b.guests, b.nights, b.price_per_night, b.total_amount, b.payment_status, b.booking_status,
-            b.hold_expires_at, ${holdLapsed("b.")} AS hold_lapsed, b.created_at
+            b.hold_expires_at, ${holdLapsed("b.")} AS hold_lapsed, b.created_at,
+            d.lead_guest_name, d.phone, d.nationality, d.arrival_time, d.special_requests, d.updated_at
      FROM bookings b
      LEFT JOIN users u ON u.id = b.guest_id
+     LEFT JOIN booking_guest_details d ON d.booking_id = b.id
      ORDER BY b.created_at DESC`,
   );
-  return result.rows;
+  // Who is coming (PLAN P4-5), for the host's list.
+  return result.rows.map(({ lead_guest_name, phone, nationality, arrival_time, special_requests, updated_at, ...booking }) => ({
+    ...booking,
+    guest_details: guestDetailsOf({ lead_guest_name, phone, nationality, arrival_time, special_requests, updated_at }),
+  }));
 };
 
 // The bookings that hold their nights; the one place this is defined.
@@ -799,6 +1006,9 @@ export const createBookingHold = ({
   // Who asks (PLAN P3-4, booking_events), e.g. "guest:12"; a host's own hold
   // says "host:3", as the host's cancel does.
   actor = `guest:${guestId}`,
+  // Who is coming (PLAN P4-5, lib/guestDetails.js), when the guest gave it:
+  // kept with the hold, new or asked for again. Null leaves what it has.
+  guestDetails = null,
 }) =>
   withLocks([guestLock(guestId), villaLock(villaId)], async (client) => {
     await cancelHoldsThatLapsed(client, villaId);
@@ -814,7 +1024,10 @@ export const createBookingHold = ({
         LIMIT 1`,
       [guestId, villaId, checkInDate, checkOutDate, guests, totalAmount, MIN_MINUTES_LEFT_TO_PAY, JSON.stringify(cancellationPolicy), firstNightAmount],
     );
-    if (existing.rowCount > 0) return { booking: existing.rows[0], reused: true };
+    if (existing.rowCount > 0) {
+      if (guestDetails) await saveGuestDetails(client, existing.rows[0].id, guestDetails);
+      return { booking: existing.rows[0], reused: true };
+    }
 
     const started = await client.query(
       `SELECT COUNT(*)::int AS n,
@@ -908,6 +1121,7 @@ export const createBookingHold = ({
     // number is a unique-key error, never a shared booking.
     const bookingNumber = newBookingNumber();
     await actAs(client, actor, STATUS_REASONS.holdCreated);
+    let booking;
     try {
       const result = await client.query(
         `INSERT INTO bookings (
@@ -935,12 +1149,75 @@ export const createBookingHold = ({
           priceBreakdown ? JSON.stringify(priceBreakdown) : null,
         ],
       );
-      return { booking: result.rows[0], reused: false };
+      booking = result.rows[0];
     } catch (error) {
       if (error.code === "23P01") throw conflict("Selected dates are no longer available");
       throw error;
     }
+    if (guestDetails) await saveGuestDetails(client, booking.id, guestDetails);
+    return { booking, reused: false };
   });
+
+// ───────────── Guest details (PLAN P4-5) ─────────────
+
+const GUEST_DETAILS_COLUMNS = `lead_guest_name, phone, nationality, arrival_time, special_requests, updated_at`;
+
+// A booking's guest details as the API gives them, or null.
+const guestDetailsOf = (row) =>
+  row && row.lead_guest_name
+    ? {
+        leadGuestName: row.lead_guest_name,
+        phone: row.phone,
+        nationality: row.nationality,
+        arrivalTime: row.arrival_time ?? null,
+        specialRequests: row.special_requests ?? null,
+        updatedAt: row.updated_at ?? null,
+      }
+    : null;
+
+// Keeps `details` (read by lib/guestDetails.js) as the booking's, in the
+// caller's transaction (`db`: a client or the pool).
+// A database error here is passed on without its detail, which quotes the
+// row: guest details are never logged.
+export const saveGuestDetails = async (db, bookingId, details) => {
+  try {
+    const result = await db.query(
+      `INSERT INTO booking_guest_details (booking_id, lead_guest_name, phone, nationality, arrival_time, special_requests)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (booking_id) DO UPDATE SET
+         lead_guest_name = EXCLUDED.lead_guest_name, phone = EXCLUDED.phone, nationality = EXCLUDED.nationality,
+         arrival_time = EXCLUDED.arrival_time, special_requests = EXCLUDED.special_requests, updated_at = NOW()
+       RETURNING ${GUEST_DETAILS_COLUMNS}`,
+      [bookingId, details.leadGuestName, details.phone, details.nationality, details.arrivalTime, details.specialRequests],
+    );
+    return guestDetailsOf(result.rows[0]);
+  } catch (error) {
+    throw Object.assign(new Error(`The guest details of booking ${bookingId} could not be saved (${error.code ?? "no code"})`), {
+      code: error.code,
+    });
+  }
+};
+
+export const updateGuestDetails = (bookingId, details) => saveGuestDetails(pool, bookingId, details);
+
+export const getGuestDetails = async (bookingId) => {
+  const result = await pool.query(`SELECT ${GUEST_DETAILS_COLUMNS} FROM booking_guest_details WHERE booking_id = $1`, [bookingId]);
+  return guestDetailsOf(result.rows[0]);
+};
+
+// The details the guest gave last, with any of their bookings: the booking
+// form starts from them. Null if none.
+export const getLatestGuestDetails = async (guestId) => {
+  const result = await pool.query(
+    `SELECT ${GUEST_DETAILS_COLUMNS.split(", ").map((column) => `d.${column}`).join(", ")}
+       FROM booking_guest_details d JOIN bookings b ON b.id = d.booking_id
+      WHERE b.guest_id = $1
+      ORDER BY d.updated_at DESC, d.booking_id DESC
+      LIMIT 1`,
+    [guestId],
+  );
+  return guestDetailsOf(result.rows[0]);
+};
 
 // ───────────── Booking emails (PLAN P4-3) ─────────────
 
@@ -967,12 +1244,13 @@ const queueingEmails = async (client, label, work) => {
   }
 };
 
-const insertEmail = (client, { kind, bookingId, recipient, dedupeKey, details = {} }) =>
+// `dueInMinutes`: first tried that long from now (a message's email, P4-4).
+const insertEmail = (client, { kind, bookingId, recipient, dedupeKey, details = {}, dueInMinutes = 0 }) =>
   client.query(
-    `INSERT INTO email_outbox (kind, booking_id, recipient, dedupe_key, details)
-     VALUES ($1, $2, $3, $4, $5::jsonb)
+    `INSERT INTO email_outbox (kind, booking_id, recipient, dedupe_key, details, next_attempt_at)
+     VALUES ($1, $2, $3, $4, $5::jsonb, NOW() + make_interval(mins => $6))
      ON CONFLICT (dedupe_key) DO NOTHING`,
-    [kind, bookingId, recipient, dedupeKey, JSON.stringify(details)],
+    [kind, bookingId, recipient, dedupeKey, JSON.stringify(details), dueInMinutes],
   );
 
 // The booking guest's address, or null when it is not one.
@@ -984,15 +1262,17 @@ const guestEmailOf = async (client, bookingId) => {
 
 // The same email to every host account (role host; not admin: the owner's
 // call, 2026-12-21), one row each.
-const queueHostEmails = (client, kind, bookingId, details) =>
+// `keyPart`: what the dedupe key names besides the kind (the booking, or a
+// message: one email per event and host).
+const queueHostEmails = (client, kind, bookingId, details, { keyPart = bookingId, dueInMinutes = 0 } = {}) =>
   client.query(
-    `INSERT INTO email_outbox (kind, booking_id, recipient, dedupe_key, details)
-     SELECT $1, $2, email, $3 || lower(email), $4::jsonb
+    `INSERT INTO email_outbox (kind, booking_id, recipient, dedupe_key, details, next_attempt_at)
+     SELECT $1, $2, email, $3 || lower(email), $4::jsonb, NOW() + make_interval(mins => $5)
        FROM users
       WHERE role = 'host' AND position('@' IN email) > 1
       ORDER BY id
      ON CONFLICT (dedupe_key) DO NOTHING`,
-    [kind, bookingId, `${kind}:${bookingId}:`, JSON.stringify(details)],
+    [kind, bookingId, `${kind}:${keyPart}:`, JSON.stringify(details), dueInMinutes],
   );
 
 // A payment confirmed the booking: the guest's confirmation and receipt, and
@@ -1176,6 +1456,153 @@ export const setEmailText = async (kind, intro) => {
     [kind, intro],
   );
 };
+
+// ───────────── Booking messages (PLAN P4-4) ─────────────
+
+// Saves a message in a booking's conversation and, in the same transaction,
+// the email that tells the other side (unless email is off): the guest for a
+// host's message, each host account for the guest's. First tried
+// `emailInMinutes` from now; it is skipped if the message was read by then
+// (lib/emailOutbox.js). Returns the message row.
+export const addBookingMessage = ({ bookingId, sender, senderId, body, emailInMinutes }) =>
+  withTransaction(async (client) => {
+    const inserted = await client.query(
+      `INSERT INTO booking_messages (booking_id, sender, sender_id, body) VALUES ($1, $2, $3, $4)
+       RETURNING id, sender, body, read_at, created_at`,
+      [bookingId, sender, senderId, body],
+    );
+    const message = inserted.rows[0];
+    await queueingEmails(client, `message ${message.id}`, async () => {
+      const details = { messageId: message.id };
+      if (sender === "guest") {
+        await queueHostEmails(client, "message_to_host", bookingId, details, { keyPart: message.id, dueInMinutes: emailInMinutes });
+        return;
+      }
+      const guest = await guestEmailOf(client, bookingId);
+      if (!guest) return;
+      await insertEmail(client, {
+        kind: "message_to_guest",
+        bookingId,
+        recipient: guest,
+        dedupeKey: `message_to_guest:${message.id}`,
+        details,
+        dueInMinutes: emailInMinutes,
+      });
+    });
+    return message;
+  });
+
+// A booking's conversation, oldest first (its last 500 messages).
+export const getBookingMessages = async (bookingId) => {
+  const result = await pool.query(
+    `SELECT * FROM (
+       SELECT id, sender, body, read_at, created_at FROM booking_messages WHERE booking_id = $1 ORDER BY id DESC LIMIT 500
+     ) latest ORDER BY id`,
+    [bookingId],
+  );
+  return result.rows;
+};
+
+// The `reader` side ("guest" or "host") was shown messages `ids`: those of
+// them the other side wrote in this booking's conversation are read. Only the
+// ones shown: one written meanwhile stays unread, and its email still goes.
+// Returns how many were marked.
+export const markBookingMessagesRead = async (bookingId, reader, ids) => {
+  const result = await pool.query(
+    `UPDATE booking_messages SET read_at = NOW()
+      WHERE booking_id = $1 AND sender <> $2 AND read_at IS NULL AND id = ANY($3::bigint[])`,
+    [bookingId, reader, ids],
+  );
+  return result.rowCount;
+};
+
+// The host's inbox: each booking with messages, with its last message and how
+// many of the guest's are unread. Unread conversations first, then the latest.
+export const getMessageInbox = async () => {
+  const result = await pool.query(
+    `SELECT b.id AS booking_id, b.booking_number, b.villa_id, b.check_in_date, b.check_out_date, b.booking_status,
+            u.name AS guest_name, u.email AS guest_email,
+            last.sender AS last_sender, last.body AS last_body, last.created_at AS last_at,
+            counts.total, counts.unread
+       FROM (SELECT booking_id, COUNT(*)::int AS total,
+                    COUNT(*) FILTER (WHERE sender = 'guest' AND read_at IS NULL)::int AS unread,
+                    MAX(id) AS last_id
+               FROM booking_messages
+              GROUP BY booking_id) counts
+       JOIN booking_messages last ON last.id = counts.last_id
+       JOIN bookings b ON b.id = counts.booking_id
+       JOIN users u ON u.id = b.guest_id
+      ORDER BY (counts.unread > 0) DESC, last.created_at DESC, last.id DESC
+      LIMIT 100`,
+  );
+  return result.rows;
+};
+
+// What a message email tells (lib/emailOutbox.js): `sender`'s unread messages
+// in the booking's conversation after message `afterId` and up to message
+// `upToId`, oldest first.
+export const getUnreadMessages = async (bookingId, sender, afterId, upToId) => {
+  const result = await pool.query(
+    `SELECT id, body, created_at FROM booking_messages
+      WHERE booking_id = $1 AND sender = $2 AND read_at IS NULL AND id > $3 AND id <= $4
+      ORDER BY id`,
+    [bookingId, sender, afterId, upToId],
+  );
+  return result.rows;
+};
+
+// The message the latest email of this kind to this address that went out
+// was about (0 if none): it told of the unread messages up to that one.
+export const lastMessageEmailSent = async (row) => {
+  const result = await pool.query(
+    `SELECT COALESCE(MAX((details->>'messageId')::bigint), 0) AS message_id FROM email_outbox
+      WHERE booking_id = $1 AND kind = $2 AND lower(recipient) = lower($3) AND status = 'sent'`,
+    [row.booking_id, row.kind, row.recipient],
+  );
+  return result.rows[0].message_id;
+};
+
+// Whether an email about a later message, of the same kind to the same
+// address, went out or is waiting for its first try (due within the delay, or
+// being sent now): it tells of this one's message too. One waiting out a
+// failed try, or failed, does not.
+export const laterMessageEmailCovers = async (row) => {
+  const result = await pool.query(
+    `SELECT 1 FROM email_outbox
+      WHERE booking_id = $1 AND kind = $2 AND lower(recipient) = lower($3)
+        AND (details->>'messageId')::bigint > $4
+        AND (status = 'sent' OR (status = 'pending' AND last_error IS NULL))
+      LIMIT 1`,
+    [row.booking_id, row.kind, row.recipient, row.details.messageId],
+  );
+  return result.rowCount > 0;
+};
+
+// The host's saved replies, oldest first.
+export const getMessageTemplates = async () =>
+  (await pool.query("SELECT id, title, body, updated_at FROM message_templates ORDER BY id")).rows;
+
+// Adds a saved reply unless there are `max` already (null then).
+export const addMessageTemplate = ({ title, body }, max) =>
+  withLocks(["message-templates"], async (client) => {
+    const { n } = (await client.query("SELECT COUNT(*)::int AS n FROM message_templates")).rows[0];
+    if (n >= max) return null;
+    const result = await client.query(
+      "INSERT INTO message_templates (title, body) VALUES ($1, $2) RETURNING id, title, body, updated_at",
+      [title, body],
+    );
+    return result.rows[0];
+  });
+
+export const updateMessageTemplate = async (id, { title, body }) => {
+  const result = await pool.query(
+    "UPDATE message_templates SET title = $2, body = $3, updated_at = NOW() WHERE id = $1 RETURNING id, title, body, updated_at",
+    [id, title, body],
+  );
+  return result.rows[0] || null;
+};
+
+export const deleteMessageTemplate = async (id) => (await pool.query("DELETE FROM message_templates WHERE id = $1", [id])).rowCount > 0;
 
 // ───────────── PayPal checkout (PLAN P3-3) ─────────────
 
@@ -2034,34 +2461,6 @@ export const updatePropertyPricing = async (villaId, fields, { today } = {}) => 
   }
 };
 
-export const upsertProperty = async ({
-  villaId,
-  title,
-  tagline,
-  description,
-  shortDescription,
-  location,
-  pricePerNight,
-  capacity,
-  bedrooms,
-  baths,
-  poolType,
-  amenities,
-}) => {
-  const result = await pool.query(
-    `INSERT INTO properties (villa_id, title, tagline, description, short_description, location, price_per_night, capacity, bedrooms, baths, pool_type, amenities)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-     ON CONFLICT (villa_id)
-     DO UPDATE SET title=EXCLUDED.title, tagline=EXCLUDED.tagline, description=EXCLUDED.description,
-       short_description=EXCLUDED.short_description, location=EXCLUDED.location, price_per_night=EXCLUDED.price_per_night,
-       capacity=EXCLUDED.capacity, bedrooms=EXCLUDED.bedrooms, baths=EXCLUDED.baths,
-       pool_type=EXCLUDED.pool_type, amenities=EXCLUDED.amenities, updated_at=NOW()
-     RETURNING *`,
-    [villaId, title, tagline || "", description || "", shortDescription || "", location || "", pricePerNight || 0, capacity || 2, bedrooms || 1, baths || 1.0, poolType || "", JSON.stringify(amenities || [])],
-  );
-  return result.rows[0];
-};
-
 export const getPropertyPhotos = async (villaId) => {
   const result = await pool.query(
     `SELECT pp.id, pp.image_url, pp.is_cover, pp.section_id, pp.sort_order, pp.created_at
@@ -2074,7 +2473,8 @@ export const getPropertyPhotos = async (villaId) => {
   return result.rows;
 };
 
-export const addPropertyPhoto = async ({ propertyId, sectionId, imageUrl, isCover }) => {
+// storageKey: the photo's id in the photo storage (PLAN P5-4).
+export const addPropertyPhoto = async ({ propertyId, sectionId, imageUrl, storageKey = null, isCover }) => {
   const maxOrder = await pool.query(
     "SELECT COALESCE(MAX(sort_order), 0) + 1 AS next_order FROM property_photos WHERE property_id = $1 AND section_id IS NOT DISTINCT FROM $2",
     [propertyId, sectionId || null],
@@ -2090,10 +2490,10 @@ export const addPropertyPhoto = async ({ propertyId, sectionId, imageUrl, isCove
       );
     }
     const result = await client.query(
-      `INSERT INTO property_photos (property_id, section_id, image_url, is_cover, sort_order)
-       VALUES ($1, $2, $3, $4, $5)
+      `INSERT INTO property_photos (property_id, section_id, image_url, storage_key, is_cover, sort_order)
+       VALUES ($1, $2, $3, $4, $5, $6)
        RETURNING *`,
-      [propertyId, sectionId || null, imageUrl, isCover || false, sortOrder],
+      [propertyId, sectionId || null, imageUrl, storageKey, isCover || false, sortOrder],
     );
     await client.query("COMMIT");
     return result.rows[0];
@@ -2117,8 +2517,13 @@ export const setPropertyCover = async (propertyId, photoId) => {
       "UPDATE property_photos SET is_cover = TRUE WHERE id = $1 AND property_id = $2 RETURNING *",
       [photoId, propertyId],
     );
+    // Not this villa's photo: keep the cover it has (P5-2 review).
+    if (!result.rows[0]) {
+      await client.query("ROLLBACK");
+      return null;
+    }
     await client.query("COMMIT");
-    return result.rows[0] || null;
+    return result.rows[0];
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;
@@ -2127,25 +2532,30 @@ export const setPropertyCover = async (propertyId, photoId) => {
   }
 };
 
-export const deletePropertyPhoto = async (photoId) => {
+// A photo of this villa only (#69): null when it has no such photo.
+export const deletePropertyPhoto = async (propertyId, photoId) => {
   const result = await pool.query(
-    "DELETE FROM property_photos WHERE id = $1 RETURNING *",
-    [photoId],
+    "DELETE FROM property_photos WHERE id = $1 AND property_id = $2 RETURNING *",
+    [photoId, propertyId],
   );
   return result.rows[0] || null;
 };
 
-export const reorderPropertyPhotos = async (photoIds) => {
+// Sets the order of a villa's photos (#69): false, changing nothing, when an
+// id is not one of this villa's photos.
+const reorderRows = async (table, propertyId, ids) => {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    for (let i = 0; i < photoIds.length; i++) {
-      await client.query(
-        "UPDATE property_photos SET sort_order = $1 WHERE id = $2",
-        [i, photoIds[i]],
-      );
+    for (let i = 0; i < ids.length; i++) {
+      const updated = await client.query(`UPDATE ${table} SET sort_order = $1 WHERE id = $2 AND property_id = $3`, [i, ids[i], propertyId]);
+      if (updated.rowCount !== 1) {
+        await client.query("ROLLBACK");
+        return false;
+      }
     }
     await client.query("COMMIT");
+    return true;
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;
@@ -2153,6 +2563,8 @@ export const reorderPropertyPhotos = async (photoIds) => {
     client.release();
   }
 };
+
+export const reorderPropertyPhotos = (propertyId, photoIds) => reorderRows("property_photos", propertyId, photoIds);
 
 export const getPropertySections = async (villaId) => {
   const sectionsResult = await pool.query(
@@ -2193,55 +2605,106 @@ export const createPropertySection = async ({ propertyId, sectionKey, sectionNam
   return result.rows[0];
 };
 
-export const deletePropertySection = async (sectionId) => {
+// A section of this villa only (#69): null when it has no such section.
+export const deletePropertySection = async (propertyId, sectionId) => {
   const result = await pool.query(
-    "DELETE FROM property_sections WHERE id = $1 RETURNING *",
-    [sectionId],
+    "DELETE FROM property_sections WHERE id = $1 AND property_id = $2 RETURNING *",
+    [sectionId, propertyId],
   );
   return result.rows[0] || null;
 };
 
-export const reorderPropertySections = async (sectionIds) => {
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-    for (let i = 0; i < sectionIds.length; i++) {
-      await client.query(
-        "UPDATE property_sections SET sort_order = $1 WHERE id = $2",
-        [i, sectionIds[i]],
-      );
-    }
-    await client.query("COMMIT");
-  } catch (error) {
-    await client.query("ROLLBACK");
-    throw error;
-  } finally {
-    client.release();
-  }
-};
+// True when the section is one of this villa's (#69).
+export const propertySectionExists = async (propertyId, sectionId) =>
+  (await pool.query("SELECT 1 FROM property_sections WHERE id = $1 AND property_id = $2", [sectionId, propertyId])).rowCount === 1;
 
-export const addSectionPhoto = async ({ propertyId, sectionId, imageUrl }) => {
+export const reorderPropertySections = (propertyId, sectionIds) => reorderRows("property_sections", propertyId, sectionIds);
+
+export const addSectionPhoto = async ({ propertyId, sectionId, imageUrl, storageKey = null }) => {
   const maxOrder = await pool.query(
     "SELECT COALESCE(MAX(sort_order), 0) + 1 AS next_order FROM property_photos WHERE section_id = $1",
     [sectionId],
   );
   const sortOrder = maxOrder.rows[0].next_order;
   const result = await pool.query(
-    `INSERT INTO property_photos (property_id, section_id, image_url, is_cover, sort_order)
-     VALUES ($1, $2, $3, FALSE, $4)
+    `INSERT INTO property_photos (property_id, section_id, image_url, storage_key, is_cover, sort_order)
+     VALUES ($1, $2, $3, $4, FALSE, $5)
      RETURNING *`,
-    [propertyId, sectionId, imageUrl, sortOrder],
+    [propertyId, sectionId, imageUrl, storageKey, sortOrder],
   );
   return result.rows[0];
 };
 
-export const deleteSectionPhoto = async (photoId) => {
+// A photo of this villa's section only (#69): null when there is no such photo.
+export const deleteSectionPhoto = async (propertyId, sectionId, photoId) => {
   const result = await pool.query(
-    "DELETE FROM property_photos WHERE id = $1 RETURNING *",
-    [photoId],
+    "DELETE FROM property_photos WHERE id = $1 AND property_id = $2 AND section_id = $3 RETURNING *",
+    [photoId, propertyId, sectionId],
   );
   return result.rows[0] || null;
 };
+
+// ───────────── Removing photos from the photo storage (PLAN P6-1, #109) ─────────────
+// A trigger (030) queues the storage id of every deleted photo row in
+// photo_deletions; lib/photoStorage/deletions.js removes them from the storage.
+
+// Queued removals to try now: not tried (or made) in the last `retryAfterMinutes`,
+// fewer than `maxAttempts` tries, and no photo uses the id again. Oldest first.
+export const photoDeletionsDue = async ({ retryAfterMinutes, maxAttempts, limit }) =>
+  (
+    await pool.query(
+      `SELECT d.storage_key, d.attempts
+         FROM photo_deletions d
+        WHERE d.attempts < $2
+          AND COALESCE(d.last_tried_at, d.created_at) < NOW() - make_interval(mins => $1)
+          AND NOT EXISTS (SELECT 1 FROM property_photos p WHERE p.storage_key = d.storage_key)
+        ORDER BY d.id
+        LIMIT $3`,
+      [retryAfterMinutes, maxAttempts, limit],
+    )
+  ).rows;
+
+// Whether a photo row uses the storage id (again): then it is not removed.
+export const storageKeyInUse = async (storageKey) =>
+  (await pool.query("SELECT 1 FROM property_photos WHERE storage_key = $1", [storageKey])).rowCount > 0;
+
+// The storage no longer has the photo: its queued removal is done.
+export const finishPhotoDeletion = async (storageKey) => {
+  await pool.query("DELETE FROM photo_deletions WHERE storage_key = $1", [storageKey]);
+};
+
+// A try that failed, and why: the attempts it has had now.
+export const notePhotoDeletionFailed = async (storageKey, reason) =>
+  (
+    await pool.query(
+      `UPDATE photo_deletions SET attempts = attempts + 1, last_tried_at = NOW(), last_error = $2
+        WHERE storage_key = $1 RETURNING attempts`,
+      [storageKey, String(reason).slice(0, 500)],
+    )
+  ).rows[0]?.attempts ?? null;
+
+// ───────────── Moving photos to the photo storage (PLAN P5-4) ─────────────
+// scripts/move-photos-to-storage.mjs (lib/photoMove.js).
+
+// The photos the database still holds as data URLs: [{ id, chars }].
+export const photosHeldAsDataUrls = async () =>
+  (await pool.query("SELECT id, length(image_url) AS chars FROM property_photos WHERE image_url LIKE 'data:%' ORDER BY id")).rows;
+
+// A photo's data URL, or null when it holds one no longer.
+export const photoDataUrlOf = async (id) =>
+  (await pool.query("SELECT image_url FROM property_photos WHERE id = $1 AND image_url LIKE 'data:%'", [id])).rows[0]?.image_url ?? null;
+
+// Points the photo at its copy in the storage, if it still holds `dataUrl`:
+// false (changing nothing) when it was changed or removed meanwhile.
+export const pointPhotoAtStorage = async ({ id, dataUrl, imageUrl, storageKey }) =>
+  (
+    await pool.query("UPDATE property_photos SET image_url = $3, storage_key = $4 WHERE id = $1 AND image_url = $2", [
+      id,
+      dataUrl,
+      imageUrl,
+      storageKey,
+    ])
+  ).rowCount === 1;
 
 // Villas in villa_configs but not yet in properties get a properties row, and
 // their photos and space sections from the config (once). Runs on every boot

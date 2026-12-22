@@ -204,6 +204,16 @@ test("the PayPal adapter sends the server's amount, idempotency ids and the raw 
   assert.equal(requests.length, before);
 });
 
+test("a capture PayPal took, whose order then cannot be read, is an unknown outcome (P6-1 review)", async () => {
+  const { fetchImpl } = fakeFetch({
+    [TOKEN[0]]: TOKEN[1],
+    "POST /v2/checkout/orders/ORDER1/capture": [201, { id: "ORDER1", status: "COMPLETED" }],
+    "GET /v2/checkout/orders/ORDER1": [401, { name: "AUTHENTICATION_FAILURE", details: [{ issue: "AUTHENTICATION_FAILURE" }] }],
+  });
+  const paypal = createPayPalAdapter({ ...settings, fetchImpl });
+  await assert.rejects(paypal.captureOrder({ orderId: "ORDER1", requestId: "capture-9" }), (error) => error.kind === "unknown");
+});
+
 test("PayPal errors say whether money may have moved", async () => {
   const declined = (issue, status = 422) => [status, { name: "UNPROCESSABLE_ENTITY", details: [{ issue }], debug_id: "d1" }];
   const answers = [declined("INSTRUMENT_DECLINED"), declined("PAYMENT_DENIED"), declined("ORDER_ALREADY_CAPTURED"), [500, { name: "INTERNAL_SERVER_ERROR" }], null];

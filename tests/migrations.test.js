@@ -112,6 +112,8 @@ const APP_TABLES = [
   "availability_blocks",
   "booking_access_links",
   "booking_events",
+  "booking_guest_details",
+  "booking_messages",
   "bookings",
   "competitor_listings",
   "date_pricing",
@@ -119,8 +121,12 @@ const APP_TABLES = [
   "email_texts",
   "email_verifications",
   "external_calendars",
+  "google_sign_in_codes",
   "ical_exports",
+  "message_templates",
+  "password_resets",
   "payments",
+  "photo_deletions",
   "price_seasons",
   "properties",
   "property_photos",
@@ -1520,6 +1526,244 @@ test("024: the email outbox and the host's email wording are new tables; no valu
   });
 });
 
+test("025: booking messages and saved replies are new tables, and the outbox takes message emails; no value changes", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("024"), ...quiet });
+    const guestId = (await pool.query(`INSERT INTO users (email, name, role) VALUES ('g@example.test', 'G', 'guest') RETURNING id`)).rows[0].id;
+    await pool.query("INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('v', 'V', 180, 4)");
+    const bookingId = (
+      await pool.query(
+        `INSERT INTO bookings (booking_number, villa_id, guest_id, check_in_date, check_out_date, nights,
+           price_per_night, total_amount, payment_status, booking_status)
+         VALUES ('BK-1', 'v', $1, '2031-07-01', '2031-07-03', 2, 180, 360, 'paid', 'confirmed') RETURNING id`,
+        [guestId],
+      )
+    ).rows[0].id;
+    const queue = (kind, key) =>
+      pool.query("INSERT INTO email_outbox (kind, booking_id, recipient, dedupe_key) VALUES ($1, $2, 'g@example.test', $3)", [kind, bookingId, key]);
+    await queue("booking_confirmed", "booking_confirmed:1");
+    await assert.rejects(queue("message_to_guest", "early"), (error) => error.code === "23514", "not before 025");
+    const before = await snapshot(pool);
+
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("025"), ...quiet })).applied, ["025_booking_messages.sql"]);
+    const after = await snapshot(pool);
+    for (const table of Object.keys(before)) {
+      assert.deepEqual(sameColumnsAs(after[table], before[table]), before[table], `${table}: no earlier value changes`);
+    }
+
+    await queue("message_to_guest", "message_to_guest:1");
+    await queue("message_to_host", "message_to_host:1:h@example.test");
+    await queue("pre_arrival", "pre_arrival:1");
+    await assert.rejects(queue("newsletter", "n"), (error) => error.code === "23514", "booking emails only");
+
+    const say = (sender, body, senderId = guestId) =>
+      pool.query("INSERT INTO booking_messages (booking_id, sender, sender_id, body) VALUES ($1, $2, $3, $4) RETURNING *", [bookingId, sender, senderId, body]);
+    const message = (await say("guest", "Hello")).rows[0];
+    assert.equal(message.read_at, null);
+    assert.ok(message.created_at);
+    await say("host", "Hi", null);
+    await say("guest", "x".repeat(2000));
+    await assert.rejects(say("admin", "x"), (error) => error.code === "23514", "guest or host");
+    await assert.rejects(say("guest", ""), (error) => error.code === "23514");
+    await assert.rejects(say("guest", "x".repeat(2001)), (error) => error.code === "23514");
+    await assert.rejects(
+      pool.query("INSERT INTO booking_messages (booking_id, sender, body) VALUES (999999, 'guest', 'x')"),
+      (error) => error.code === "23503",
+      "of a booking",
+    );
+
+    const save = (title, body) => pool.query("INSERT INTO message_templates (title, body) VALUES ($1, $2)", [title, body]);
+    await save("체크인 방법", "Check-in is from 3 PM.");
+    await assert.rejects(save("  ", "x"), (error) => error.code === "23514");
+    await assert.rejects(save("x".repeat(81), "x"), (error) => error.code === "22001");
+    await assert.rejects(save("x", ""), (error) => error.code === "23514");
+  });
+});
+
+test("026: guest details are a new table of one row per booking; no value changes", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("025"), ...quiet });
+    const guestId = (await pool.query(`INSERT INTO users (email, name, role) VALUES ('g@example.test', 'G', 'guest') RETURNING id`)).rows[0].id;
+    await pool.query("INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('v', 'V', 180, 4)");
+    const bookingId = (
+      await pool.query(
+        `INSERT INTO bookings (booking_number, villa_id, guest_id, check_in_date, check_out_date, nights,
+           price_per_night, total_amount, payment_status, booking_status)
+         VALUES ('BK-1', 'v', $1, '2031-07-01', '2031-07-03', 2, 180, 360, 'paid', 'confirmed') RETURNING id`,
+        [guestId],
+      )
+    ).rows[0].id;
+    const before = await snapshot(pool);
+
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("026"), ...quiet })).applied, ["026_booking_guest_details.sql"]);
+    const after = await snapshot(pool);
+    for (const table of Object.keys(before)) {
+      assert.deepEqual(sameColumnsAs(after[table], before[table]), before[table], `${table}: no earlier value changes`);
+    }
+
+    const valid = { name: "Ana Guest", phone: "+62 812-3456-7890", nationality: "ID", arrival: "15:30", requests: "A crib" };
+    const give = (change = {}, id = bookingId) => {
+      const row = { ...valid, ...change };
+      return pool.query(
+        `INSERT INTO booking_guest_details (booking_id, lead_guest_name, phone, nationality, arrival_time, special_requests)
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [id, row.name, row.phone, row.nationality, row.arrival, row.requests],
+      );
+    };
+    const refused = (code) => (error) => error.code === code;
+    await assert.rejects(give({ name: " " }), refused("23514"));
+    await assert.rejects(give({ name: "x".repeat(101) }), refused("22001"));
+    await assert.rejects(give({ phone: "0812 3456" }), refused("23514"), "international form");
+    await assert.rejects(give({ phone: "+62 812 CALL" }), refused("23514"));
+    await assert.rejects(give({ nationality: "id" }), refused("23514"));
+    await assert.rejects(give({ arrival: "24:00" }), refused("23514"));
+    await assert.rejects(give({ requests: "  " }), refused("23514"));
+    await assert.rejects(give({ requests: "x".repeat(1001) }), refused("22001"));
+    await assert.rejects(give({}, 999999), refused("23503"), "of a booking");
+    await give({ arrival: null, requests: null });
+    await assert.rejects(give(), refused("23505"), "one row per booking");
+    const [row] = (await pool.query("SELECT * FROM booking_guest_details")).rows;
+    assert.equal(row.arrival_time, null);
+    assert.ok(row.created_at && row.updated_at);
+  });
+});
+
+test("027: Google sign-in codes are a new table holding only hashes; no value changes", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("026"), ...quiet });
+    const userId = (await pool.query(`INSERT INTO users (email, name, role, google_id) VALUES ('g@example.test', 'G', 'guest', 'g-1') RETURNING id`)).rows[0].id;
+    const before = await snapshot(pool);
+
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("027"), ...quiet })).applied, ["027_google_sign_in_codes.sql"]);
+    const after = await snapshot(pool);
+    for (const table of Object.keys(before)) {
+      assert.deepEqual(sameColumnsAs(after[table], before[table]), before[table], `${table}: no earlier value changes`);
+    }
+
+    const hash = (c) => c.repeat(64);
+    const keep = ({ user = userId, code = hash("a"), challenge = hash("b"), lasts = "2 minutes" } = {}) =>
+      pool.query(
+        `INSERT INTO google_sign_in_codes (user_id, code_hash, challenge, expires_at) VALUES ($1, $2, $3, NOW() + $4::interval)`,
+        [user, code, challenge, lasts],
+      );
+    const refused = (code) => (error) => error.code === code;
+    await keep();
+    await assert.rejects(keep(), refused("23505"), "a code once");
+    await assert.rejects(keep({ code: "raw-code" }), refused("23514"), "only a SHA-256");
+    await assert.rejects(keep({ code: hash("c"), challenge: hash("B") }), refused("23514"));
+    await assert.rejects(keep({ code: hash("d"), lasts: "-1 minute" }), refused("23514"), "expires after it is made");
+    await assert.rejects(keep({ code: hash("e"), user: 999999 }), refused("23503"), "of an account");
+    const [row] = (await pool.query("SELECT * FROM google_sign_in_codes")).rows;
+    assert.equal(row.used_at, null);
+  });
+});
+
+test("028: token versions start at 0, reset links hold only hashes, and addresses are unique in any case; no value changes", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("027"), ...quiet });
+    const userId = (await pool.query(`INSERT INTO users (email, name, role) VALUES ('Mixed@Example.test', 'M', 'guest') RETURNING id`)).rows[0].id;
+    await pool.query(`INSERT INTO users (email, name, role) VALUES ('other@example.test', 'O', 'host')`);
+    const before = await snapshot(pool);
+
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("028"), ...quiet })).applied, ["028_account_management.sql"]);
+    const after = await snapshot(pool);
+    for (const table of Object.keys(before)) {
+      assert.deepEqual(sameColumnsAs(after[table], before[table]), before[table], `${table}: no earlier value changes`);
+    }
+    assert.deepEqual((await pool.query("SELECT DISTINCT token_version FROM users")).rows, [{ token_version: 0 }]);
+
+    const refused = (code) => (error) => error.code === code;
+    await assert.rejects(pool.query(`INSERT INTO users (email, name) VALUES ('MIXED@example.TEST', 'Copy')`), refused("23505"), "one account per address in any case");
+    await assert.rejects(pool.query(`UPDATE users SET token_version = -1 WHERE id = $1`, [userId]), refused("23514"));
+
+    const hash = (c) => c.repeat(64);
+    const keep = ({ user = userId, token = hash("a"), lasts = "30 minutes" } = {}) =>
+      pool.query(`INSERT INTO password_resets (user_id, email, token_hash, expires_at) VALUES ($1, 'mixed@example.test', $2, NOW() + $3::interval)`, [
+        user,
+        token,
+        lasts,
+      ]);
+    await keep();
+    await assert.rejects(keep(), refused("23505"), "a link once");
+    await assert.rejects(keep({ token: "raw-token" }), refused("23514"), "only a SHA-256");
+    await assert.rejects(keep({ token: hash("b"), lasts: "-1 minute" }), refused("23514"), "expires after it is made");
+    await assert.rejects(keep({ token: hash("c"), user: 999999 }), refused("23503"), "of an account");
+  });
+});
+
+test("029: photos get a storage id, empty for those stored before, one row per stored photo; no value changes", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("028"), ...quiet });
+    const propertyId = (
+      await pool.query(`INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('sunrise', 'Sunrise', 180, 4) RETURNING id`)
+    ).rows[0].id;
+    await pool.query(`INSERT INTO property_photos (property_id, image_url, is_cover) VALUES ($1, 'data:image/png;base64,AA', TRUE)`, [propertyId]);
+    const before = await snapshot(pool);
+
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("029"), ...quiet })).applied, ["029_photo_storage.sql"]);
+    const after = await snapshot(pool);
+    for (const table of Object.keys(before)) {
+      assert.deepEqual(sameColumnsAs(after[table], before[table]), before[table], `${table}: no earlier value changes`);
+    }
+    assert.deepEqual((await pool.query("SELECT DISTINCT storage_key FROM property_photos")).rows, [{ storage_key: null }]);
+
+    const refused = (code) => (error) => error.code === code;
+    const stored = (key) =>
+      pool.query(`INSERT INTO property_photos (property_id, image_url, storage_key) VALUES ($1, 'https://res.cloudinary.com/c/image/upload/v1/p.jpg', $2)`, [
+        propertyId,
+        key,
+      ]);
+    await stored("sentilow/0123456789abcdef01234567");
+    await assert.rejects(stored("sentilow/0123456789abcdef01234567"), refused("23505"), "one row per stored photo");
+    for (const key of ["../photo", "a b", "/leading", "trailing/", ""]) await assert.rejects(stored(key), refused("23514"), key);
+  });
+});
+
+test("030: removing a stored photo queues its removal from the storage, once; other rows are not queued; no value changes", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("029"), ...quiet });
+    const propertyId = (
+      await pool.query(`INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('sunrise', 'Sunrise', 180, 4) RETURNING id`)
+    ).rows[0].id;
+    const photo = (key) =>
+      pool.query(`INSERT INTO property_photos (property_id, image_url, storage_key) VALUES ($1, 'https://res.cloudinary.com/c/image/upload/v1/p.jpg', $2) RETURNING id`, [
+        propertyId,
+        key,
+      ]);
+    await photo("sentilow/0123456789abcdef01234567");
+    await photo(null);
+    const before = await snapshot(pool);
+
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("030"), ...quiet })).applied, ["030_photo_deletions.sql"]);
+    const after = await snapshot(pool);
+    for (const table of Object.keys(before)) {
+      assert.deepEqual(sameColumnsAs(after[table], before[table]), before[table], `${table}: no earlier value changes`);
+    }
+    const queue = async () => (await pool.query("SELECT storage_key, attempts FROM photo_deletions ORDER BY id")).rows;
+    assert.deepEqual(await queue(), [], "existing photos are not queued");
+
+    await pool.query("DELETE FROM property_photos WHERE storage_key IS NULL");
+    assert.deepEqual(await queue(), [], "a photo without a storage id is not queued");
+    await pool.query("DELETE FROM property_photos WHERE storage_key = 'sentilow/0123456789abcdef01234567'");
+    await photo("sentilow/0123456789abcdef01234567");
+    await pool.query("DELETE FROM properties WHERE id = $1", [propertyId]);
+    assert.deepEqual(await queue(), [{ storage_key: "sentilow/0123456789abcdef01234567", attempts: 0 }], "once, also when a villa goes");
+    await assert.rejects(pool.query(`INSERT INTO photo_deletions (storage_key) VALUES ('../x')`), (error) => error.code === "23514");
+  });
+});
+
+test("028 stops, changing nothing, when two accounts differ only in letter case (#90)", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("027"), ...quiet });
+    await pool.query(`INSERT INTO users (email, name) VALUES ('ann@example.test', 'A'), ('Ann@Example.test', 'B')`);
+    await assert.rejects(runMigrations(pool, { dir: await migrationsUpTo("028"), ...quiet }), /differ only in letter case[\s\S]*SELECT lower\(email\)/);
+    const columns = await pool.query(`SELECT column_name FROM information_schema.columns WHERE table_name = 'users' AND column_name = 'token_version'`);
+    assert.equal(columns.rows.length, 0, "rolled back");
+    assert.equal((await pool.query(`SELECT to_regclass('password_resets') AS t`)).rows[0].t, null);
+    assert.equal((await pool.query(`SELECT COUNT(*)::int AS n FROM users`)).rows[0].n, 2);
+  });
+});
+
 // Checksums of migrations that may already be applied somewhere. Editing one of
 // these files (even a comment) makes the production server refuse to boot, so it
 // must fail here, before deploying. Add each new file; change an existing value
@@ -1549,6 +1793,12 @@ const PINNED_CHECKSUMS = {
   "022_email_verification.sql": "171b64b411e37377322f51894feb3cdd90d8c97742518fd5f77b464cad75a4e9",
   "023_season_weekend_price.sql": "1d3db6d772c53cde21277368820ff66d467d9abbef2385bc92380980757d9e02",
   "024_email_outbox.sql": "7efc6da2294edd71732f3b29d4634381e429bfe0ae284a0d44567a91b0fcc145",
+  "025_booking_messages.sql": "95348dd81b798a01654b72f6e798461239c6db9fe833940ea7d1f350cae86901",
+  "026_booking_guest_details.sql": "8ddcbfc6e0ab8b176e028c3a45f3a3c7cf8d570c6e93bd1671f246f3e120183a",
+  "027_google_sign_in_codes.sql": "23aca09c3a3b3f5650ef2fa54c149a6f8d7dd45f7929fdc02adb67c2b3c64519",
+  "028_account_management.sql": "146b425d4e3ef2beacd523ea2def55ece02378de993b67dce2cbe0a355bfedd8",
+  "029_photo_storage.sql": "b83bdc0378e18b04e0378c58eb7602cd06f7c66e5c814c797d09674a2010c1bb",
+  "030_photo_deletions.sql": "0988a7b82879e8b03097fab96334863f9bf38c6045a1840b4fdcb40bcd77fb97",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {

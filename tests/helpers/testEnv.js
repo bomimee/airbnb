@@ -4,9 +4,12 @@
 //
 // Usage (one env per test file):
 //   const env = await startTestEnv();
-//   after(() => env.stop());
+//   after(() => env?.stop());   // env is unset when a filtered run skips this file (PLAN #26)
 //   const guest = await env.createUser();            // { id, email, token }
 //   const res = await env.api("/api/bookings", { token: guest.token, body: {...} });
+//
+// `env` sets more variables before the server is imported, after the defaults
+// below (e.g. Google sign-in's keys for its tests, which mock Google's answers).
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -18,6 +21,7 @@ import { addDays, todayInVillaTz } from "../../lib/dates.js";
 import { PAYMENT_KEY_NAMES } from "../../lib/payments/config.js";
 import { PRICE_ADVISOR_KEY_NAMES } from "../../lib/priceAdvisor/claude.js";
 import { MAIL_KEY_NAMES } from "../../lib/mailer/config.js";
+import { PHOTO_STORAGE_KEY_NAMES } from "../../lib/photoStorage/config.js";
 
 const getFreePort = () =>
   new Promise((resolve, reject) => {
@@ -29,7 +33,32 @@ const getFreePort = () =>
     });
   });
 
-export const startTestEnv = async () => {
+// pool.end() resolves once it has asked its connections to close, not once they
+// have. On Linux, stopping PostgreSQL sends "terminating connection due to
+// administrator command" to a connection still closing, and a pool with no
+// 'error' listener turns that into an uncaught exception that fails the test
+// file (first CI run, P6-2). Windows kills the server instead, so it never
+// showed there. Wait until no other connection is left before stopping.
+const waitForConnectionsToClose = async (connectionString, { timeoutMs = 5000 } = {}) => {
+  const client = new pkg.Client({ connectionString });
+  client.on("error", () => {});
+  await client.connect();
+  try {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const { rows } = await client.query(
+        `SELECT count(*)::int AS open FROM pg_stat_activity
+          WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()`,
+      );
+      if (rows[0].open === 0 || Date.now() > deadline) return;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  } finally {
+    await client.end();
+  }
+};
+
+export const startTestEnv = async ({ env: settings = {} } = {}) => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "sentilow-pg-"));
   const port = await getFreePort();
   const postgres = new EmbeddedPostgres({
@@ -63,11 +92,12 @@ export const startTestEnv = async () => {
   // own X-Forwarded-For address, so the per-address sign-up limit (P1-8)
   // applies per user, as for real guests.
   process.env.TRUST_PROXY = "loopback";
-  // Payment providers, Claude and email stay off: tests never call the network
+  // Payment providers, Claude, email and photo storage stay off: tests never call the network
   // (fake adapters only).
-  for (const key of [...PAYMENT_KEY_NAMES, ...PRICE_ADVISOR_KEY_NAMES, ...MAIL_KEY_NAMES]) {
+  for (const key of [...PAYMENT_KEY_NAMES, ...PRICE_ADVISOR_KEY_NAMES, ...MAIL_KEY_NAMES, ...PHOTO_STORAGE_KEY_NAMES]) {
     process.env[key] = "";
   }
+  Object.assign(process.env, settings);
 
   const db = await import("../../db.js");
   const { app, mailSettled } = await import("../../server.js");
@@ -181,6 +211,7 @@ export const startTestEnv = async () => {
     await new Promise((resolve) => server.close(resolve));
     await pool.end();
     await db.closePool();
+    await waitForConnectionsToClose(databaseUrl);
     await postgres.stop();
     // Retried while Windows releases the files; a temp directory left behind
     // must not fail the run.

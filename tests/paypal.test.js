@@ -573,9 +573,15 @@ test("a refund that never reached PayPal is sent again, once", async () => {
 test("a slow PayPal capture: others wait at most a few seconds, a cancel meanwhile is refused", async () => {
   const booking = await hold();
   const orderId = (await order(booking)).json.orderId;
-  paypal.nextCapture({ delayMs: 9500 });
+  // The next request goes once the capture is at PayPal, holding the server's
+  // locks (#93: not after a fixed wait, which a busy machine can outrun).
+  let reachedPayPal;
+  const atPayPal = new Promise((resolve) => {
+    reachedPayPal = resolve;
+  });
+  paypal.nextCapture({ delayMs: 9500, onStart: () => reachedPayPal() });
   const paying = capture(booking, orderId);
-  await new Promise((resolve) => setTimeout(resolve, 300));
+  await atPayPal;
 
   // Another guest asking for the same nights waits for the villa lock, then
   // is told to try again instead of hanging with a connection.

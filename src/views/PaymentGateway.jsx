@@ -5,7 +5,9 @@ import { errorOf } from "../api/client";
 import { bookingCalendarPath, bookingPath, checkoutPath } from "../utils/paths";
 import { cancellationPolicyLines, discountLabel, taxPercent } from "../utils/villaHelpers";
 import { MIN_MINUTES_LEFT_TO_PAY } from "../../lib/holds.js";
-import { CheckCircle, ChevronLeft, Clock, CreditCard, Info } from "lucide-react";
+import { CheckCircle, ChevronLeft, Clock, CreditCard, Info, Pencil } from "lucide-react";
+import { GuestDetailsForm, GuestDetailsSummary } from "../components/GuestDetails";
+import { formValuesOf, saveGuestDetails } from "../utils/guestDetailsForm";
 
 // Checkout with PayPal (PLAN P3-3), at /checkout/:bookingId (P4-1).
 //   1. The booking calendar has held the dates (POST /api/bookings); this page
@@ -19,7 +21,9 @@ import { CheckCircle, ChevronLeft, Clock, CreditCard, Info } from "lucide-react"
 //      order; the guest approves it in the PayPal window.
 //   3. onApprove has the server capture it. Only the server's answer confirms
 //      the booking; the buttons are locked while it works (#25).
-// Card details are entered at PayPal, never here.
+// Before the buttons, the guest says who is coming (PLAN P4-5), saved with the
+// hold (a fresh hold made here keeps them). Card details are entered at
+// PayPal, never here.
 
 const SDK_SCRIPT_ID = "paypal-js-sdk";
 
@@ -138,14 +142,31 @@ export default function PaymentGateway() {
   // counts from.
   // A hold this page made (requestHold): the signed-in user's own.
   const [madeHere, setMadeHere] = useState(null);
+  // Who is coming (PLAN P4-5), as saved with the hold. Kept apart from the
+  // booking, which a capture's answer replaces.
+  const [guestDetails, setGuestDetails] = useState(null);
+  const guestDetailsRef = useRef(null);
+  const [editingDetails, setEditingDetails] = useState(false);
+  // Where the form starts when the hold has none: the details given last, or
+  // the account's name. Undefined until loaded.
+  const [detailsStart, setDetailsStart] = useState(undefined);
 
-  const showHold = useCallback((held, breakdown, seenAt = Date.now()) => {
-    bookingRef.current = held;
-    holdSeenRef.current = seenAt;
-    setBooking(held);
-    setQuote(breakdown);
-    setHoldSeenAt(seenAt);
+  const keepGuestDetails = useCallback((details) => {
+    guestDetailsRef.current = details;
+    setGuestDetails(details);
   }, []);
+
+  const showHold = useCallback(
+    (held, breakdown, seenAt = Date.now()) => {
+      bookingRef.current = held;
+      holdSeenRef.current = seenAt;
+      setBooking(held);
+      setQuote(breakdown);
+      setHoldSeenAt(seenAt);
+      keepGuestDetails(held.guest_details ?? null);
+    },
+    [keepGuestDetails],
+  );
 
   // Asks the server to hold the stay on screen again (the same hold while it
   // has time left, or a fresh one). Returns the booking, or null with the
@@ -159,6 +180,8 @@ export default function PaymentGateway() {
         checkInDate: current.check_in_date,
         checkOutDate: current.check_out_date,
         guests: current.guests,
+        // A fresh hold keeps who is coming.
+        ...(guestDetailsRef.current ? { guestDetails: guestDetailsRef.current } : {}),
       },
     });
     if (!res.ok) {
@@ -171,6 +194,7 @@ export default function PaymentGateway() {
       ...res.data.booking,
       cancellation_policy: res.data.cancellationPolicy ?? null,
       cancellation_terms: res.data.cancellationTerms ?? null,
+      guest_details: res.data.guestDetails ?? null,
     };
     showHold(held, res.data.priceBreakdown);
     setMadeHere(String(held.id));
@@ -345,10 +369,31 @@ export default function PaymentGateway() {
     [apiRequest],
   );
 
-  // The PayPal buttons, rendered once the stay is held.
+  // The guest's details, saved with the hold on screen. A hold that ended or
+  // was let go meanwhile (another tab held other dates) is asked for again
+  // with them, as the PayPal button would have: the fresh hold keeps them.
+  const saveDetails = useCallback(
+    async (details) => {
+      const failure = await saveGuestDetails(apiRequest, bookingRef.current.id, details, (saved) => {
+        bookingRef.current = { ...bookingRef.current, guest_details: saved };
+        keepGuestDetails(saved);
+        setEditingDetails(false);
+      });
+      if (failure?.code !== "HOLD_NOT_LIVE") return failure;
+      guestDetailsRef.current = details;
+      // On failure requestHold says why (the dates were taken meanwhile).
+      if (await requestHold()) setEditingDetails(false);
+      return null;
+    },
+    [apiRequest, keepGuestDetails, requestHold],
+  );
+
+  // The PayPal buttons, rendered once the stay is held and the guest has said
+  // who is coming.
   const hasHold = Boolean(booking);
+  const detailsGiven = Boolean(guestDetails);
   useEffect(() => {
-    if (!paypalConfig || !hasHold || buttonsRef.current) return undefined;
+    if (!paypalConfig || !hasHold || !detailsGiven || buttonsRef.current) return undefined;
     let disposed = false;
     loadPayPal(paypalConfig.clientId, paypalConfig.currency)
       .then((paypal) => {
@@ -433,7 +478,22 @@ export default function PaymentGateway() {
       buttonsRef.current?.close?.();
       buttonsRef.current = null;
     };
-  }, [paypalConfig, hasHold, requestHold, apiRequest, capture, settle]);
+  }, [paypalConfig, hasHold, detailsGiven, requestHold, apiRequest, capture, settle]);
+
+  // Where the details form starts when the hold has none yet.
+  const needsDetailsStart = phase === "ready" && hasHold && !detailsGiven && detailsStart === undefined;
+  useEffect(() => {
+    if (!needsDetailsStart) return undefined;
+    let stale = false;
+    apiRequest("/api/account/guest-details").then((res) => {
+      if (stale) return;
+      const last = res.ok ? res.data.guestDetails : null;
+      setDetailsStart({ leadGuestName: last?.leadGuestName ?? currentUser?.name ?? "", phone: last?.phone, nationality: last?.nationality });
+    });
+    return () => {
+      stale = true;
+    };
+  }, [needsDetailsStart, apiRequest, currentUser]);
 
   // While PayPal finishes a pending capture: ask the server to check the
   // capture again (it asks PayPal), or, without an order at hand, the booking.
@@ -550,7 +610,10 @@ export default function PaymentGateway() {
 
   const holdSecondsLeft = booking?.hold_seconds_left != null ? booking.hold_seconds_left - (now - holdSeenAt) / 1000 : null;
   const holdEnded = phase === "ready" && holdSecondsLeft !== null && holdSecondsLeft <= 0;
-  const showButtons = paypalConfig && hasHold && !["unavailable", "failed"].includes(phase) && !holdEnded;
+  const showButtons = paypalConfig && hasHold && detailsGiven && !["unavailable", "failed"].includes(phase) && !holdEnded;
+  // Who is coming: asked for while the hold can be paid, shown while it is.
+  const showDetails = paypalConfig && hasHold && ["ready", "paying", "processing", "uncertain"].includes(phase) && !holdEnded;
+  const detailsFormOpen = phase === "ready" && (!detailsGiven || editingDetails);
 
   // While a payment is being taken or its outcome is unknown, the guest stays
   // here: picking dates again would replace this hold, and money already taken
@@ -645,7 +708,45 @@ export default function PaymentGateway() {
             </>
           )}
 
-          {paypalConfig && hasHold && (
+          {showDetails && (
+            <div style={{ marginBottom: "20px", paddingBottom: "20px", borderBottom: "1px solid var(--gray-200)" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px", marginBottom: "10px" }}>
+                <h4 style={{ fontSize: "16px", fontWeight: "600" }}>Who is coming</h4>
+                {detailsGiven && !detailsFormOpen && phase === "ready" && (
+                  <button
+                    className="btn btn-secondary"
+                    style={{ padding: "4px 10px", fontSize: "12.5px" }}
+                    onClick={() => setEditingDetails(true)}
+                  >
+                    <Pencil size={12} /> Edit
+                  </button>
+                )}
+              </div>
+              {detailsFormOpen ? (
+                guestDetails || detailsStart !== undefined ? (
+                  <>
+                    {!detailsGiven && (
+                      <p style={{ ...noteStyle, marginBottom: "12px" }}>
+                        So the host can welcome you, tell us who is coming. Then you pay with PayPal.
+                      </p>
+                    )}
+                    <GuestDetailsForm
+                      initial={formValuesOf(guestDetails, detailsStart)}
+                      submitLabel={detailsGiven ? "Save changes" : "Continue to payment"}
+                      onCancel={detailsGiven ? () => setEditingDetails(false) : null}
+                      onSave={saveDetails}
+                    />
+                  </>
+                ) : (
+                  <p style={noteStyle}>Loading…</p>
+                )
+              ) : (
+                guestDetails && <GuestDetailsSummary details={guestDetails} />
+              )}
+            </div>
+          )}
+
+          {paypalConfig && hasHold && detailsGiven && (
             <div
               ref={containerRef}
               aria-busy={phase === "paying"}

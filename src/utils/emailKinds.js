@@ -8,6 +8,8 @@ export const EMAIL_KIND_NAMES = {
   pre_arrival: "체크인 안내",
   host_new_booking: "새 예약 알림",
   host_booking_cancelled: "예약 취소 알림",
+  message_to_guest: "호스트 메시지 알림(게스트에게)",
+  message_to_host: "게스트 메시지 알림",
 };
 
 // When each guest email goes out and what it carries besides the host's

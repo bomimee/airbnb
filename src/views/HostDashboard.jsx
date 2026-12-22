@@ -1,11 +1,12 @@
 import { useState } from "react";
 import { createPortal } from "react-dom";
-import { useLocation, useNavigate } from "react-router";
+import { Link, useLocation, useNavigate } from "react-router";
 import { useAuth, useBookings, useVillas } from "../context/contexts";
 import AdminContent from "./AdminContent";
 import ChannelCalendars, { ChannelConflictBanner } from "../components/ChannelCalendars";
 import PaymentAttention from "../components/PaymentAttention";
 import EmailAttention from "../components/EmailAttention";
+import MessageInbox from "../components/MessageInbox";
 import RefundHistory from "../components/RefundHistory";
 import {
   TrendingUp,
@@ -17,6 +18,9 @@ import {
   Edit3,
 } from "lucide-react";
 import { dayOfMonth, firstOfMonth, monthGrid, monthParts, todayInVillaTz } from "../../lib/dates.js";
+import { countryName, whatsappLink } from "../../lib/guestDetails.js";
+import { previewOf } from "../../lib/messages.js";
+import { bookingPath } from "../utils/paths";
 import { formatUsd } from "../utils/villaHelpers";
 
 export default function HostDashboard() {
@@ -308,6 +312,7 @@ export default function HostDashboard() {
           )}
           <PaymentAttention reloadKey={attentionReload} />
           <EmailAttention reloadKey={attentionReload} />
+          <MessageInbox />
           <RefundHistory reloadKey={attentionReload} />
 
           {/* Analytics Grid */}
@@ -795,14 +800,15 @@ export default function HostDashboard() {
                             >
                               {booking.status}
                             </span>
-                            <span
+                            <Link
+                              to={bookingPath(booking.bookingNumber)}
                               style={{
                                 fontSize: "12px",
                                 color: "var(--gray-500)",
                               }}
                             >
-                              Ref: {booking.id}
-                            </span>
+                              {booking.bookingNumber}
+                            </Link>
                           </div>
 
                           <strong
@@ -824,6 +830,30 @@ export default function HostDashboard() {
                           >
                             Guest Email: <strong>{booking.userEmail}</strong>
                           </div>
+
+                          {/* Who is coming (PLAN P4-5), as the guest gave it. */}
+                          {booking.guestDetails ? (
+                            <div style={{ fontSize: "13px", color: "var(--gray-800)", marginTop: "4px", lineHeight: 1.6 }}>
+                              Lead guest: <strong>{booking.guestDetails.leadGuestName}</strong> ·{" "}
+                              {countryName(booking.guestDetails.nationality)}
+                              <br />
+                              Phone:{" "}
+                              <a href={`tel:${booking.guestDetails.phone.replace(/[^+\d]/g, "")}`}>{booking.guestDetails.phone}</a> ·{" "}
+                              <a href={whatsappLink(booking.guestDetails.phone)} target="_blank" rel="noopener noreferrer">
+                                WhatsApp
+                              </a>
+                              {" · "}Arrival: {booking.guestDetails.arrivalTime ? `${booking.guestDetails.arrivalTime} (Bali time)` : "not given"}
+                              {booking.guestDetails.specialRequests && (
+                                <div style={{ color: "var(--gray-600)", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+                                  Requests: {previewOf(booking.guestDetails.specialRequests)}
+                                </div>
+                              )}
+                            </div>
+                          ) : (
+                            <div style={{ fontSize: "12.5px", color: "var(--gray-500)", marginTop: "2px" }}>
+                              No guest details yet
+                            </div>
+                          )}
 
                           <div
                             style={{

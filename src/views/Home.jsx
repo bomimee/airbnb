@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router";
 import { useBookings, useVillas } from "../context/contexts";
-import { fallbackHueOf, formatUsd, getCoverFromPhotos } from "../utils/villaHelpers";
+import { PHOTO_WIDTH, fallbackHueOf, formatUsd, getCoverFromPhotos } from "../utils/villaHelpers";
 import { bookingCalendarPath, villaPath } from "../utils/paths";
 import { isDateString, todayInVillaTz } from "../../lib/dates.js";
 import {
@@ -164,7 +164,9 @@ export default function Home() {
           position: "relative",
           height: "85vh",
           width: "100%",
-          backgroundImage: `linear-gradient(rgba(19, 46, 39, 0.45), rgba(19, 46, 39, 0.75)), url(${heroImg})`,
+          // Quoted: the placeholder (an SVG data URL) has parentheses, which end
+          // an unquoted url() and drop the whole declaration (#101).
+          backgroundImage: `linear-gradient(rgba(19, 46, 39, 0.45), rgba(19, 46, 39, 0.75)), url("${heroImg}")`,
           backgroundSize: "cover",
           backgroundPosition: "center",
           display: "flex",
@@ -510,7 +512,7 @@ export default function Home() {
             const config = villaConfigs[villaId];
             if (!config) return null;
             const stats = getReviewStats(villaId);
-            const img = getCoverFromPhotos(propertyPhotos[villaId] || [], fallbackHueOf(villaIds, villaId), config);
+            const img = getCoverFromPhotos(propertyPhotos[villaId] || [], fallbackHueOf(villaIds, villaId), config, PHOTO_WIDTH.card);
 
             return (
               <div

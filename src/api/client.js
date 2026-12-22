@@ -31,7 +31,7 @@ export const apiFetch = async (path, { method = "GET", body, token } = {}) => {
 export const errorOf = (res, fallback) => res.data?.error || fallback;
 
 // The sign-in token, kept across reloads in this browser.
-const TOKEN_KEY = "sentilow_auth_token";
+export const TOKEN_KEY = "sentilow_auth_token";
 export const readStoredToken = () => localStorage.getItem(TOKEN_KEY);
 export const storeToken = (token) => {
   if (token) localStorage.setItem(TOKEN_KEY, token);

@@ -130,11 +130,14 @@ export default function BookingAccess({ onOpenAuth }) {
         <div style={{ paddingTop: "16px", borderTop: "1px solid var(--gray-200)", fontSize: "14px", color: "var(--gray-600)" }}>
           {authStatus === "signed-in" ? (
             <p>
-              To pay for or cancel this booking, open it from <Link to={bookingPath(booking.bookingNumber)}>your account</Link>.
+              To pay for or cancel this booking, or to message your host, open it from{" "}
+              <Link to={bookingPath(booking.bookingNumber)}>your account</Link>.
             </p>
           ) : (
             <>
-              <p style={{ marginBottom: "12px" }}>To pay for or cancel this booking, sign in with the account you booked with.</p>
+              <p style={{ marginBottom: "12px" }}>
+                To pay for or cancel this booking, or to message your host, sign in with the account you booked with.
+              </p>
               <button className="btn btn-secondary" onClick={onOpenAuth}>
                 Sign In
               </button>

@@ -46,16 +46,17 @@ if (tool === "Bash" || tool === "PowerShell") {
     block("Only the owner may create or remove .claude/allow-remote-db.");
   }
 
-  // Both use the DATABASE_URL in .env: the real server writes data on boot,
-  // `npm run migrate` changes the schema. If that is a remote database it may be
-  // the production one.
+  // All use the DATABASE_URL in .env: the real server writes data on boot,
+  // `npm run migrate` changes the schema, `npm run create-host` adds a host
+  // account (P5-3) and `npm run move-photos` rewrites photo rows (P5-4). If
+  // that is a remote database it may be the production one.
   // Matches `node` whose script (first argument after its flags, relative,
-  // absolute or quoted) is server.js or migrate.mjs, and `npm` with any flags
-  // followed by run/run-script server|migrate. Tools that merely take these
-  // files as arguments (eslint, git) are not matched.
+  // absolute or quoted) is one of these, and `npm` with any flags followed by
+  // run/run-script and one of them. Tools that merely take these files as
+  // arguments (eslint, git) are not matched.
   const touchesEnvDb =
-    /\bnode(\.exe)?["']?\s+((--?[\w-]+(=\S+)?|(-r|--require|--import|--env-file|--loader)\s+\S+)\s+)*["']?([^\s"']*[\\/])?(server\.js|migrate\.mjs)\b/.test(cmd) ||
-    /\bnpm(\.cmd)?["']?\s([^|;&\n]*\s)?(run|run-script)\s+(server|migrate)\b/.test(cmd);
+    /\bnode(\.exe)?["']?\s+((--?[\w-]+(=\S+)?|(-r|--require|--import|--env-file|--loader)\s+\S+)\s+)*["']?([^\s"']*[\\/])?(server\.js|migrate\.mjs|create-host\.mjs|move-photos-to-storage\.mjs)\b/.test(cmd) ||
+    /\bnpm(\.cmd)?["']?\s([^|;&\n]*\s)?(run|run-script)\s+(server|migrate|create-host|move-photos)\b/.test(cmd);
   if (touchesEnvDb && !existsSync(path.join(ROOT, ".claude", "allow-remote-db"))) {
     let remote = false;
     try {
@@ -68,7 +69,7 @@ if (tool === "Bash" || tool === "PowerShell") {
       remote = true;
     }
     if (remote) {
-      block("`.env` points at a remote database: server.js writes to it on boot and `npm run migrate` changes its schema. Use `npm run dev:local` (embedded local DB, migrates itself) or `npm test` instead. If the owner confirms .env is a disposable dev database they can create the empty file .claude/allow-remote-db.");
+      block("`.env` points at a remote database: server.js writes to it on boot, `npm run migrate` changes its schema, and create-host and move-photos change its rows (the owner runs those). Use `npm run dev:local` (embedded local DB, migrates itself) or `npm test` instead. If the owner confirms .env is a disposable dev database they can create the empty file .claude/allow-remote-db.");
     }
   }
 }
