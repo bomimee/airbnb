@@ -609,3 +609,28 @@ test("the scheduled sync imports every calendar and survives one failing", async
   await sync.syncAllExternalCalendars();
   assert.deepEqual((await blockRows(good.villaId)).map((r) => r.external_uid), ["scheduled"]);
 });
+
+test("stopping the sync schedule waits for the sync in progress (#122)", async () => {
+  let started = 0;
+  let finish;
+  // Every 12 ms: a timer left running would start a second sync once the first ends.
+  const stop = sync.startCalendarSyncSchedule({
+    intervalMinutes: 0.0002,
+    firstRunDelayMs: 0,
+    sync: () => {
+      started += 1;
+      return new Promise((resolve) => (finish = resolve));
+    },
+  });
+  const until = Date.now() + 5_000;
+  while (started === 0 && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(started, 1);
+  let stopped = false;
+  const stopping = stop().then(() => (stopped = true));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(stopped, false, "waits for the sync in progress");
+  finish();
+  await stopping;
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(started, 1, "no new sync after stop");
+});

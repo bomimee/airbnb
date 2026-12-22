@@ -27,6 +27,7 @@ import {
   refundView,
 } from "../services/cancellation.js";
 import { providers } from "../services/providers.js";
+import { finishBeforeExit } from "../services/inFlight.js";
 import { validInput, villaIdParam } from "../services/requests.js";
 
 const router = express.Router();
@@ -81,7 +82,7 @@ router.get("/api/bookings/:id/cancellation-preview", authenticate, async (req, r
 // refund that failed or got no answer stays for the host's retry; one through
 // a provider the server has no adapter for is recorded failed for the host
 // and never sent elsewhere. The host's `refund` choice: see cancelRequestSchema.
-router.post("/api/bookings/:id/cancel", authenticate, async (req, res) => {
+router.post("/api/bookings/:id/cancel", authenticate, finishBeforeExit(async (req, res) => {
   const input = validInput(res, cancelRequestSchema, req.body ?? {});
   if (!input) return;
   try {
@@ -176,6 +177,6 @@ router.post("/api/bookings/:id/cancel", authenticate, async (req, res) => {
     console.error("Failed to cancel booking:", error);
     res.status(500).json({ error: "Failed to cancel booking" });
   }
-});
+}));
 
 export default router;

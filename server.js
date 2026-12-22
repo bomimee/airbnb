@@ -1,7 +1,8 @@
 // The API server (PLAN P6-1): builds the Express app from the routers in
 // routes/ (shared helpers in services/, pure rules in lib/, queries in db.js)
-// and starts it. Tests import `app` and the setters below; `node server.js`
-// (and scripts/harness/dev-local.mjs) call startServer.
+// and starts it. Tests import `app` and the setters below;
+// scripts/harness/dev-local.mjs calls startServer, and `node server.js`
+// runServer (startServer, plus stopping cleanly on SIGTERM, PLAN #122).
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import express from "express";
@@ -9,7 +10,7 @@ import cors from "cors";
 import helmet from "helmet";
 import { CORS_ORIGINS, FRONTEND_ORIGIN, PORT } from "./services/config.js";
 import { providers } from "./services/providers.js";
-import { getSchemaStatus, migrateVillaConfigsToNewTables, pingDatabase } from "./db.js";
+import { closePool, getSchemaStatus, migrateVillaConfigsToNewTables, pingDatabase } from "./db.js";
 import { trustProxyFromEnv } from "./lib/clientAddress.js";
 import { makeHealthCheck } from "./lib/healthCheck.js";
 import { jsonLine, requestLog } from "./lib/requestLog.js";
@@ -20,6 +21,8 @@ import { retryUnsentRefunds } from "./lib/payments/checkout.js";
 import { photoStorageSettings } from "./lib/photoStorage/config.js";
 import { startCalendarSyncSchedule } from "./lib/channelSync.js";
 import { startJobSchedule } from "./lib/jobs.js";
+import { makeShutdown } from "./lib/shutdown.js";
+import { allFinished } from "./services/inFlight.js";
 import paymentWebhookRoutes from "./routes/paymentWebhook.js";
 import authRoutes from "./routes/auth.js";
 import villaRoutes from "./routes/villas.js";
@@ -152,6 +155,7 @@ app.use((err, req, res, _next) => {
 // never changes the schema, `npm run migrate` does), runs the boot-time data
 // jobs, then listens. Exported so scripts/harness/dev-local.mjs can boot the same
 // server against a local embedded database.
+let stopSchedules = async () => {};
 export const startServer = async (port = PORT) => {
   const { paymentAdapter, priceAdvisor, mailer, photoStorage } = providers;
   let schemaProblems;
@@ -187,14 +191,32 @@ export const startServer = async (port = PORT) => {
     console.log(`Server listening on http://localhost:${server.address().port}`);
   });
   // Other channels' calendars, every SYNC_INTERVAL_MINUTES (PLAN P1-7).
-  startCalendarSyncSchedule();
+  const stopSync = startCalendarSyncSchedule();
   // Hold expiry, stay completion, refund resends and PayPal checks (PLAN P3-4).
-  startJobSchedule({
+  const stopJobs = startJobSchedule({
     getAdapter: () => providers.paymentAdapter,
     getMailer: () => providers.mailer,
     getPhotoStorage: () => providers.photoStorage,
     frontendOrigin: FRONTEND_ORIGIN,
   });
+  stopSchedules = () => Promise.all([stopSync(), stopJobs()]);
+  return server;
+};
+
+// `node server.js`: starts the server, and on SIGTERM (Render, on every
+// deploy and restart) or SIGINT stops it without cutting off the requests,
+// money handlers, emails and job runs in progress (lib/shutdown.js,
+// services/inFlight.js, PLAN #122). A second SIGINT ends the process at once.
+export const runServer = async (port = PORT) => {
+  const server = await startServer(port);
+  const shutdown = makeShutdown({
+    server,
+    stopSchedules: () => stopSchedules(),
+    afterRequests: allFinished,
+    closePool,
+  });
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
+  process.once("SIGINT", () => shutdown("SIGINT"));
   return server;
 };
 
@@ -206,5 +228,5 @@ const isMainModule =
   process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isMainModule) {
-  startServer();
+  runServer();
 }

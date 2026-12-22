@@ -16,6 +16,7 @@ import { PaymentProviderError } from "../lib/payments/paypal.js";
 import { paypalCaptureSchema, refundRetrySchema } from "../lib/validation.js";
 import { deliverEmailsSoon } from "../services/afterAnswering.js";
 import { authenticate, requireRole } from "../services/auth.js";
+import { finishBeforeExit } from "../services/inFlight.js";
 import { bookingFor, bookingForGuest } from "../services/bookings.js";
 import { amountOf, refundView } from "../services/cancellation.js";
 import { providers } from "../services/providers.js";
@@ -55,7 +56,7 @@ const CAPTURE_REFUSED = {
 // Creates a PayPal order for the booking's stored total (PLAN P3-3). Only its
 // guest may pay; anything the client sends about amounts is ignored
 // (invariant 4). 409 when it is not a hold with enough time left to pay.
-router.post("/api/bookings/:id/paypal-order", authenticate, async (req, res) => {
+router.post("/api/bookings/:id/paypal-order", authenticate, finishBeforeExit(async (req, res) => {
   if (!providers.paymentAdapter) return res.status(503).json(PAYMENTS_OFF);
   try {
     const booking = await bookingFor(req, res, { hostToo: false });
@@ -82,7 +83,7 @@ router.post("/api/bookings/:id/paypal-order", authenticate, async (req, res) => 
     console.error("Failed to create PayPal order:", error);
     res.status(500).json({ error: "Failed to start the payment" });
   }
-});
+}));
 
 // Captures the PayPal order the guest approved and confirms the booking
 // (PLAN P3-3). Never captures for a booking that is paid already, cancelled,
@@ -103,7 +104,7 @@ const CAPTURE_ANSWERS = {
   review: [202, { message: "We are checking this payment with PayPal. The host will contact you about this booking.", code: "UNDER_REVIEW" }],
 };
 
-router.post("/api/bookings/:id/paypal-capture", authenticate, async (req, res) => {
+router.post("/api/bookings/:id/paypal-capture", authenticate, finishBeforeExit(async (req, res) => {
   if (!providers.paymentAdapter) return res.status(503).json(PAYMENTS_OFF);
   const input = validInput(res, paypalCaptureSchema, req.body);
   if (!input) return;
@@ -129,7 +130,7 @@ router.post("/api/bookings/:id/paypal-capture", authenticate, async (req, res) =
     console.error("Failed to capture PayPal order:", error);
     res.status(500).json({ error: "Failed to complete the payment" });
   }
-});
+}));
 
 // What needs the host (PLAN P3-2, #46): refunds still pending or failed, with
 // whether the retry below can send them, and payment events filed for a
@@ -264,7 +265,7 @@ const REFUND_RETRY_REFUSED = {
 // request id, for what is still owed; or one that got no answer, with the
 // same (retryRefund). `expectedAmount`: the amount the host was shown; if it
 // is no longer that, nothing is sent (409 AMOUNT_CHANGED with the new one).
-router.post("/api/refunds/:id/retry", authenticate, requireRole("host", "admin"), async (req, res) => {
+router.post("/api/refunds/:id/retry", authenticate, requireRole("host", "admin"), finishBeforeExit(async (req, res) => {
   const refundId = /^\d{1,15}$/.test(req.params.id) ? Number(req.params.id) : 0;
   if (!refundId) return res.status(400).json({ error: "Invalid refund id" });
   const input = validInput(res, refundRetrySchema, req.body ?? {});
@@ -298,6 +299,6 @@ router.post("/api/refunds/:id/retry", authenticate, requireRole("host", "admin")
     console.error("Failed to retry a refund:", error);
     res.status(500).json({ error: "Failed to retry the refund" });
   }
-});
+}));
 
 export default router;
