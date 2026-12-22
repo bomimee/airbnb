@@ -36,6 +36,7 @@ import emailRoutes from "./routes/emails.js";
 import messageRoutes from "./routes/messages.js";
 import reviewRoutes from "./routes/reviews.js";
 import hostCheckRoutes from "./routes/hostChecks.js";
+import siteRoutes from "./routes/site.js";
 
 export { setMailer, setPaymentAdapter, setPhotoStorage, setPriceAdvisor } from "./services/providers.js";
 export { mailSettled } from "./services/afterAnswering.js";
@@ -124,6 +125,7 @@ for (const routes of [
   messageRoutes,
   reviewRoutes,
   hostCheckRoutes,
+  siteRoutes,
 ]) {
   app.use(routes);
 }

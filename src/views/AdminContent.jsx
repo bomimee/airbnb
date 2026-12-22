@@ -4,6 +4,7 @@ import VillaPricingForm from "../components/VillaPricingForm";
 import CancellationPolicyForm from "../components/CancellationPolicyForm";
 import CompetitorListings from "../components/CompetitorListings";
 import EmailTexts from "../components/EmailTexts";
+import SiteSettings from "../components/SiteSettings";
 import SavedReplies from "../components/SavedReplies";
 import HostPriceCalendar from "../components/HostPriceCalendar";
 import { PHOTO_WIDTH, fallbackHueOf, photoSrc } from "../utils/villaHelpers";
@@ -20,7 +21,6 @@ import {
   CheckCircle,
   Plus,
   X,
-  Mail,
   ArrowUp,
   ArrowDown,
 } from "lucide-react";
@@ -49,8 +49,6 @@ export default function AdminContent() {
     villaConfigs,
     villaProperties,
     updateVillaConfig,
-    contactEmail,
-    saveContactEmail,
     saveVillaConfigs,
     propertyPhotos,
     propertySections,
@@ -74,8 +72,6 @@ export default function AdminContent() {
   const [statusMessage, setStatusMessage] = useState("");
   const [newAmenity, setNewAmenity] = useState("");
   const [customSpaceName, setCustomSpaceName] = useState("");
-  // The contact email changes only when this page saves the draft.
-  const [contactDraft, setContactDraft] = useState(contactEmail);
   // The gallery photos picked for deleting (their indexes), for the villa and
   // gallery they were picked in: another villa, or a photo added or removed,
   // starts with none picked, also when the page comes back to this villa.
@@ -168,7 +164,6 @@ export default function AdminContent() {
     try {
       const success = await saveVillaConfigs(villaConfigs);
       if (success) {
-        saveContactEmail(contactDraft);
         showSaved();
       } else {
         showSaveError(
@@ -1218,33 +1213,6 @@ export default function AdminContent() {
             </button>
           </div>
 
-          {/* Contact Settings */}
-          <div className="card" style={{ padding: "28px" }}>
-            <h3
-              style={{
-                fontSize: "18px",
-                marginBottom: "20px",
-                display: "flex",
-                alignItems: "center",
-                gap: "8px",
-                borderBottom: "1px solid var(--gray-200)",
-                paddingBottom: "12px",
-              }}
-            >
-              <Mail size={18} style={{ color: "var(--secondary)" }} /> 연락처
-              설정
-            </h3>
-            <div className="form-group" style={{ marginBottom: 0 }}>
-              <label>문의 이메일 (푸터에 표시)</label>
-              <input
-                type="email"
-                className="form-control"
-                value={contactDraft}
-                onChange={(e) => setContactDraft(e.target.value)}
-              />
-            </div>
-          </div>
-
           {/* Save Button */}
           <button
             className="btn btn-primary"
@@ -1266,6 +1234,8 @@ export default function AdminContent() {
         </div>
       </div>
 
+      {/* The contact email and house rules (PLAN P6-4), for every villa. */}
+      <SiteSettings />
       {/* The guest emails' opening paragraphs (PLAN P4-3), for every villa. */}
       <EmailTexts />
       {/* The host's saved replies for guest messages (PLAN P4-4). */}
