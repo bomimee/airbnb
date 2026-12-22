@@ -138,7 +138,7 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
 
 **P2-7 중 확인 (2026-12-15)**
 
-64. (T) `npm audit --omit=dev`가 운영 의존성에서 취약점 10건(critical 2, high 5, moderate 3)을 보고한다: `proxy-addr`·`body-parser`·`qs`(Express 쪽), `zod` 4.6.6 미만(큰 컬렉션 검증 때 메모리), `bcrypt`가 쓰는 `@mapbox/node-pre-gyp`·`tar`·`rimraf`·`glob`·`brace-expansion`. P2-7에서 넣은 `@anthropic-ai/sdk`는 목록에 없다. 고치지 않았다 → P5-2 (P5-2에서 일부 해결: 메이저 업그레이드 없는 `npm audit fix`로 express 4.22.2, body-parser 1.20.9, zod 4.6.7, proxy-addr 2.0.8, cors 2.8.6. 남은 7건(critical 1, high 2, moderate 4): `@mapbox/node-pre-gyp`·`tar`·`glob`·`rimraf`는 `bcrypt` 6(메이저)으로 올려야 없어지고, `qs`는 express 4.22.2가 허용하는 범위 밖 버전이 필요하다. bcrypt 6은 네이티브 모듈 설치 방식이 바뀌므로 배포 환경이 정해진 뒤 그 환경에서 설치와 기존 해시 로그인을 확인하며 따로 올린다 → P6-1) (2026-12-21 일부 해결: P6-1에서 메이저 업그레이드 없는 `npm audit fix`로 express 4.22.3·qs 6.16.3. 운영 의존성에 남은 5건은 모두 bcrypt 5의 설치 도구(`@mapbox/node-pre-gyp`·`tar`·`glob`·`rimraf`)라 bcrypt 6으로만 없어진다 → P6-3(호스팅이 정해진 뒤 그 환경에서 설치와 기존 해시 로그인을 확인하며 올린다))
+64. (T) `npm audit --omit=dev`가 운영 의존성에서 취약점 10건(critical 2, high 5, moderate 3)을 보고한다: `proxy-addr`·`body-parser`·`qs`(Express 쪽), `zod` 4.6.6 미만(큰 컬렉션 검증 때 메모리), `bcrypt`가 쓰는 `@mapbox/node-pre-gyp`·`tar`·`rimraf`·`glob`·`brace-expansion`. P2-7에서 넣은 `@anthropic-ai/sdk`는 목록에 없다. 고치지 않았다 → P5-2 (P5-2에서 일부 해결: 메이저 업그레이드 없는 `npm audit fix`로 express 4.22.2, body-parser 1.20.9, zod 4.6.7, proxy-addr 2.0.8, cors 2.8.6. 남은 7건(critical 1, high 2, moderate 4): `@mapbox/node-pre-gyp`·`tar`·`glob`·`rimraf`는 `bcrypt` 6(메이저)으로 올려야 없어지고, `qs`는 express 4.22.2가 허용하는 범위 밖 버전이 필요하다. bcrypt 6은 네이티브 모듈 설치 방식이 바뀌므로 배포 환경이 정해진 뒤 그 환경에서 설치와 기존 해시 로그인을 확인하며 따로 올린다 → P6-1) (2026-12-21 일부 해결: P6-1에서 메이저 업그레이드 없는 `npm audit fix`로 express 4.22.3·qs 6.16.3. 운영 의존성에 남은 5건은 모두 bcrypt 5의 설치 도구(`@mapbox/node-pre-gyp`·`tar`·`glob`·`rimraf`)라 bcrypt 6으로만 없어진다 → P6-3(호스팅이 정해진 뒤 그 환경에서 설치와 기존 해시 로그인을 확인하며 올린다)) (2026-12-22 해결: P6-3 4/4에서 `bcrypt` 6.0.0으로 올렸다. 해시 형식은 그대로이고, 설치 방식만 바뀌었다(`node-pre-gyp` 대신 패키지에 든 미리 빌드한 바이너리, Linux x64 glibc·musl 포함). `npm audit --omit=dev` 0건. bcrypt 5.1.1로 만든 해시(`$2b$`·`$2a$`, 한글·기호, 72바이트 넘는 비밀번호)로 로그인하는 테스트를 bcrypt 5에서 먼저 통과시킨 뒤 올렸다. Linux 설치는 CI(ubuntu)에서 확인. 개발 의존성의 Vite 경고는 #126)
 
 **P2-2 중 확인 (2026-12-15)**
 
@@ -250,6 +250,7 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
 123. (C) 사이트(정적)에 CSP가 없다. 로그인 토큰이 `localStorage`에 있어 스크립트 주입이 생기면 토큰을 읽힌다. CSP는 PayPal(`paypal.com` 스크립트·iframe), API 주소, Cloudinary(이미지·업로드)를 허용해야 하고 결제 흐름으로 확인해야 한다 → P6-4 이후(출시 뒤 가능) (1/4 보안 리뷰)
 124. (C) 출시 전 초기화 스크립트(`npm run reset-for-launch`)가 출시 뒤에도 저장소에 남는다. 운영 DB를 가리킨 터미널에서 `--apply`를 하면 실제 예약·결제·환불 기록과 게스트 계정이 지워진다. 호스트와 예약 수를 입력해야 하지만 실수를 막는 장치는 그것뿐이다 → 출시 뒤 스크립트·`lib/launchReset.js`·테스트·guard 규칙·package.json 항목을 지운다 (3/4 리뷰)
 125. (D) guard는 따옴표로 감싼 npm 스크립트 이름(`npm run "migrate"` 등)을 막지 못한다. migrate·create-host·move-photos 규칙에 남아 있다(reset-for-launch는 3/4에서 막음). guard는 보안 경계가 아니라 실수 방지다 → P6 정리 때 (3/4 리뷰)
+126. (C) 개발 의존성 `vite` 5.4(과 그 `esbuild`)에 `npm audit` 경고가 있다(critical 1, moderate 1). 개발 서버(`npm run dev`)를 네트워크에 열었을 때의 원격 코드 실행, Windows 경로 우회 등이다. 배포되는 사이트는 빌드한 정적 파일이라 해당하지 않는다. 고치려면 Vite 메이저 업그레이드(8)가 필요하다. 그때까지 `npm run dev`를 `--host`로 열지 않는다 → P6 정리 또는 출시 뒤 (P6-3 4/4)
 
 참고: `test` 브랜치에 `createApp({ env, db })` 주입 구조, 인증 복구, 마이그레이션 시도가 남아 있다. main과 갈라져 있어 병합 대상은 아니고, 설계 참고용으로만 본다.
 
@@ -1089,7 +1090,8 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
         - 테스트가 지우는 14개 테이블 모두에 행을 넣고(호스트 본인 예약·토큰 포함), 외래키 순서를 카탈로그로 확인한다. 낯선 테이블, 예전 연쇄 삭제, 쓰는 중인 연결의 세 경우도 확인한다.
         - DEPLOY: 남는 계정은 모두 소유자 것이어야 하고 아니면 게스트로 바꾼다. 채널 달력·내보내기 주소를 확인한다. PowerShell에서 실행한다.
         - 남은 것은 #124·#125.
-    - 4/4 bcrypt 6(#64, Linux에서 설치와 기존 해시 로그인 확인).
+    - 4/4 bcrypt 6(#64 해결). `bcrypt` 5.1.1 → 6.0.0. 바뀐 것은 설치 방식뿐이다(패키지에 든 미리 빌드한 바이너리, Render·CI의 Linux x64 포함). 운영 의존성 취약점 0건.
+      - [tests/accounts.test.js](../tests/accounts.test.js): bcrypt 5.1.1로 만든 해시 네 개(`$2b$`·`$2a$`, 한글·기호, 80바이트)로 로그인되고 틀린 비밀번호는 401, 72바이트 한도 동작도 같다, 새 해시는 `$2b$10$`. bcrypt 5에서 먼저 통과시킨 뒤 올렸다.
     - 1/4 보안 리뷰(심각 없음): health check가 DB를 물으면 Neon이 잠들지 못함 → Render용은 DB 없이, DB는 `/api/health/db`. `TRUST_PROXY` 확인 전에는 채널 달력 연결과 live 전환을 하지 않는다고 문서에 명시. 출시 뒤 `.env`는 dev 브랜치, 운영 DB 명령은 터미널 변수로, 운영 DB로 로컬 서버 금지(README에서 `npm run server` 줄 제거). 분쟁 웹훅 이벤트 3개. 오류 줄에 `code`·`constraint`·`status`·`issue`·`debugId`. health check 상태를 `onChange` 전에 정리, 단조 시계. 남은 것은 #122·#123.
     - Sentry: 계정이 필요해 보류한다(소유자 결정). 그동안 오류는 Render 로그의 `unhandled-error` 줄과 `/api/health/db`로 본다.
 - [ ] **P6-4 정책·법적 페이지.** 취소·환불 정책 페이지를 **설정값에서 생성**해 코드와 문구가 어긋나지 않게 한다(푸터의 "14 days" 포함). 이용약관, 개인정보 처리방침, 하우스 룰.
@@ -1165,3 +1167,4 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
 - 2026-12-22 · P6-3 1/4 · Render 배포 설정. D16(Render·싱가포르, Neon 싱가포르). `render.yaml`(API 1대 `0.5c-512mb`, CI 통과 뒤 자동 배포, 사이트 정적·SPA rewrite #85 해결), `.node-version` 24(CI도 사용), `/api/health`(프로세스, Render용)·`/api/health/db`(DB, 5초 캐시·3초 제한), `X-Request-Id`와 운영 요청 로그 JSON(라우트 패턴만), 서버 오류 JSON 줄, `docs/DEPLOY.md`, README 정리. 보안 리뷰: 심각 없음, 중요 5건 반영(Neon이 잠들 수 있게 health를 둘로, `TRUST_PROXY` 확인 전 채널·live 금지, 출시 뒤 `.env`는 dev, 분쟁 이벤트, 오류 필드). 새 항목 #122(SIGTERM)·#123(사이트 CSP) · passed 592 · failed 0 · todo 0 · 소유자: Render 가입·Blueprint·환경변수(DEPLOY.md), 🔶 Sentry 보류
 - 2026-12-22 · P6-3 2/4 · `TRUST_PROXY` 확인. 호스트 대시보드가 `GET /api/host/request-address`(호스트만, 자기 요청만)를 평소대로 한 번, 가짜 `X-Forwarded-For`로 한 번 불러 설정이 맞는지·작은지·큰지와 맞는 값을 보여 준다. 판정은 실제 Express로 프록시 1~3개 × 설정 5가지를 흉내 내 확인. 화면 확인(로컬 정상, loopback 경고). passed 595 · failed 0 · todo 0 · 소유자: 배포 뒤 대시보드에서 확인(DEPLOY.md 5번)
 - 2026-12-22 · P6-3 3/4 · 출시 전 초기화(D1). `lib/launchReset.js`(지우는 14개·남기는 14개 테이블, 게스트 계정만 삭제, 한 트랜잭션), `npm run reset-for-launch`(기본 미리보기, `--apply`는 터미널에서 DB 호스트와 예약 수 입력). 초기화가 대상 DB를 직접 확인한다: 테이블 잠금, 낯선 테이블 거부, 남길 행 수가 바뀌면 되돌림. guard가 에이전트의 실행을 막는다. DEPLOY.md "출시 전 초기화". booking-reviewer: 꼭 고칠 것 없음, 중요 6건 반영. 새 항목 #124(출시 뒤 스크립트 제거)·#125 · passed 602 · failed 0 · todo 0 · 소유자: 출시 직전 백업 뒤 실행(DEPLOY.md), 남는 계정이 모두 본인 것인지 확인
+- 2026-12-22 · P6-3 4/4 · bcrypt 6(#64 해결). `bcrypt` 5.1.1 → 6.0.0(설치 방식만 바뀜: 패키지에 든 미리 빌드한 바이너리). 운영 의존성 `npm audit` 0건. bcrypt 5로 만든 해시 네 종류로 로그인하는 테스트를 bcrypt 5에서 먼저 통과시킨 뒤 올렸다. 새 항목 #126(개발 의존성 Vite) · passed 603 · failed 0 · todo 0 · 소유자 할 일 없음

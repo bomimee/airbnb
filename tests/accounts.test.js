@@ -6,6 +6,8 @@
 //     answer never says whether there is an account;
 //   - a new password ends every sign-in made before it (users.token_version);
 //   - an address is one account whatever its letter case (#90);
+//   - passwords hashed by bcrypt 5 still sign in after the move to bcrypt 6
+//     (#64);
 //   - the per-address sign-in limit counts failed sign-ins only, and many
 //     failures on a host account email the host (#97);
 //   - `npm run create-host` makes the host account (lib/hostAccounts.js), and
@@ -112,6 +114,40 @@ test("an address is one account whatever its letter case (#90)", async () => {
   );
   const index = await env.pool.query("SELECT indexdef FROM pg_indexes WHERE tablename = 'users' AND indexname = 'users_email_lower'");
   assert.match(index.rows[0]?.indexdef ?? "", /UNIQUE.*lower/i);
+});
+
+// Hashes made by bcrypt 5.1.1 (cost 10), the version every stored password was
+// hashed with until P6-3 4/4 moved to bcrypt 6 (#64). Accounts keep these, so
+// the bcrypt in use must accept them. The passwords are test values.
+const BCRYPT5_HASHES = [
+  ["fixture-password-123", "$2b$10$rOGxKAkoZH715KK0j0hKXuB8A4KFzhlZ95GPDT/iB8QL5rMgZl7MW"],
+  ["비밀번호-ünïcode-✓", "$2b$10$iIczJDi3BsHbB9gmTojOJeyJvMVzDtpRz3.7y1fkCPYzfNIHFt4my"],
+  // 80 bytes: bcrypt reads the first 72.
+  ["x".repeat(80), "$2b$10$ktT7o1Oj3gOjk3uuUi3Mce.SNmzEVr4OW0IkaFjW8IUCvb4rG3Gyi"],
+  // The same hash with the $2a$ prefix that other tools write.
+  ["fixture-password-123", "$2a$10$rOGxKAkoZH715KK0j0hKXuB8A4KFzhlZ95GPDT/iB8QL5rMgZl7MW"],
+];
+
+test("passwords hashed by bcrypt 5 still sign in, and wrong ones do not (#64)", async () => {
+  for (const [password, hash] of BCRYPT5_HASHES) {
+    const account = await signUp();
+    await env.pool.query("UPDATE users SET password_hash = $1 WHERE id = $2", [hash, account.id]);
+    const signedIn = await login(account.email, password);
+    assert.equal(signedIn.status, 200, `${hash.slice(0, 7)} ${signedIn.text}`);
+    assert.equal((await me(signedIn.json.token)).status, 200);
+    assert.equal((await login(account.email, `${password}!`)).status, password.length > 72 ? 200 : 401);
+    assert.equal((await login(account.email, GOOD_PASSWORD)).status, 401);
+  }
+  // The 72-byte limit is the same as before: the first 72 bytes are the password.
+  const long = await signUp();
+  await env.pool.query("UPDATE users SET password_hash = $1 WHERE id = $2", [BCRYPT5_HASHES[2][1], long.id]);
+  assert.equal((await login(long.email, "x".repeat(72))).status, 200);
+  assert.equal((await login(long.email, "x".repeat(71))).status, 401);
+
+  // New hashes are bcrypt's own format at the configured cost.
+  const fresh = await signUp();
+  const { rows } = await env.pool.query("SELECT password_hash FROM users WHERE id = $1", [fresh.id]);
+  assert.match(rows[0].password_hash, /^\$2b\$10\$[./A-Za-z0-9]{53}$/);
 });
 
 test("a reset link goes only to an account's address, and the answer never says whether there is one", async () => {
