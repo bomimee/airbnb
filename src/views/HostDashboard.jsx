@@ -6,6 +6,7 @@ import AdminContent from "./AdminContent";
 import ChannelCalendars, { ChannelConflictBanner } from "../components/ChannelCalendars";
 import PaymentAttention from "../components/PaymentAttention";
 import EmailAttention from "../components/EmailAttention";
+import ProxyCheck from "../components/ProxyCheck";
 import MessageInbox from "../components/MessageInbox";
 import RefundHistory from "../components/RefundHistory";
 import {
@@ -314,6 +315,7 @@ export default function HostDashboard() {
           <EmailAttention reloadKey={attentionReload} />
           <MessageInbox />
           <RefundHistory reloadKey={attentionReload} />
+          <ProxyCheck />
 
           {/* Analytics Grid */}
           <div
