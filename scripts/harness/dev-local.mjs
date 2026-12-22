@@ -16,8 +16,15 @@
 // Photo uploads are off (P5-4): Cloudinary keys in .env are blanked.
 // `npm run dev:local -- --cloudinary` keeps them and uploads to the folder
 // "<CLOUDINARY_FOLDER>-dev", apart from the site's photos.
-import { existsSync } from "node:fs";
+//
+// `npm run e2e` starts this with --e2e (PLAN P6-5): a database made afresh in
+// .test-tools/e2e-db on every run (PostgreSQL on port 54339 unless
+// DEV_PG_PORT says otherwise), seeded as above, and payments taken by the
+// in-memory stand-in for PayPal the API tests use (lib/payments/fake.js: no
+// keys, no network). It never uses PayPal, Claude or Cloudinary.
+import { existsSync, rmSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
 import EmbeddedPostgres from "embedded-postgres";
 import bcrypt from "bcrypt";
@@ -27,7 +34,13 @@ import { devLocalAdvisorEnv } from "../../lib/priceAdvisor/claude.js";
 import { devLocalMailEnv } from "../../lib/mailer/config.js";
 import { devLocalPhotoStorageEnv } from "../../lib/photoStorage/config.js";
 
-const PG_PORT = Number(process.env.DEV_PG_PORT || 54329);
+const e2e = process.argv.includes("--e2e");
+const realServices = ["--paypal-sandbox", "--claude", "--cloudinary"].filter((flag) => process.argv.includes(flag));
+if (e2e && realServices.length > 0) {
+  console.error(`[dev-local] --e2e runs without real services; leave out ${realServices.join(", ")}`);
+  process.exit(1);
+}
+const PG_PORT = Number(process.env.DEV_PG_PORT || (e2e ? 54339 : 54329));
 
 // Set before .env is read: dotenv never overrides a variable that exists, so
 // the database in .env is never used here.
@@ -42,16 +55,31 @@ try {
   const photos = devLocalPhotoStorageEnv(process.env, { cloudinary: process.argv.includes("--cloudinary") });
   // Blank, not deleted: db.js and server.js call dotenv.config() again.
   Object.assign(process.env, payment.overrides, advisor.overrides, mail.overrides, photos.overrides);
-  console.log(`[dev-local] ${payment.notice}`);
-  console.log(`[dev-local] ${advisor.notice}`);
+  if (e2e) {
+    console.log("[dev-local] e2e: payments by the in-memory PayPal stand-in; price advice and photo uploads off");
+  } else {
+    console.log(`[dev-local] ${payment.notice}`);
+    console.log(`[dev-local] ${advisor.notice}`);
+  }
   console.log(`[dev-local] ${mail.notice}`);
-  console.log(`[dev-local] ${photos.notice}`);
+  if (!e2e) console.log(`[dev-local] ${photos.notice}`);
 } catch (error) {
   console.error(`[dev-local] ${error.message}`);
   process.exit(1);
 }
 
-const dataDir = path.resolve(".test-tools", "dev-db");
+// In the repository's .test-tools, wherever this is started from (--e2e deletes it).
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+const dataDir = path.join(repoRoot, ".test-tools", e2e ? "e2e-db" : "dev-db");
+if (e2e) {
+  // Every run starts from the seed alone. Left in place afterwards, to look at.
+  try {
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5 });
+  } catch (error) {
+    console.error(`[dev-local] could not clear ${dataDir} (${error.code}): is PostgreSQL from an earlier e2e run still running?`);
+    process.exit(1);
+  }
+}
 const postgres = new EmbeddedPostgres({
   databaseDir: dataDir,
   user: "postgres",
@@ -91,7 +119,12 @@ await pool.query(
 );
 await pool.end();
 
-const { startServer } = await import("../../server.js");
+const { setPaymentAdapter, startServer } = await import("../../server.js");
+if (e2e) {
+  const { createFakePayPal } = await import("../../lib/payments/fake.js");
+  // `mode` is only printed: it says that no PayPal is involved.
+  setPaymentAdapter({ ...createFakePayPal({ webhooks: false }), mode: "stand-in for e2e tests (no keys, no network)" });
+}
 startServer();
 
 const shutdown = async () => {

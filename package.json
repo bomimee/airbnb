@@ -15,6 +15,7 @@
     "reset-for-launch": "node scripts/reset-for-launch.mjs",
     "test": "node scripts/harness/run-tests.mjs",
     "verify": "node scripts/harness/verify.mjs",
+    "e2e": "playwright test",
     "dev:local": "node scripts/harness/dev-local.mjs",
     "dev:local:paypal": "node scripts/harness/dev-local.mjs --paypal-sandbox"
   },
@@ -35,6 +36,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
+    "@playwright/test": "^1.66.1",
     "@types/react": "^19.2.14",
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^4.3.3",

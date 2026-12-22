@@ -257,6 +257,9 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
 130. (B) 확정 메일이 "You can cancel online from your booking page"라고 쓰지만(`lib/mailer/bookingEmails.js`), 예약 페이지(`/bookings/:number`)는 My bookings로 안내만 한다. 취소는 `/account`에서만 된다. 메일 문구를 고치거나 예약 페이지에 취소를 붙인다 → 출시 전 (P6-4 2/2 리뷰)
 131. (B) 계정을 닫는 경로가 없다. 개인정보 처리방침은 "요청하면 닫는다"고 적었다. `bookings.guest_id`가 `ON DELETE CASCADE`(001)라 DB에서 users 행을 지우면 남겨야 할 예약 기록까지 지워진다(환불 행이 있으면 외래키로 실패). 지우지 말고 이름·주소·비밀번호를 비우는 익명화 경로를 만든다. 그때까지 소유자는 users 행을 직접 지우지 않는다 → 출시 뒤 (P6-4 2/2 리뷰)
 132. (D) 요청 수 제한 기록(`rate_limit_events`)은 새 기록이 생길 때만 24시간 지난 것을 지운다. 요청이 없으면 더 오래 남는다(개인정보 처리방침은 "보통 하루"). 매일 도는 정리 작업에 넣는다 → 출시 뒤 (P6-4 2/2 리뷰)
+133. (C) 홈 검색을 빌라 목록이 오기 전에 누르면 "Our villas sleep up to 0 guests. Please choose fewer guests."가 뜨고 고른 날짜가 지워진다. [src/views/Home.jsx](../src/views/Home.jsx) `handleSearchAvailability`에서 `villaIds`가 비어 있으면 `villaIds.some(fitsGroup)`이 false라 정원 초과로 판정한다. 느린 연결에서 바로 검색한 게스트가 겪는다. 목록이 올 때까지 버튼을 막거나 기다렸다 판정한다. E2E는 빌라 카드가 보인 뒤에 검색한다 → 출시 전 (P6-5 E2E에서 발견)
+134. (D) CI `verify` 작업의 실패 때 TAP 보관 단계(`path: .test-tools/last-test-run.tap`)에 `include-hidden-files: true`가 없다. `actions/upload-artifact`는 v4.4부터 점으로 시작하는 경로를 기본으로 빼므로 artifact가 비어 있을 수 있다(P6-5의 `e2e` 작업은 넣었다). 옵션을 넣고 실패한 실행에서 받아지는지 확인한다 → 다음 CI 손볼 때 (P6-5에서 발견)
+135. (D) Windows에서 `npm run e2e`의 API가 한 번 "Postgres init script failed … CreateFileMapping(… e2e-db)"로 뜨지 않았다(여섯 번 중 한 번, 바로 다시 돌리니 통과). Playwright가 Windows에서는 서버를 `taskkill /T /F`로 끄므로, 이전 실행의 PostgreSQL 공유 메모리가 늦게 풀린 것으로 보인다. 실행마다 다른 데이터 폴더를 쓰면 이름이 겹치지 않는다. CI(Linux)는 SIGINT로 정상 종료한다 → 다시 보이면 (P6-5)
 
 참고: `test` 브랜치에 `createApp({ env, db })` 주입 구조, 인증 복구, 마이그레이션 시도가 남아 있다. main과 갈라져 있어 병합 대상은 아니고, 설계 참고용으로만 본다.
 
@@ -1113,7 +1116,26 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
       - 푸터: 취소 정책·하우스 룰·약관·개인정보 링크, 저작권 줄에 운영 주체. 하드코딩한 "No smoking" 줄은 하우스 룰 링크로 바꿨다. 결제 버튼 아래 "결제하면 약관·하우스 룰·취소 정책에 동의" 한 줄(새 탭 링크). 결제 키가 없는 `dev:local`에서는 버튼과 함께 숨겨져 화면 확인은 못 했다.
       - booking-reviewer(문구를 코드와 대조): 무작위 정책 2만 개 × 체크인 1~45일 전에서 `describeCancellationPolicy`와 `cancellationOutcome`이 모두 일치. 꼭 고칠 것 2건 반영(모든 방문자가 Google Fonts를 불러오는데 "Google 로그인 때만"이라 썼음 → 처리자에 추가, 확정 메일 링크의 예약 페이지에서 취소된다고 썼음 → My bookings). 중요 8건 반영(로딩·오류 표시, 보안 기록 보관 기간 "보통 하루", 게스트 요청으로 호스트가 취소하면 정책대로, 약관 변경은 기존 예약의 금액·정책을 바꾸지 않음, Render 정적 사이트는 싱가포르 한정이 아님, 계정 삭제 경로가 없어 "요청하면 닫는다"로, PayPal 분쟁 기록 수집, 요약에 정책이 없을 때의 동의 문구). 코드 쪽 문제는 #129~#132.
       - 소유자: 약관·개인정보 처리방침 초안 검토(법률 자문 아님). 고치면 `POLICIES_UPDATED`도 바꾼다.
-- [ ] **P6-5 E2E.** Playwright로 "검색 → 예약 → (가짜 결제) → 조회 → 취소" 한 줄기 테스트를 `dev:local` 위에서 실행.
+- [x] **P6-5 E2E.** Playwright로 "검색 → 예약 → (가짜 결제) → 조회 → 취소" 한 줄기 테스트를 `dev:local` 위에서 실행.
+    - `npm run e2e`([e2e/booking.spec.js](../e2e/booking.spec.js), [playwright.config.js](../playwright.config.js)). Playwright가 API를 `dev-local --e2e`로 띄운다:
+      - DB는 실행마다 지우고 새로 만든다(`.test-tools/e2e-db`, 포트 54339). 시드 계정·빌라는 `dev:local`과 같다.
+      - 결제는 API 테스트가 쓰는 메모리 안의 가짜 PayPal([lib/payments/fake.js](../lib/payments/fake.js), 키·네트워크 없음)이 받는다.
+      - `.env`의 결제·Claude·메일·사진 키는 `dev:local`처럼 비운다. `--paypal-sandbox`·`--claude`·`--cloudinary`와 함께 쓰면 시작하지 않는다.
+      - 사이트는 배포와 같은 빌드를 `vite preview`로 띄운다(5174, API 4100). Vite 개발 서버는 켜 둔 `npm run dev`와 의존성 캐시를 같이 써서 첫 실행에 멈췄다.
+    - 브라우저가 받는 `https://www.paypal.com/sdk/js`는 가짜 SDK([e2e/support/paypal-sdk-stand-in.js](../e2e/support/paypal-sdk-stand-in.js))로 답한다. 결제 화면의 실제 코드(`createOrder` → 주문 API, `onApprove` → capture API)가 그대로 돌고, PayPal 창만 버튼 하나로 바뀐다. 다른 외부 요청(Google Fonts)은 막는다.
+    - 한 줄기(45일 뒤 2박, Sunrise):
+      - 홈 검색 → "Book Now" → 달력에서 로그인 → 홀드. 결제 화면 합계 = 달력 견적.
+      - 손님 정보 → 가짜 결제 → "Booking confirmed".
+      - 같은 날짜 검색이 "Not available".
+      - My Reservations → 예약 페이지: Confirmed, 2박, PayPal 결제 줄 = 견적, 지금 취소하면 전액.
+      - My bookings에서 취소: 확인 창 환불액 = 결제액, "환불을 보냈다" 문구(환불이 `succeeded`일 때만 나온다).
+      - 예약 페이지: Cancelled, 환불 "Sent", 결제 "Paid, then refunded". 같은 날짜가 다시 "Available".
+      - 금액은 화면마다 표기가 달라($453, $453.00) 숫자로 비교한다.
+    - 조회는 로그인한 계정 경로다. 로그인 없이 번호·메일로 찾는 길(P4-2, 링크가 콘솔에 찍힘)은 이 테스트에 없다.
+    - CI에 `e2e` 작업을 더했다(Chromium을 받아 `npm run e2e`, 실패하면 리포트·trace를 artifact로). 로컬은 이 컴퓨터의 Chrome을 쓴다. `verify`에는 넣지 않았다.
+    - 같은 서버에서 3회 연속을 포함해 여러 번 통과(테스트 10~27초, 빌드·DB 준비 포함 1.5~3분). Windows에서 한 번 API가 뜨지 않았다(#135).
+    - 리뷰(일반 에이전트): 꼭 고칠 것 없음. 반영: 결제 줄 금액 확인, `--e2e` 안내 문구, DB 폴더를 저장소 기준으로, CI에서 서버 출력 남김.
+    - 발견: #133(빌라 목록 전에 검색하면 "0명까지"), #134(CI verify의 TAP 보관에 숨김 파일 옵션 없음), #135.
 
 ### P7 — 선택
 
@@ -1189,3 +1211,4 @@ P0-2 전에는 게스트의 취소 요청이 모두 403이었다. P0-2로 게스
 - 2026-12-22 · #122 · SIGTERM 정상 종료(P6-3 마무리). `lib/shutdown.js`: 타이머 정지 → 새 연결 거부(쉬는 연결은 바로 닫음) → 돈이 오가는 핸들러·응답 뒤 메일·진행 중인 작업 실행을 기다림(`services/inFlight.js`, 게스트가 떠나도 핸들러는 기다림) → 풀 닫기 → 0, 25초 넘으면 남은 것을 로그에 남기고 1. 정기 작업·채널 동기화의 정지 함수가 진행 중인 실행을 기다린다. 따로 ESLint가 편집기 확장의 `.github/modernize` 폴더를 건너뛴다(별도 커밋). booking-reviewer: 꼭 고칠 것 없음, 중요 2건 반영. 새 항목 #127 · passed 611 · failed 0 · todo 0 · P6-3 체크(남은 것은 소유자의 배포 절차, DEPLOY.md)
 - 2026-12-22 · P6-4 1/2 · 문의 이메일과 하우스 룰을 서버에 두고 호스트가 고친다. 031 `site_settings`(한 행, 없어지면 기본값으로 되살림), `GET /api/site-settings`(누구나)·`PUT`(호스트·관리자, 규칙 1~30개·한 줄 300자·제어 문자 거부), 호스트 화면 "연락처·하우스 룰" 카드, 푸터는 서버 값(불러오지 못하면 기본 주소). 출시 전 초기화가 이 표를 남긴다. 리뷰(일반 에이전트): 꼭 고칠 것 1·중요 3 반영. 새 항목 #128 · passed 617 · failed 0 · todo 0 · 소유자: 031 적용, 배포 뒤 실제 문의 이메일 입력, 🔶 푸터 전화번호(#128)
 - 2026-12-22 · P6-4 2/2 · 정책 페이지 네 개(`/cancellation-policy`는 빌라 정책에서 문구 생성, `/house-rules`, `/terms`·`/privacy` 초안, 운영 주체 HCK Partners group), 푸터 링크, 결제 버튼 아래 동의 문구. booking-reviewer: 문구를 코드와 대조, 꼭 고칠 것 2·중요 8 반영. 새 항목 #129~#132 · passed 618 · failed 0 · todo 0 · P6-4 체크 · 소유자: 약관·개인정보 초안 검토
+- 2026-12-22 · P6-5 · Playwright E2E(`npm run e2e`). `dev-local --e2e`(실행마다 새 DB, 메모리 안의 가짜 PayPal, 실제 서비스 플래그 거부), 빌드한 사이트(`vite preview`), 브라우저의 PayPal 스크립트는 가짜 SDK. 검색 → 홀드 → 결제(합계 = 견적) → 같은 날짜 막힘 → 예약 조회 → My bookings에서 취소·전액 환불 → 환불 Sent → 날짜 다시 열림. CI `e2e` 작업 추가. 리뷰(일반 에이전트) 꼭 고칠 것 없음, 지적 4건 반영. 새 항목 #133(빌라 목록 전 검색), #134(CI TAP 보관), #135(Windows에서 한 번 DB가 안 뜸) · passed 618 · failed 0 · todo 0 · E2E 통과 · 소유자 할 일 없음(CI의 `e2e` 작업은 이 PR에서 처음 돈다). 다음은 "P6-5 전"으로 잡혀 있던 #115
