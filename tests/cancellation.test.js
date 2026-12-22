@@ -10,6 +10,7 @@ import {
   cancellationOutcome,
   cancellationPolicyError,
   cancellationPolicyFor,
+  describeCancellationPolicy,
   normalizeCancellationPolicy,
   policyRefund,
   readCancellationPolicy,
@@ -307,4 +308,42 @@ test("the booking screen words a quote's policy from its dates and refunds", asy
     "No refund after that",
   ]);
   assert.deepEqual(cancellationPolicyLines(cancellationPolicyFor("2031-07-08", "2031-07-05", D3, 100.5)), ["No refund if cancelled"]);
+});
+
+test("the cancellation policy page words each villa's policy by days before check-in (P6-4)", () => {
+  assert.deepEqual(describeCancellationPolicy(D3), [
+    "14 days or more before check-in: full refund",
+    "7 to 13 days before check-in: full refund except the first night",
+    "Less than 7 days before check-in: no refund",
+  ]);
+  // The page says what the refund code does on each boundary day.
+  assert.deepEqual(
+    [14, 13, 7, 6].map((days) => tierFor(days, D3) ?? null),
+    [D3.tiers[0], D3.tiers[1], D3.tiers[1], null],
+  );
+  assert.deepEqual(describeCancellationPolicy(HALF), [
+    "14 days or more before check-in: full refund",
+    "7 to 13 days before check-in: 50% refund",
+    "Less than 7 days before check-in: no refund",
+  ]);
+  const steps = {
+    tiers: [
+      { daysBefore: 8, refundRate: 1 },
+      { daysBefore: 7, refundRate: 0.5, keepFirstNight: true },
+      { daysBefore: 1, refundRate: 0.25, keepFirstNight: true },
+    ],
+  };
+  assert.equal(cancellationPolicyError(steps), null);
+  assert.deepEqual(describeCancellationPolicy(steps), [
+    "8 days or more before check-in: full refund",
+    "7 days before check-in: 50% refund after the first night",
+    "1 to 6 days before check-in: 25% refund after the first night",
+    "Less than 1 day before check-in: no refund",
+  ]);
+  assert.deepEqual(describeCancellationPolicy(LEGACY), [
+    "8 days or more before check-in: full refund",
+    "2 to 7 days before check-in: 50% refund",
+    "Less than 2 days before check-in: no refund",
+  ]);
+  assert.deepEqual(describeCancellationPolicy({ tiers: [] }), ["No refund at any time"]);
 });

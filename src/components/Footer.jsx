@@ -1,7 +1,9 @@
-import { useNavigate } from "react-router";
+import { Link, useNavigate } from "react-router";
 import { useVillas } from "../context/contexts";
 import { MapPin, Phone, Mail } from "lucide-react";
-import { STAY_TIMES, VILLA_ADDRESS } from "../../lib/site.js";
+import { OPERATOR_NAME, SITE_NAME, STAY_TIMES, VILLA_ADDRESS } from "../../lib/site.js";
+
+const policyLink = { color: "var(--gray-300)", textDecoration: "none" };
 
 export default function Footer() {
   const { contactEmail, villaIds, villaConfigs } = useVillas();
@@ -265,9 +267,17 @@ export default function Footer() {
           >
             <li>Check-in: {STAY_TIMES.checkInFrom}</li>
             <li>Check-out: {STAY_TIMES.checkOutBy}</li>
-            {/* Each villa has its own policy, which the host edits (#75): shown with every quote and booking. */}
-            <li>Cancellation: see the policy shown with your booking</li>
-            <li>No smoking inside villas</li>
+            {/* Each villa has its own policy (#75) and the host writes the house rules: the pages show them (P6-4). */}
+            <li>
+              <Link to="/cancellation-policy" style={policyLink}>
+                Cancellation policy
+              </Link>
+            </li>
+            <li>
+              <Link to="/house-rules" style={policyLink}>
+                House rules
+              </Link>
+            </li>
           </ul>
         </div>
       </div>
@@ -280,12 +290,15 @@ export default function Footer() {
           style={{ fontSize: "12px", color: "var(--gray-500)" }}
         >
           <p>
-            &copy; {new Date().getFullYear()} Sentilow Bali. All rights
-            reserved.
+            &copy; {new Date().getFullYear()} {SITE_NAME}, operated by {OPERATOR_NAME}.
           </p>
           <div style={{ display: "flex", gap: "20px" }}>
-            <span>Privacy Policy</span>
-            <span>Terms of Service</span>
+            <Link to="/privacy" style={{ color: "inherit" }}>
+              Privacy Policy
+            </Link>
+            <Link to="/terms" style={{ color: "inherit" }}>
+              Terms of Service
+            </Link>
           </div>
         </div>
       </div>
