@@ -3,6 +3,7 @@
 import express from "express";
 import { handleWebhookEvent } from "../lib/payments/checkout.js";
 import { deliverEmailsSoon } from "../services/afterAnswering.js";
+import { finishBeforeExit } from "../services/inFlight.js";
 import { providers } from "../services/providers.js";
 
 const router = express.Router();
@@ -23,7 +24,7 @@ const parseJsonOrNull = (text) => {
 //        asked: PayPal retries (#30)
 //   400  not a JSON object    401  signature not confirmed by PayPal
 //   500  handling failed: PayPal retries; a handled event is stored once
-router.post("/api/webhooks/paypal", express.raw({ type: () => true, limit: "1mb" }), async (req, res) => {
+router.post("/api/webhooks/paypal", express.raw({ type: () => true, limit: "1mb" }), finishBeforeExit(async (req, res) => {
   const adapter = providers.paymentAdapter;
   if (!adapter || !adapter.canVerifyWebhooks) {
     console.error("[payments] PayPal webhook received, but PayPal or PAYPAL_WEBHOOK_ID is not configured");
@@ -52,7 +53,7 @@ router.post("/api/webhooks/paypal", express.raw({ type: () => true, limit: "1mb"
     console.error("[payments] PayPal webhook handling failed:", error);
     res.status(500).json({ error: "Webhook handling failed" });
   }
-});
+}));
 
 
 export default router;

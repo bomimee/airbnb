@@ -3,6 +3,7 @@ import { VillasContext, useAuth } from "./contexts";
 import { apiFetch, errorOf } from "../api/client";
 import { mergeVillaConfigs, villaPricingOf } from "../utils/villaHelpers";
 import { uploadPhoto } from "../utils/photos";
+import { DEFAULT_CONTACT_EMAIL } from "../../lib/site.js";
 
 const mapServerReview = (r) => ({
   id: r.id,
@@ -30,9 +31,10 @@ export const VillasProvider = ({ children }) => {
   const [propertyPhotos, setPropertyPhotos] = useState({});
   const [propertySections, setPropertySections] = useState({});
   const [datePricing, setDatePricing] = useState({});
-  const [contactEmail, setContactEmail] = useState(
-    () => localStorage.getItem("sentilow_contact_email") || "contact@sentilowbali.com",
-  );
+  // The contact email and house rules (PLAN P6-4), the same for every visitor.
+  const [siteSettings, setSiteSettings] = useState({ contactEmail: "", houseRules: [] });
+  // "loading", "ready" or "error": empty settings are not yet loaded ones.
+  const [siteSettingsStatus, setSiteSettingsStatus] = useState("loading");
   const [reviews, setReviews] = useState(() => {
     const stored = localStorage.getItem("sentilow_reviews");
     return stored ? JSON.parse(stored) : [];
@@ -68,8 +70,18 @@ export const VillasProvider = ({ children }) => {
 
   useEffect(() => {
     let current = true;
-    // A copy earlier versions kept in the browser.
+    // Copies earlier versions kept in the browser.
     localStorage.removeItem("sentilow_villa_configs");
+    localStorage.removeItem("sentilow_contact_email");
+    apiFetch("/api/site-settings").then((res) => {
+      if (!current) return;
+      if (res.ok) setSiteSettings(res.data);
+      else {
+        console.warn("[villas] site settings unavailable:", res.data.error);
+        setSiteSettings({ contactEmail: DEFAULT_CONTACT_EMAIL, houseRules: [] });
+      }
+      setSiteSettingsStatus(res.ok ? "ready" : "error");
+    });
     apiFetch("/api/villa-configs").then((res) => {
       if (!current) return;
       if (!res.ok) console.warn("[villas] villa configs unavailable:", res.data.error);
@@ -122,10 +134,18 @@ export const VillasProvider = ({ children }) => {
     return nextConfigs;
   }, []);
 
-  const saveContactEmail = useCallback((newEmail) => {
-    setContactEmail(newEmail);
-    localStorage.setItem("sentilow_contact_email", newEmail);
-  }, []);
+  // Saves the contact email and house rules (host only). { ok } or
+  // { ok: false, error } with the server's message.
+  const saveSiteSettings = useCallback(
+    async (settings) => {
+      const res = await send("/api/site-settings", { method: "PUT", body: settings });
+      if (!res.ok) return { ok: false, error: errorOf(res, `Save failed (${res.status})`) };
+      setSiteSettings(res.data);
+      setSiteSettingsStatus("ready");
+      return { ok: true };
+    },
+    [send],
+  );
 
   // Saves the given pricing fields of a villa (PLAN P2-1). { ok } or
   // { ok: false, error } with the server's message.
@@ -329,8 +349,11 @@ export const VillasProvider = ({ children }) => {
       updateVillaConfig,
       villaProperties,
       updateVillaPricing,
-      contactEmail,
-      saveContactEmail,
+      siteSettings,
+      siteSettingsStatus,
+      contactEmail: siteSettings.contactEmail,
+      houseRules: siteSettings.houseRules,
+      saveSiteSettings,
       propertyPhotos,
       propertySections,
       fetchPropertyPhotos,
@@ -361,8 +384,9 @@ export const VillasProvider = ({ children }) => {
       updateVillaConfig,
       villaProperties,
       updateVillaPricing,
-      contactEmail,
-      saveContactEmail,
+      siteSettings,
+      siteSettingsStatus,
+      saveSiteSettings,
       propertyPhotos,
       propertySections,
       fetchPropertyPhotos,

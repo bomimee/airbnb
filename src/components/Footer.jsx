@@ -232,10 +232,12 @@ export default function Footer() {
               <Phone size={18} style={{ color: "var(--secondary)" }} />
               <span>+62 361 789 2234</span>
             </li>
-            <li style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-              <Mail size={18} style={{ color: "var(--secondary)" }} />
-              <span>{contactEmail}</span>
-            </li>
+            {contactEmail && (
+              <li style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                <Mail size={18} style={{ color: "var(--secondary)" }} />
+                <span>{contactEmail}</span>
+              </li>
+            )}
           </ul>
         </div>
 

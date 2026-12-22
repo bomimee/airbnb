@@ -3,12 +3,14 @@
 // change queued go out without making the guest wait.
 import { deliverDueEmails } from "../lib/emailOutbox.js";
 import { FRONTEND_ORIGIN } from "./config.js";
+import { trackUntilSettled } from "./inFlight.js";
 import { providers } from "./providers.js";
 
 // Work done after the request is answered (making and emailing a booking
 // link), so a guest's request takes as long whether or not it finds anything:
 // the booking lookup says nothing about whether it found a booking, not even
-// by its timing. A failure is logged; the guest asks again.
+// by its timing. A failure is logged; the guest asks again. A shutdown waits
+// for it (services/inFlight.js, PLAN #122).
 const mailsInFlight = new Set();
 export const afterAnswering = (label, work) => {
   const running = Promise.resolve()
@@ -16,6 +18,7 @@ export const afterAnswering = (label, work) => {
     .catch((error) => console.error(`[after answering] ${label} failed:`, error.message))
     .finally(() => mailsInFlight.delete(running));
   mailsInFlight.add(running);
+  trackUntilSettled(running);
 };
 
 // Resolves once all such work started so far has finished. For tests.

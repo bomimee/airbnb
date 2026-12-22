@@ -134,6 +134,7 @@ const APP_TABLES = [
   "rate_limit_events",
   "refunds",
   "schema_migrations",
+  "site_settings",
   "users",
   "villa_configs",
   "villa_reviews",
@@ -1752,6 +1753,27 @@ test("030: removing a stored photo queues its removal from the storage, once; ot
   });
 });
 
+test("031: one settings row with the footer's contact email and rule; no value changes; a second row and wrong values are refused", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("030"), ...quiet });
+    await pool.query(`INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('sunrise', 'Sunrise', 180, 4)`);
+    const before = await snapshot(pool);
+
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("031"), ...quiet })).applied, ["031_site_settings.sql"]);
+    const after = await snapshot(pool);
+    for (const table of Object.keys(before)) {
+      assert.deepEqual(sameColumnsAs(after[table], before[table]), before[table], `${table}: no earlier value changes`);
+    }
+    const rows = (await pool.query("SELECT contact_email, house_rules FROM site_settings")).rows;
+    assert.deepEqual(rows, [{ contact_email: "contact@sentilowbali.com", house_rules: ["No smoking inside the villas."] }]);
+    const refused = (code) => (error) => error.code === code;
+    await assert.rejects(pool.query("INSERT INTO site_settings DEFAULT VALUES"), refused("23505"), "one row");
+    await assert.rejects(pool.query("INSERT INTO site_settings (id) VALUES (FALSE)"), refused("23514"), "only the TRUE row");
+    await assert.rejects(pool.query(`UPDATE site_settings SET house_rules = '"No pets."'::jsonb`), refused("23514"), "rules are a list");
+    await assert.rejects(pool.query("UPDATE site_settings SET contact_email = ''"), refused("23514"), "an address");
+  });
+});
+
 test("028 stops, changing nothing, when two accounts differ only in letter case (#90)", async () => {
   await withDatabase(async (pool) => {
     await runMigrations(pool, { dir: await migrationsUpTo("027"), ...quiet });
@@ -1799,6 +1821,7 @@ const PINNED_CHECKSUMS = {
   "028_account_management.sql": "146b425d4e3ef2beacd523ea2def55ece02378de993b67dce2cbe0a355bfedd8",
   "029_photo_storage.sql": "b83bdc0378e18b04e0378c58eb7602cd06f7c66e5c814c797d09674a2010c1bb",
   "030_photo_deletions.sql": "0988a7b82879e8b03097fab96334863f9bf38c6045a1840b4fdcb40bcd77fb97",
+  "031_site_settings.sql": "dba52ea2e06b146b12ba2daa2dcd4554322a84adca788edb29ab693a81270bfa",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {

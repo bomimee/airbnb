@@ -360,6 +360,47 @@ test("the schedule runs one of each job at a time, keeps going after a failure, 
   }
 });
 
+test("stopping the schedule waits for the run in progress, and a run that throws at once does not stop later ones (#122)", async () => {
+  const errors = console.error;
+  console.error = () => {};
+  const waitFor = async (check) => {
+    const until = Date.now() + 5_000;
+    while (!check() && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 5));
+  };
+  try {
+    let started = 0;
+    let finish;
+    const slow = () => {
+      started += 1;
+      return new Promise((resolve) => (finish = () => resolve({ done: 0 })));
+    };
+    // Every 12 ms: a timer left running would start a second run once the first ends.
+    const stop = jobs.startJobSchedule({ schedule: [{ name: "slow", everyMinutes: 0.0002, run: slow }], firstRunDelayMs: 0 });
+    await waitFor(() => started === 1);
+    let stopped = false;
+    const stopping = stop().then(() => (stopped = true));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(stopped, false, "waits for the run in progress");
+    finish();
+    await stopping;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(started, 1, "no run after stop");
+
+    let calls = 0;
+    const throwsFirst = () => {
+      calls += 1;
+      if (calls === 1) throw new Error("test: thrown before returning a promise");
+      return { done: 0 };
+    };
+    const stopThrowing = jobs.startJobSchedule({ schedule: [{ name: "throws", everyMinutes: 0.0002, run: throwsFirst }], firstRunDelayMs: 0 });
+    await waitFor(() => calls >= 3);
+    await stopThrowing();
+    assert.ok(calls >= 3, `kept running (${calls} calls)`);
+  } finally {
+    console.error = errors;
+  }
+});
+
 test("spent link cleanup: sign-in codes and emailed links are deleted a week after they stop working, once (#96, #105)", async () => {
   const user = await env.createUser();
   let next = 0;

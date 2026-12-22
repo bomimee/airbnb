@@ -1484,6 +1484,34 @@ export const setEmailText = async (kind, intro) => {
   );
 };
 
+// ───────────── Site settings (PLAN P6-4) ─────────────
+
+const siteSettingsOf = (row) => ({ contactEmail: row.contact_email, houseRules: row.house_rules });
+
+// The contact email and house rules (migration 031: one row). Should the row
+// be gone, it is put back with its defaults rather than failing every page.
+export const getSiteSettings = async () => {
+  const result = await pool.query("SELECT contact_email, house_rules FROM site_settings");
+  if (result.rows[0]) return siteSettingsOf(result.rows[0]);
+  const restored = await pool.query(
+    `INSERT INTO site_settings DEFAULT VALUES ON CONFLICT (id) DO UPDATE SET id = site_settings.id
+     RETURNING contact_email, house_rules`,
+  );
+  return siteSettingsOf(restored.rows[0]);
+};
+
+// Saves both; returns them as stored.
+export const updateSiteSettings = async ({ contactEmail, houseRules }) => {
+  const result = await pool.query(
+    `INSERT INTO site_settings (contact_email, house_rules) VALUES ($1, $2::jsonb)
+     ON CONFLICT (id) DO UPDATE SET contact_email = EXCLUDED.contact_email,
+       house_rules = EXCLUDED.house_rules, updated_at = NOW()
+     RETURNING contact_email, house_rules`,
+    [contactEmail, JSON.stringify(houseRules)],
+  );
+  return siteSettingsOf(result.rows[0]);
+};
+
 // ───────────── Booking messages (PLAN P4-4) ─────────────
 
 // Saves a message in a booking's conversation and, in the same transaction,

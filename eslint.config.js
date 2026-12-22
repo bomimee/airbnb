@@ -5,7 +5,9 @@ import reactRefresh from 'eslint-plugin-react-refresh'
 import { defineConfig, globalIgnores } from 'eslint/config'
 
 export default defineConfig([
-  globalIgnores(['dist', '.test-tools', '.claude']),
+  // Build output, local tools, and editor tooling that writes into the
+  // working copy (.github/modernize: an extension's agent hooks, git-ignored).
+  globalIgnores(['dist', '.test-tools', '.claude', '.github/modernize']),
   {
     files: ['**/*.{js,jsx,mjs}'],
     extends: [
