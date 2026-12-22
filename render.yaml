@@ -1,0 +1,102 @@
+# Render Blueprint (PLAN P6-3, decision D16): the API and the site, both built
+# from this repository's main branch. Render > New > Blueprint > this repository
+# creates both. Values marked `sync: false` are asked for once in Render's
+# dashboard and never committed; docs/DEPLOY.md says what each one is.
+services:
+  # The API. Always on, one instance: its jobs (hold expiry, emails, PayPal
+  # checks, lib/jobs.js) run inside the process, so a sleeping instance would
+  # not run them and a second one would run them twice.
+  - type: web
+    name: sentilow-api
+    runtime: node
+    region: singapore # next to the Neon database; cannot change once created
+    plan: 0.5c-512mb
+    numInstances: 1
+    branch: main
+    # A commit on main deploys once CI's `verify` passes, never before.
+    autoDeployTrigger: checksPass
+    buildCommand: npm ci --omit=dev
+    startCommand: node server.js
+    # The process answers. It does not ask the database: Render checks every
+    # few seconds, which would keep the Neon compute from ever sleeping. The
+    # server reads the database and refuses to start while a migration is not
+    # applied, so a new version that cannot do either never gets traffic and
+    # the previous one keeps serving. /api/health/db checks the database.
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      # Signs login tokens. Render makes a random one when it creates the service.
+      - key: JWT_SECRET
+        generateValue: true
+      - key: FRONTEND_ORIGIN
+        sync: false
+      - key: CORS_ORIGIN
+        sync: false
+      - key: TRUST_PROXY
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_REDIRECT_URI
+        sync: false
+      - key: PAYPAL_ENV
+        sync: false
+      - key: PAYPAL_CLIENT_ID
+        sync: false
+      - key: PAYPAL_CLIENT_SECRET
+        sync: false
+      - key: PAYPAL_WEBHOOK_ID
+        sync: false
+      - key: MAIL_PROVIDER
+        value: resend
+      - key: RESEND_API_KEY
+        sync: false
+      - key: MAIL_FROM
+        sync: false
+      - key: CLOUDINARY_CLOUD_NAME
+        sync: false
+      - key: CLOUDINARY_API_KEY
+        sync: false
+      - key: CLOUDINARY_API_SECRET
+        sync: false
+      - key: CLOUDINARY_FOLDER
+        value: sentilow
+      - key: ANTHROPIC_API_KEY
+        sync: false
+
+  # The site: the files `npm run build` makes, served from Render's CDN.
+  - type: web
+    name: sentilow-web
+    runtime: static
+    branch: main
+    autoDeployTrigger: checksPass
+    buildCommand: npm ci && npm run build
+    staticPublishPath: ./dist
+    # Every page address (/villas/sunrise, /checkout/55, ...) serves the app,
+    # which then shows that page; a file that exists is served as it is (#85).
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    headers:
+      # Built files have a hash in their names: a new build makes new names.
+      - path: /assets/*
+        name: Cache-Control
+        value: public, max-age=31536000, immutable
+      - path: /*
+        name: X-Content-Type-Options
+        value: nosniff
+      - path: /*
+        name: Referrer-Policy
+        value: strict-origin-when-cross-origin
+      - path: /*
+        name: X-Frame-Options
+        value: DENY
+    envVars:
+      # The API's address, built into the site, e.g. https://sentilow-api.onrender.com
+      - key: VITE_API_BASE_URL
+        sync: false

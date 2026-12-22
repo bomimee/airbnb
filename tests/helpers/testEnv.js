@@ -107,8 +107,11 @@ export const startTestEnv = async ({ env: settings = {} } = {}) => {
   await new Promise((resolve) => server.once("listening", resolve));
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
 
-  // Separate pool for seeding/inspecting rows directly.
+  // Separate pool for seeding/inspecting rows directly. A test may close the
+  // database's connections (PLAN #119); one of this pool's idle connections
+  // closed that way must not end the test process.
   const pool = new pkg.Pool({ connectionString: databaseUrl });
+  pool.on("error", () => {});
 
   const api = async (urlPath, { method, token, body, headers = {} } = {}) => {
     const response = await fetch(`${baseUrl}${urlPath}`, {

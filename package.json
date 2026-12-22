@@ -12,6 +12,7 @@
     "migrate": "node scripts/migrate.mjs",
     "create-host": "node scripts/create-host.mjs",
     "move-photos": "node scripts/move-photos-to-storage.mjs",
+    "reset-for-launch": "node scripts/reset-for-launch.mjs",
     "test": "node scripts/harness/run-tests.mjs",
     "verify": "node scripts/harness/verify.mjs",
     "dev:local": "node scripts/harness/dev-local.mjs",
@@ -19,7 +20,7 @@
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.21.0",
-    "bcrypt": "^5.1.1",
+    "bcrypt": "^6.0.0",
     "cors": "^2.8.5",
     "dotenv": "^16.3.1",
     "express": "^4.18.2",

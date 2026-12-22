@@ -46,6 +46,16 @@ if (tool === "Bash" || tool === "PowerShell") {
     block("Only the owner may create or remove .claude/allow-remote-db.");
   }
 
+  // The launch reset (P6-3) deletes every booking, payment and guest account
+  // from the database in .env. Only the owner runs it, whatever that database
+  // is and even with .claude/allow-remote-db; tests check lib/launchReset.js.
+  if (
+    /\bnode(\.exe)?["']?\s+((--?[\w-]+(=\S+)?|(-r|--require|--import|--env-file|--loader)\s+\S+)\s+)*["']?([^\s"']*[\\/])?reset-for-launch\.mjs\b/.test(cmd) ||
+    /\bnpm(\.cmd)?["']?\s([^|;&\n]*\s)?(run|run-script)\s+["']?reset-for-launch\b/.test(cmd)
+  ) {
+    block("The launch reset deletes bookings, payments and guest accounts from the database in .env. Only the owner runs it (docs/DEPLOY.md). Test lib/launchReset.js with `npm test` instead.");
+  }
+
   // All use the DATABASE_URL in .env: the real server writes data on boot,
   // `npm run migrate` changes the schema, `npm run create-host` adds a host
   // account (P5-3) and `npm run move-photos` rewrites photo rows (P5-4). If
