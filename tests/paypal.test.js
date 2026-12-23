@@ -6,6 +6,7 @@ import { startTestEnv, daysFromNow } from "./helpers/testEnv.js";
 import { createFakePayPal, fakeWebhookHeaders } from "../lib/payments/fake.js";
 import { DEFAULT_CANCELLATION_POLICY, policyRefund } from "../lib/cancellation.js";
 import { todayInVillaTz } from "../lib/dates.js";
+import { CAPTURE_ANSWER_WAIT_MINUTES } from "../lib/payments/timing.js";
 
 let env;
 let server;
@@ -668,6 +669,8 @@ test("after a capture with no answer, a hold that ended is not told 'not charged
   );
   stillChecking(await capture(taken.booking, taken.orderId), "dates taken", { holdLive: true });
   await env.pool.query("DELETE FROM availability_blocks WHERE external_uid = $1", [`uid-${taken.orderId}`]);
+  // Its hold ends, so the guest can hold another stay (#152).
+  await expireHold(taken.booking.id);
 
   // Another payment confirmed the booking meanwhile: it is paid, and this one
   // is refunded if it lands.
@@ -949,6 +952,92 @@ test("asking for the stay again near the hold's end replaces a hold whose captur
   assert.equal(again.json.booking.booking_status, "pending");
   assert.equal((await bookingRow(booking.id)).booking_status, "cancelled");
   assert.equal((await order(again.json.booking)).status, 201);
+});
+
+test("a guest whose payment PayPal may still be taking holds no other stay until it is settled (#152)", async () => {
+  const attempt = (checkIn, checkOut) =>
+    env.api("/api/bookings", { token: guest.token, body: { villaId, checkInDate: daysFromNow(checkIn), checkOutDate: daysFromNow(checkOut), guests: 2 } });
+  const refused = async (checkIn, checkOut) => {
+    const res = await attempt(checkIn, checkOut);
+    assert.equal(res.status, 409, res.text);
+    assert.equal(res.json.code, "OTHER_PAYMENT_IN_PROGRESS");
+    assert.ok(res.json.retryAfterSeconds > 0 && res.json.retryAfterSeconds <= 15 * 60, res.text);
+    assert.match(res.json.error, /My bookings/);
+  };
+
+  // A capture PayPal is processing: the hold stays, and neither another stay
+  // nor nights overlapping it can be held meanwhile.
+  const processingStart = nextDay;
+  const processing = await hold();
+  const processingOrder = (await order(processing)).json.orderId;
+  paypal.nextCapture({ status: "PENDING" });
+  assert.equal((await capture(processing, processingOrder)).status, 202);
+  await refused(nextDay, nextDay + 2);
+  await refused(processingStart + 1, processingStart + 3);
+  // The same stay for more guests is another stay: refused too.
+  const more = await env.api("/api/bookings", {
+    token: guest.token,
+    body: { villaId, checkInDate: processing.check_in_date, checkOutDate: processing.check_out_date, guests: 3 },
+  });
+  assert.equal(more.json.code, "OTHER_PAYMENT_IN_PROGRESS", more.text);
+  // The guest is told to wait until that hold ends.
+  await env.pool.query("UPDATE bookings SET hold_expires_at = NOW() + INTERVAL '2 minutes' WHERE id = $1", [processing.id]);
+  const wait = await attempt(nextDay, nextDay + 2);
+  assert.ok(wait.json.retryAfterSeconds > 100 && wait.json.retryAfterSeconds <= 120, wait.text);
+  assert.match(wait.json.error, /try again in 2 minutes/);
+  assert.equal((await bookingRow(processing.id)).booking_status, "pending");
+  const held = await row("SELECT COUNT(*)::int AS n FROM bookings WHERE guest_id = $1", [guest.id]);
+  assert.equal(held[0].n, 1, "nothing else was held");
+
+  // PayPal finishes: the stay is confirmed, and the guest can hold again.
+  paypal.orders.get(processingOrder).capture.status = "COMPLETED";
+  assert.equal((await webhook(paypal.captureEvent(processingOrder))).json.outcome, "confirmed");
+  const unpaid = await hold();
+
+  // A hold nobody paid for is still let go when the guest holds another stay.
+  const late = await hold();
+  assert.equal((await bookingRow(unpaid.id)).booking_status, "cancelled");
+
+  // A capture call that just got no answer: PayPal may still finish it, and
+  // when it does, the hold it pays for is still there to confirm.
+  const lateOrder = (await order(late)).json.orderId;
+  paypal.nextCapture({ error: { kind: "unknown" } });
+  assert.equal((await capture(late, lateOrder)).status, 502);
+  await refused(nextDay, nextDay + 2);
+  paypal.captureBehindTheScenes(lateOrder);
+  assert.equal((await webhook(paypal.captureEvent(lateOrder))).json.outcome, "confirmed");
+  assert.equal((await refundsOf(late.id)).length, 0);
+
+  // The same for a payment PayPal refused once and that was captured again
+  // with no answer. Once PayPal has had its time to answer, the guest can hold
+  // another stay and the unanswered hold is let go like any other.
+  const unanswered = await hold();
+  const unansweredOrder = (await order(unanswered)).json.orderId;
+  paypal.nextCapture({ error: { status: 422, issue: "MAX_NUMBER_OF_PAYMENT_ATTEMPTS_EXCEEDED", kind: "rejected" } });
+  assert.equal((await capture(unanswered, unansweredOrder)).status, 422);
+  paypal.nextCapture({ error: { kind: "unknown" } });
+  assert.equal((await capture(unanswered, unansweredOrder)).status, 502);
+  assert.equal((await paymentsOf(unanswered.id))[0].status, "failed");
+  await refused(nextDay, nextDay + 2);
+  await env.pool.query(
+    `UPDATE payments
+        SET metadata = metadata || jsonb_build_object('capture_unanswered_at', NOW() - make_interval(mins => $2 + 1))
+      WHERE booking_id = $1`,
+    [unanswered.id, CAPTURE_ANSWER_WAIT_MINUTES],
+  );
+  const afterWait = await hold();
+  assert.equal((await bookingRow(unanswered.id)).booking_status, "cancelled");
+
+  // A capture PayPal is processing whose hold has ended no longer holds the
+  // guest back.
+  const ended = await hold();
+  assert.equal((await bookingRow(afterWait.id)).booking_status, "cancelled");
+  const endedOrder = (await order(ended)).json.orderId;
+  paypal.nextCapture({ status: "PENDING" });
+  assert.equal((await capture(ended, endedOrder)).status, 202);
+  await refused(nextDay, nextDay + 2);
+  await expireHold(ended.id);
+  assert.equal((await bookingRow((await hold()).id)).booking_status, "pending");
 });
 
 test("checks sent all at once about a capture PayPal is processing share one PayPal lookup (#150)", async () => {

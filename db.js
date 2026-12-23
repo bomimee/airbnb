@@ -731,8 +731,10 @@ export const isBookingConflict = (villaId, checkInDate, checkOutDate, excludeBoo
 // `openHoldsOf` (a user id) answers for that guest: their own holds do not
 // count, because a new request of theirs reuses or releases them
 // (createBookingHold), except a hold whose PayPal payment is being processed
-// (#50). Only the public calendar and availability pass it (PLAN P1-6);
-// booking creation and host blocks see every hold.
+// (#50). While PayPal may still be taking a payment for one, their requests for
+// other stays are refused instead (#152). Only the public calendar and
+// availability pass it (PLAN P1-6); booking creation and host blocks see every
+// hold.
 export const getTakenRanges = async (villaId, from, to, db = pool, { openHoldsOf = null } = {}) => {
   const result = await db.query(
     `SELECT check_in_date AS start_date, check_out_date AS end_date
@@ -1134,6 +1136,16 @@ export const getImportConflicts = async (today) => {
 const CAPTURE_IN_PROGRESS =
   "EXISTS (SELECT 1 FROM payments p WHERE p.booking_id = bookings.id AND p.provider_capture_id IS NOT NULL AND p.status = 'pending')";
 
+// A booking (as `bookings`) whose payment PayPal may still be taking: a
+// capture it is processing, or, with no capture recorded, a capture call it did
+// not answer in the last `minutes` (the parameter that holds
+// CAPTURE_ANSWER_WAIT_MINUTES, #140). A payment PayPal refused once (failed)
+// may be captured again, and that call too may get no answer.
+const PAYMENT_MAY_BE_TAKEN = (minutes) =>
+  `(${CAPTURE_IN_PROGRESS} OR EXISTS (SELECT 1 FROM payments p WHERE p.booking_id = bookings.id` +
+  ` AND p.provider_capture_id IS NULL AND p.status IN ('pending', 'failed')` +
+  ` AND (p.metadata->>'capture_unanswered_at')::timestamptz > clock_timestamp() - make_interval(mins => ${minutes})))`;
+
 const BOOKING_COLUMNS =
   "id, booking_number, villa_id, guest_id, check_in_date, check_out_date, guests, nights, " +
   "price_per_night, total_amount, first_night_amount, cancellation_policy, price_breakdown, payment_status, booking_status, hold_expires_at, hold_extended, created_at, " +
@@ -1155,7 +1167,9 @@ const BOOKING_COLUMNS =
 //      (nextHoldTerms, P1-8): it keeps the earliest of the nights' ends, gets
 //      the one extension, or is a 409 while a night's end has passed. Asking
 //      again, with other guests or other dates, never makes a hold last longer;
-//   5. the guest's other live holds beyond MAX_HOLDS_PER_GUEST - 1 are
+//   5. a guest with another live hold whose payment PayPal may still be
+//      taking gets a 409 until it is settled or the hold ends (#152);
+//      otherwise their other live holds beyond MAX_HOLDS_PER_GUEST - 1 are
 //      released, oldest first;
 //   6. a booked or blocked night is a 409, and everything above rolls back,
 //      so a failed request leaves the guest's existing hold alone;
@@ -1282,6 +1296,29 @@ export const createBookingHold = ({
           AND booking_status = 'pending' AND NOT ${CAPTURE_IN_PROGRESS}`,
       [guestId, villaId, checkInDate, checkOutDate],
     );
+
+    // A hold the guest may already have paid for is not let go for a new
+    // search, and no second stay is held beside it: money PayPal takes late
+    // would be left with no stay, or pay for a second stay on the same nights
+    // (#152). The same stay asking again was answered or replaced above.
+    const paying = await client.query(
+      `SELECT CEIL(EXTRACT(EPOCH FROM MAX(hold_expires_at) - clock_timestamp()))::int AS seconds_left
+         FROM bookings
+        WHERE guest_id = $1 AND booking_status = 'pending' AND hold_expires_at > NOW()
+          AND ${PAYMENT_MAY_BE_TAKEN("$2")}`,
+      [guestId, CAPTURE_ANSWER_WAIT_MINUTES],
+    );
+    if (paying.rows[0].seconds_left !== null) {
+      // Until the hold ends: an unanswered call may stop counting sooner (once
+      // CAPTURE_ANSWER_WAIT_MINUTES have passed), never later.
+      const retryAfterSeconds = Math.max(paying.rows[0].seconds_left, 1);
+      throw Object.assign(
+        new Error(
+          `PayPal may still be taking your payment for a stay you are holding. Check it in My bookings before holding other dates, or try again in ${inMinutes(retryAfterSeconds)}.`,
+        ),
+        { status: 409, code: "OTHER_PAYMENT_IN_PROGRESS", retryAfterSeconds },
+      );
+    }
 
     await actAs(client, actor, STATUS_REASONS.holdLimit);
     await client.query(
