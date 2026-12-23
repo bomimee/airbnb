@@ -1198,6 +1198,13 @@ const PAYMENT_MAY_BE_TAKEN = (minutes) =>
   ` AND p.provider_capture_id IS NULL AND p.status = 'pending'` +
   ` AND (p.metadata->>'capture_unanswered_at')::timestamptz > clock_timestamp() - make_interval(mins => ${minutes})))`;
 
+// A booking (as `bookings`) PayPal took no money for: no capture recorded,
+// and no payment that succeeded (even if refunded since). Its nights count
+// against the guest asking for them again (P1-8, nextHoldTerms).
+const NEVER_CAPTURED =
+  "NOT EXISTS (SELECT 1 FROM payments p WHERE p.booking_id = bookings.id" +
+  " AND (p.provider_capture_id IS NOT NULL OR p.status IN ('succeeded', 'refunded')))";
+
 const BOOKING_COLUMNS =
   "id, booking_number, villa_id, guest_id, check_in_date, check_out_date, guests, nights, " +
   "price_per_night, total_amount, first_night_amount, cancellation_policy, price_breakdown, payment_status, booking_status, hold_expires_at, hold_extended, created_at, " +
@@ -1297,18 +1304,20 @@ export const createBookingHold = ({
     // another request or by a cancel, or lapsed less than the window ago, and
     // never paid for (a payment PayPal took, even if refunded since, is not
     // abuse). Each night is held until the latest of the holds on it ends; the
-    // new hold keeps the earliest of those ends.
+    // new hold keeps the earliest of those ends. Whether one that ended was
+    // waiting on PayPal's answer about a capture call (#160).
     const recent = await client.query(
       `WITH recent AS (
-         SELECT check_in_date, check_out_date, hold_expires_at, hold_extended
+         SELECT check_in_date, check_out_date, hold_expires_at, hold_extended,
+                hold_expires_at <= clock_timestamp() AND EXISTS (
+                  SELECT 1 FROM payments p
+                   WHERE p.booking_id = bookings.id AND p.status = 'pending' AND p.metadata ? 'capture_unanswered_at'
+                ) AS ended_unanswered
            FROM bookings
           WHERE guest_id = $1 AND villa_id = $2 AND check_in_date < $4 AND check_out_date > $3
             AND booking_status IN ('pending', 'cancelled') AND payment_status = 'pending'
             AND hold_expires_at > clock_timestamp() - make_interval(mins => $5)
-            AND NOT EXISTS (
-              SELECT 1 FROM payments p
-               WHERE p.booking_id = bookings.id
-                 AND (p.provider_capture_id IS NOT NULL OR p.status IN ('succeeded', 'refunded')))
+            AND ${NEVER_CAPTURED}
        ), nights AS (
          SELECT night, MAX(r.hold_expires_at) AS ends_at
            FROM generate_series($3::date, $4::date - 1, INTERVAL '1 day') AS night
@@ -1318,7 +1327,8 @@ export const createBookingHold = ({
        SELECT MIN(ends_at) AS ends_at,
               EXTRACT(EPOCH FROM MIN(ends_at) - clock_timestamp())::float8 AS seconds_left,
               EXTRACT(EPOCH FROM MAX(ends_at) - clock_timestamp())::float8 AS latest_end_seconds_left,
-              (SELECT BOOL_OR(hold_extended) FROM recent) AS extended
+              (SELECT BOOL_OR(hold_extended) FROM recent) AS extended,
+              (SELECT BOOL_OR(ended_unanswered) FROM recent) AS ended_unanswered
          FROM nights`,
       [guestId, villaId, checkInDate, checkOutDate, REHOLD_WINDOW_MINUTES],
     );
@@ -1331,9 +1341,14 @@ export const createBookingHold = ({
       : null;
     const terms = nextHoldTerms(previous);
     if (terms.ended) {
+      // A capture call PayPal never answered may still take money for the
+      // ended hold: a late capture of it is refunded in full (decideCapture).
+      const wait = inMinutes(terms.retryAfterSeconds);
       throw Object.assign(
         new Error(
-          `Your hold on these dates has ended. So that other guests can book them too, you can hold them again in ${inMinutes(terms.retryAfterSeconds)}.`,
+          recent.rows[0].ended_unanswered
+            ? `Your hold on these dates ended before PayPal answered about your payment. If PayPal took it, it will be refunded in full: check My bookings. So that other guests can book these dates too, you can hold them again in ${wait}.`
+            : `Your hold on these dates has ended. So that other guests can book them too, you can hold them again in ${wait}.`,
         ),
         { status: 409, code: "HOLD_ENDED", retryAfterSeconds: terms.retryAfterSeconds },
       );
@@ -1353,20 +1368,36 @@ export const createBookingHold = ({
     // search, and no second stay is held beside it: money PayPal takes late
     // would be left with no stay, or pay for a second stay on the same nights
     // (#152). The same stay asking again was answered or replaced above.
+    // Whether such a hold shares nights with this request, and would count
+    // among the recent holds above once it ends (#160).
     const paying = await client.query(
-      `SELECT CEIL(EXTRACT(EPOCH FROM MAX(hold_expires_at) - clock_timestamp()))::int AS seconds_left
-         FROM bookings
-        WHERE guest_id = $1 AND booking_status = 'pending' AND hold_expires_at > NOW()
-          AND ${PAYMENT_MAY_BE_TAKEN("$2")}`,
-      [guestId, CAPTURE_ANSWER_WAIT_MINUTES],
+      `SELECT CEIL(EXTRACT(EPOCH FROM MAX(hold_expires_at) - clock_timestamp()))::int AS seconds_left,
+              BOOL_OR(shares_nights) AS shares_nights
+         FROM (SELECT hold_expires_at,
+                      villa_id = $3 AND check_in_date < $5 AND check_out_date > $4
+                        AND payment_status = 'pending' AND ${NEVER_CAPTURED} AS shares_nights
+                 FROM bookings
+                WHERE guest_id = $1 AND booking_status = 'pending' AND hold_expires_at > NOW()
+                  AND ${PAYMENT_MAY_BE_TAKEN("$2")}) AS paying`,
+      [guestId, CAPTURE_ANSWER_WAIT_MINUTES, villaId, checkInDate, checkOutDate],
     );
     if (paying.rows[0].seconds_left !== null) {
       // Until the hold ends: an unanswered call may stop counting sooner (once
-      // CAPTURE_ANSWER_WAIT_MINUTES have passed), never later.
-      const retryAfterSeconds = Math.max(paying.rows[0].seconds_left, 1);
+      // CAPTURE_ANSWER_WAIT_MINUTES have passed), never later. If a night's
+      // end among the recent holds above has passed by then, the request is
+      // refused until the window after the latest of them is over, as
+      // nextHoldTerms answers (#160): such a paying hold is one of them.
+      let retryAfterSeconds = Math.max(paying.rows[0].seconds_left, 1);
+      if (previous && previous.secondsLeft <= retryAfterSeconds) {
+        const latestEnd = Math.max(previous.secondsLeft, previous.latestEndSecondsLeft ?? previous.secondsLeft);
+        retryAfterSeconds = Math.max(retryAfterSeconds, Math.ceil(REHOLD_WINDOW_MINUTES * 60 + latestEnd));
+      }
+      const wait = inMinutes(retryAfterSeconds);
       throw Object.assign(
         new Error(
-          `PayPal may still be taking your payment for a stay you are holding. Check it in My bookings before holding other dates, or try again in ${inMinutes(retryAfterSeconds)}.`,
+          paying.rows[0].shares_nights
+            ? `PayPal may still be taking your payment for a stay you are holding on some of these nights. Check it in My bookings. So that other guests can book them too, you can hold these nights again in ${wait}.`
+            : `PayPal may still be taking your payment for a stay you are holding. Check it in My bookings before holding other dates, or try again in ${wait}.`,
         ),
         { status: 409, code: "OTHER_PAYMENT_IN_PROGRESS", retryAfterSeconds },
       );

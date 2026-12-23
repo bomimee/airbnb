@@ -1058,6 +1058,70 @@ test("a guest whose payment PayPal may still be taking holds no other stay until
   assert.equal((await bookingRow((await hold()).id)).booking_status, "pending");
 });
 
+test("nights of a hold whose capture call got no answer: the refusal says when they can be held again, and once it ended that PayPal had not answered (#160)", async () => {
+  const attempt = (checkIn, checkOut) =>
+    env.api("/api/bookings", { token: guest.token, body: { villaId, checkInDate: daysFromNow(checkIn), checkOutDate: daysFromNow(checkOut), guests: 2 } });
+  const first = nextDay;
+  const booking = await hold();
+  const orderId = (await order(booking)).json.orderId;
+  paypal.nextCapture({ error: { kind: "unknown" } });
+  assert.equal((await capture(booking, orderId)).status, 502);
+  await env.pool.query("UPDATE bookings SET hold_expires_at = NOW() + INTERVAL '10 minutes' WHERE id = $1", [booking.id]);
+
+  // Nights of that hold are refused to the guest for a while after it ends
+  // too (P1-8): the wait counts that.
+  const overlapping = await attempt(first + 1, first + 3);
+  assert.equal(overlapping.status, 409, overlapping.text);
+  assert.equal(overlapping.json.code, "OTHER_PAYMENT_IN_PROGRESS");
+  assert.ok(overlapping.json.retryAfterSeconds > 39 * 60 && overlapping.json.retryAfterSeconds <= 40 * 60, overlapping.text);
+  assert.match(overlapping.json.error, /My bookings/);
+  assert.match(overlapping.json.error, /hold these nights again in 40 minutes/);
+  // Other nights: once the hold ends, as before (#152).
+  const other = await attempt(nextDay, nextDay + 2);
+  assert.equal(other.json.code, "OTHER_PAYMENT_IN_PROGRESS");
+  assert.ok(other.json.retryAfterSeconds > 9 * 60 && other.json.retryAfterSeconds <= 10 * 60, other.text);
+  assert.match(other.json.error, /try again in 10 minutes/);
+
+  // The hold ends with no answer: the nights are refused for that while,
+  // saying why, and that money PayPal took is refunded.
+  await expireHold(booking.id);
+  const ended = await attempt(first + 1, first + 3);
+  assert.equal(ended.status, 409, ended.text);
+  assert.equal(ended.json.code, "HOLD_ENDED");
+  assert.ok(ended.json.retryAfterSeconds > 29 * 60 && ended.json.retryAfterSeconds <= 30 * 60, ended.text);
+  assert.match(ended.json.error, /before PayPal answered about your payment/);
+  assert.match(ended.json.error, /refunded in full/);
+  assert.match(ended.json.error, /My bookings/);
+  assert.match(ended.json.error, /hold them again in 30 minutes/);
+
+  // PayPal declined it after all: a hold that ended, nothing more.
+  await env.pool.query("UPDATE payments SET status = 'failed' WHERE booking_id = $1", [booking.id]);
+  const declined = await attempt(first + 1, first + 3);
+  assert.equal(declined.json.code, "HOLD_ENDED");
+  assert.doesNotMatch(declined.json.error, /PayPal/);
+});
+
+test("the wait told for nights of a hold PayPal has not answered counts the guest's other recent holds on them (#160 review)", async () => {
+  const attempt = (checkIn, checkOut) =>
+    env.api("/api/bookings", { token: guest.token, body: { villaId, checkInDate: daysFromNow(checkIn), checkOutDate: daysFromNow(checkOut), guests: 2 } });
+  const first = nextDay;
+  nextDay += 5;
+  const earlier = (await attempt(first, first + 2)).json.booking;
+  const paying = (await attempt(first + 2, first + 4)).json.booking;
+  assert.equal((await bookingRow(earlier.id)).booking_status, "cancelled", "let go for the second");
+  const orderId = (await order(paying)).json.orderId;
+  paypal.nextCapture({ error: { kind: "unknown" } });
+  assert.equal((await capture(paying, orderId)).status, 502);
+  await env.pool.query("UPDATE bookings SET hold_expires_at = NOW() + INTERVAL '5 minutes' WHERE id = $1", [paying.id]);
+  await env.pool.query("UPDATE bookings SET hold_expires_at = NOW() + INTERVAL '20 minutes' WHERE id = $1", [earlier.id]);
+
+  // Both stays' nights: refused until the wait after the later end (20 + 30).
+  const both = await attempt(first, first + 4);
+  assert.equal(both.json.code, "OTHER_PAYMENT_IN_PROGRESS", both.text);
+  assert.ok(both.json.retryAfterSeconds > 49 * 60 && both.json.retryAfterSeconds <= 50 * 60, both.text);
+  assert.match(both.json.error, /hold these nights again in 50 minutes/);
+});
+
 test("a capture PayPal answers DECLINED answers an earlier call with none, and is paid again under a new request id (#161)", async () => {
   const booking = await hold();
   const orderId = (await order(booking)).json.orderId;
