@@ -304,7 +304,8 @@ router.post("/api/properties/:villaId/ical/calendars/:calendarId/sync", authenti
 // villa's stay rules (P1-5). Says nothing about who booked or why a night is
 // blocked (invariant 10). A signed-in guest's own holds count as open for
 // them (P1-6), except one whose payment PayPal may still be taking (#50, #154:
-// getTakenRanges); the answer then differs per user, hence Vary.
+// getTakenRanges), whose nights then say yourPayment: true to them alone
+// (#163); the answer differs per user, hence Vary.
 router.get("/api/properties/:villaId/calendar", async (req, res) => {
   const { villaId } = req.params;
   const input = validInput(res, calendarQuerySchema, req.query);

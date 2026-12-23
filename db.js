@@ -743,17 +743,20 @@ export const isBookingConflict = (villaId, checkInDate, checkOutDate, excludeBoo
 // the same stay again still gets that hold back, or, for the unanswered one, a
 // fresh hold in its place when it is about to end or the terms differ:
 // #148(3).) Only the public calendar and availability pass it (PLAN P1-6);
-// booking creation and host blocks see every hold.
+// booking creation and host blocks see every hold. `your_payment` marks such
+// a hold of theirs, so their calendar can say why its nights are taken (#163):
+// it is about their own stay only (invariant 10).
 export const getTakenRanges = async (villaId, from, to, db = pool, { openHoldsOf = null } = {}) => {
   const result = await db.query(
-    `SELECT check_in_date AS start_date, check_out_date AS end_date
+    `SELECT check_in_date AS start_date, check_out_date AS end_date,
+            ($4::bigint IS NOT NULL AND guest_id IS NOT DISTINCT FROM $4::bigint AND booking_status = 'pending') AS your_payment
        FROM bookings
       WHERE villa_id = $1 AND ${ACTIVE_BOOKING}
         AND check_in_date < $3 AND check_out_date > $2
         AND NOT ($4::bigint IS NOT NULL AND guest_id IS NOT DISTINCT FROM $4::bigint
                  AND booking_status = 'pending' AND NOT ${PAYMENT_MAY_BE_TAKEN("$5")})
      UNION ALL
-     SELECT start_date, end_date
+     SELECT start_date, end_date, false
        FROM availability_blocks
       WHERE villa_id = $1
         AND start_date < $3 AND end_date > $2

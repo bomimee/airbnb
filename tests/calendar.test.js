@@ -522,6 +522,50 @@ test("a guest's own hold whose capture call just got no answer stays taken for t
   assert.deepEqual(await nights(other.token), [false, false]);
 });
 
+test("the calendar tells a guest which nights are of their own stay PayPal may still be taking payment for, and tells nobody else (#163)", async () => {
+  const villaId = await env.seedVilla();
+  const me = await env.createUser();
+  const other = await env.createUser();
+  const from = daysFromNow(205);
+  const to = daysFromNow(208);
+  const held = await book(me.token, villaId, from, daysFromNow(207));
+  assert.equal(held.status, 201);
+  const id = held.json.booking.id;
+  const flags = async (token) =>
+    (await env.api(`/api/properties/${villaId}/calendar?from=${from}&to=${to}`, { token })).json.days.map((d) => d.yourPayment ?? null);
+  // A hold of theirs nobody is paying for is open to them: nothing to say.
+  assert.deepEqual(await flags(me.token), [null, null, null]);
+
+  // A capture call PayPal did not answer.
+  await env.pool.query(
+    `INSERT INTO payments (booking_id, provider, provider_reference, amount, amount_minor, currency, status, metadata)
+     VALUES ($1, 'paypal', $2, 100, 10000, 'USD', 'pending', jsonb_build_object('capture_unanswered_at', clock_timestamp()))`,
+    [id, `ORDER-163-${id}`],
+  );
+  assert.deepEqual(await flags(me.token), [true, true, null]);
+  assert.deepEqual(await flags(other.token), [null, null, null]);
+  assert.deepEqual(await flags(undefined), [null, null, null]);
+  // A capture PayPal is processing.
+  await env.pool.query("UPDATE payments SET provider_capture_id = $2, metadata = '{}'::jsonb WHERE booking_id = $1", [id, `CAPTURE-163-${id}`]);
+  assert.deepEqual(await flags(me.token), [true, true, null]);
+  assert.deepEqual(await flags(other.token), [null, null, null]);
+  assert.deepEqual(await flags(undefined), [null, null, null]);
+  // A definite no: open to them again, nothing to say.
+  await env.pool.query("UPDATE payments SET status = 'failed' WHERE booking_id = $1", [id]);
+  assert.deepEqual(await flags(me.token), [null, null, null]);
+  // Their confirmed stay is taken, with nothing to say either.
+  await env.pool.query("UPDATE bookings SET booking_status = 'confirmed', payment_status = 'paid' WHERE id = $1", [id]);
+  const days = (await env.api(`/api/properties/${villaId}/calendar?from=${from}&to=${to}`, { token: me.token })).json.days;
+  assert.deepEqual(
+    days.map((d) => [d.available, d.yourPayment ?? null]),
+    [
+      [false, null],
+      [false, null],
+      [true, null],
+    ],
+  );
+});
+
 test("a booking request and a host block for the same night at once: exactly one succeeds", async () => {
   // Both take the villa lock; without it each could check before the other
   // wrote, leaving a booking on a blocked night (invariant 3). The exclusion

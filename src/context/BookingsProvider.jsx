@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BookingsContext, useAuth, useVillas } from "./contexts";
 import { apiFetch, errorOf } from "../api/client";
 import { addDays } from "../../lib/dates.js";
-import { minNightsFromCalendarDays, nightsFromCalendarDays } from "../../lib/stayPicker.js";
+import { minNightsFromCalendarDays, nightsFromCalendarDays, yourPaymentNightsFromCalendarDays } from "../../lib/stayPicker.js";
 
 // A booking as the screens show it. `ownEmail`: the signed-in guest's, for
 // their own list (which does not repeat it).
@@ -202,8 +202,9 @@ export const BookingsProvider = ({ children }) => {
   // Which nights of [from, to) can be booked at a villa, and its stay rules,
   // from the public calendar (PLAN P1-3/P1-6). Other guests' bookings and
   // holds count, with nothing about who made them. Signed in, the guest's own
-  // holds count as open (a new request of theirs replaces them).
-  // Never throws: { ok: true, nights, minNightsOn, rules } or { ok: false, error }.
+  // holds count as open (a new request of theirs replaces them), except one
+  // PayPal may still be taking payment for: yourPaymentNights (#163).
+  // Never throws: { ok: true, nights, minNightsOn, yourPaymentNights, rules } or { ok: false, error }.
   const fetchVillaCalendar = useCallback(
     async (villaId, from, to) => {
       const res = await apiFetch(
@@ -215,6 +216,7 @@ export const BookingsProvider = ({ children }) => {
         ok: true,
         nights: nightsFromCalendarDays(res.data.days),
         minNightsOn: minNightsFromCalendarDays(res.data.days),
+        yourPaymentNights: yourPaymentNightsFromCalendarDays(res.data.days),
         rules: res.data.stayRules || null,
       };
     },

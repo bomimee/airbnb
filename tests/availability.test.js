@@ -45,6 +45,23 @@ test("calendar days: one per night of [from, to), taken and past nights unavaila
   for (const day of days) assert.deepEqual(Object.keys(day).sort(), ["available", "date", "price"]);
 });
 
+test("calendar days: the nights of the viewer's own stay PayPal may still be taking payment for say so, and only those (#163)", () => {
+  const days = calendarDays({
+    from: "2031-07-06",
+    to: "2031-07-13",
+    today: "2031-07-01",
+    takenRanges: [...taken, { start_date: "2031-07-10", end_date: "2031-07-12", your_payment: true }],
+    rateFor: () => 1,
+  });
+  assert.deepEqual(
+    days.filter((d) => "yourPayment" in d).map((d) => [d.date, d.available, d.yourPayment]),
+    [
+      ["2031-07-10", false, true],
+      ["2031-07-11", false, true],
+    ],
+  );
+});
+
 test("calendar days: nights from the end of the booking window on are unavailable", () => {
   const days = calendarDays({
     from: "2031-07-06",
