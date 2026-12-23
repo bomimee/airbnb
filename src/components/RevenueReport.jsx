@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { ChevronLeft, ChevronRight, Download } from "lucide-react";
 import { useAuth } from "../context/contexts";
-import { todayInVillaTz } from "../../lib/dates.js";
+import { addDays, todayInVillaTz } from "../../lib/dates.js";
 import { REPORT_YEAR_MAX, REPORT_YEAR_MIN, occupancyPercent, revenueReportCsv } from "../../lib/revenueReport.js";
 import { formatUsd } from "../utils/villaHelpers";
 
@@ -75,9 +75,15 @@ export default function RevenueReport() {
   const report = loaded?.status === "ready" ? loaded.report : null;
   const villa = report?.villas.find((v) => v.villaId === villaId);
   const section = villa || report?.all;
-  // Other channels' nights a sync no longer keeps are missing: marked "*".
+  // Other channels' nights from before they were recorded are missing: marked
+  // "*" (PLAN #138).
   const mark = (row) => (row.channelComplete ? "" : "*");
   const channelMissing = section && !section.total.channelComplete;
+  const channelKnownFrom = villa ? villa.channelKnownFrom : report?.channelKnownFrom;
+  // Recorded only from after the year began (#138), or nights a sync may
+  // have missed after days without one (#142).
+  const recordedLate = Boolean(channelKnownFrom) && report && channelKnownFrom > `${report.year}-01-01`;
+  const channelGaps = report ? (report.channelGaps || []).filter((gap) => !villa || gap.villaId === villa.villaId) : [];
 
   return (
     <section aria-labelledby="revenue-report-title">
@@ -198,10 +204,22 @@ export default function RevenueReport() {
             </table>
           </div>
 
-          {channelMissing && (
+          {channelMissing && recordedLate && (
             <p style={{ marginTop: "12px", fontSize: "13px", color: "var(--gray-700)" }}>
-              * 다른 채널 캘린더는 어제부터의 밤만 가져오고, 지난 밤은 동기화 때 지워집니다. 그래서 {dateLabel(report.channelKnownFrom)} 이전 밤의 다른 채널
-              예약은 빠져 있고, 그 달의 점유율은 실제보다 낮을 수 있습니다.
+              * 다른 채널 캘린더의 숙박일은 동기화가 {channelKnownFrom.slice(0, 4)}년 {dateLabel(channelKnownFrom)} 밤부터 기록했습니다. 그 전 밤의 다른 채널 예약은 빠져 있고, 그 달의
+              점유율은 실제보다 낮을 수 있습니다.
+            </p>
+          )}
+          {channelMissing && channelGaps.length > 0 && (
+            <p style={{ marginTop: "12px", fontSize: "13px", color: "var(--gray-700)" }}>
+              * 다른 채널 캘린더가 며칠 동기화되지 않아 이 밤들의 다른 채널 예약은 빠졌을 수 있습니다:{" "}
+              {channelGaps
+                .map(
+                  (gap) =>
+                    `${villa ? "" : `${gap.name} `}${dateLabel(gap.from)}~${dateLabel(addDays(gap.to, -1))}${gap.ongoing ? "(아직 동기화되지 않음)" : ""}`,
+                )
+                .join(", ")}
+              . 그 달의 점유율은 실제보다 낮을 수 있습니다.
             </p>
           )}
 

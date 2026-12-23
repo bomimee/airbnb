@@ -23,8 +23,8 @@ import {
   canCheckIn,
   canCheckOut,
   checkOutProblem,
+  lostSelectionNotice,
   minNightsFor,
-  NIGHTS_NOT_AVAILABLE,
   selectionProblem,
 } from "../../lib/stayPicker.js";
 import { cancellationPolicyLines, discountLabel, formatUsd, rateGroupsOf, taxPercent } from "../utils/villaHelpers";
@@ -97,14 +97,24 @@ export default function BookingEngine({ onOpenAuth }) {
   const [calendarMonth, setCalendarMonth] = useState(() => firstOfMonth(start.checkIn || todayInVillaTz()));
   const { year: currentYear, month: currentMonthNumber } = monthParts(calendarMonth);
 
-  // What the server said: { villaId, key, nights, minNightsOn, rules, error }.
-  // `nights` and `minNightsOn` (each night's minimum stay, P2-5) gather every
-  // range loaded for this villa; `key` names the last range asked for that
-  // has answered.
-  const [calendar, setCalendar] = useState({ villaId: null, key: "", nights: {}, minNightsOn: {}, rules: null, error: "" });
+  // What the server said: { villaId, key, nights, minNightsOn,
+  // yourPaymentNights, rules, error }. `nights`, `minNightsOn` (each night's
+  // minimum stay, P2-5) and `yourPaymentNights` (#163) gather every range
+  // loaded for this villa; `key` names the last range asked for that has
+  // answered.
+  const [calendar, setCalendar] = useState({
+    villaId: null,
+    key: "",
+    nights: {},
+    minNightsOn: {},
+    yourPaymentNights: {},
+    rules: null,
+    error: "",
+  });
   const [reloads, setReloads] = useState(0);
   const sameVilla = calendar.villaId === selectedVillaId;
   const nights = sameVilla ? calendar.nights : {};
+  const yourPaymentNights = sameVilla ? calendar.yourPaymentNights : {};
   const rules = sameVilla && calendar.rules ? { ...calendar.rules, minNightsOn: calendar.minNightsOn } : null;
 
   const days = monthGrid(calendarMonth);
@@ -128,13 +138,19 @@ export default function BookingEngine({ onOpenAuth }) {
       setCalendar((prev) => {
         const keep = prev.villaId === selectedVillaId;
         if (!result.ok) {
-          return { ...(keep ? prev : { nights: {}, minNightsOn: {}, rules: null }), villaId: selectedVillaId, key: rangeKey, error: result.error };
+          return {
+            ...(keep ? prev : { nights: {}, minNightsOn: {}, yourPaymentNights: {}, rules: null }),
+            villaId: selectedVillaId,
+            key: rangeKey,
+            error: result.error,
+          };
         }
         return {
           villaId: selectedVillaId,
           key: rangeKey,
           nights: { ...(keep ? prev.nights : {}), ...result.nights },
           minNightsOn: { ...(keep ? prev.minNightsOn : {}), ...result.minNightsOn },
+          yourPaymentNights: { ...(keep ? prev.yourPaymentNights : {}), ...result.yourPaymentNights },
           rules: result.rules,
           error: "",
         };
@@ -154,11 +170,7 @@ export default function BookingEngine({ onOpenAuth }) {
     setCheckIn("");
     setCheckOut("");
     setError("");
-    setLostNotice(
-      lostProblem === NIGHTS_NOT_AVAILABLE
-        ? "Some of the nights you picked are no longer available. The calendar is up to date; please choose other dates."
-        : `${lostProblem}. Please choose other dates.`,
-    );
+    setLostNotice(lostSelectionNotice({ problem: lostProblem, nights, yourPaymentNights, rules, checkIn, checkOut }));
   }
   const activeCheckIn = lostProblem ? "" : checkIn;
   // The minimum stay shown under the calendar: the picked check-in day's (a
@@ -320,8 +332,11 @@ export default function BookingEngine({ onOpenAuth }) {
     setHolding(false);
     if (!res.ok) {
       setError(errorOf(res, "These dates could not be held. Please try again."));
-      // Taken meanwhile: the calendar loads again and lets the dates go.
-      if (res.status === 409) setReloads((n) => n + 1);
+      // Taken meanwhile: the calendar loads again and lets the dates go. Not
+      // for a payment of the guest's own PayPal may still be taking: the
+      // server's answer says when to try again, which letting the dates go
+      // would replace (#163 review).
+      if (res.status === 409 && res.data?.code !== "OTHER_PAYMENT_IN_PROGRESS") setReloads((n) => n + 1);
       return;
     }
     navigate(checkoutPath(res.data.booking.id), { state: { priceBreakdown: res.data.priceBreakdown } });

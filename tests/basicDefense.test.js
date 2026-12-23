@@ -20,6 +20,7 @@ import { corsOriginsFrom, DEFAULT_CORS_ORIGIN } from "../lib/corsOrigins.js";
 import { isAnswerError, unhandledErrorAnswer } from "../lib/httpErrors.js";
 import { trustProxyFromEnv } from "../lib/clientAddress.js";
 import { PaymentProviderError } from "../lib/payments/paypal.js";
+import { CAPTURE_ANSWER_WAIT_MINUTES } from "../lib/payments/timing.js";
 import { PriceAdvisorError } from "../lib/priceAdvisor/claude.js";
 import { createFakePayPal } from "../lib/payments/fake.js";
 import { createFakeCloudinary } from "../lib/photoStorage/fakeCloudinary.js";
@@ -122,6 +123,37 @@ test("JSON bodies over 1 MB are refused on every route, photo and villa content 
   assert.equal(inflatedTooBig.status, 413);
 });
 
+test("the server's unhandled-error log line names the failure, never pg's detail or an address (#173)", () => {
+  // Every route catches its own errors, so this calls the app's error handler
+  // (the last four-argument layer) as Express would.
+  const handler = server.app._router.stack.findLast((layer) => layer.handle.length === 4).handle;
+  const error = Object.assign(new Error('invalid input syntax for type bigint: "guest@example.test"'), {
+    code: "22P02",
+    detail: "Key (lower(email))=(guest@example.test) already exists.",
+    where: "unnamed portal parameter $1 = 'guest@example.test'",
+  });
+  const logged = [];
+  const answer = {};
+  const res = {
+    locals: { requestId: "r-173" },
+    status: (status) => Object.assign(answer, { status }) && res,
+    json: (body) => Object.assign(answer, { body }),
+  };
+  const errors = console.error;
+  console.error = (line) => logged.push(line);
+  try {
+    handler(error, {}, res, () => {});
+  } finally {
+    console.error = errors;
+  }
+  assert.deepEqual(answer, { status: 500, body: { error: "Internal server error" } });
+  assert.equal(logged.length, 1);
+  const line = JSON.parse(logged[0]);
+  assert.deepEqual([line.event, line.requestId, line.code], ["unhandled-error", "r-173", "22P02"]);
+  assert.match(line.error, /^Error: invalid input syntax for type bigint: "\[address\]"\n {4}at /);
+  assert.doesNotMatch(logged[0], /guest@example\.test|Key \(|portal/);
+});
+
 test("a server error says nothing of its cause, nor PayPal's answer", async () => {
   assert.deepEqual(unhandledErrorAnswer(new Error("relation \"users\" does not exist")), { status: 500, body: { error: "Internal server error" } });
   assert.deepEqual(unhandledErrorAnswer(Object.assign(new Error("Please try again."), { status: 503 })), {
@@ -191,6 +223,15 @@ test("a server error says nothing of its cause, nor PayPal's answer", async () =
     assert.equal(res.status, status, `${error.status}: ${res.text}`);
     assert.equal(res.json.code, code);
     assert.doesNotMatch(res.text, /fake PayPal|INTERNAL_SERVICE_ERROR|UNPROCESSABLE|MAX_NUMBER/);
+    if (status === 502) {
+      // PayPal has had its time to answer the call: the next order may start (#162).
+      await env.pool.query(
+        `UPDATE payments
+            SET metadata = metadata || jsonb_build_object('capture_unanswered_at', NOW() - make_interval(mins => $2 + 1))
+          WHERE provider_reference = $1`,
+        [order.json.orderId, CAPTURE_ANSWER_WAIT_MINUTES],
+      );
+    }
     if (status === 422) {
       const { rows: payments } = await env.pool.query("SELECT status, metadata FROM payments WHERE provider_reference = $1", [order.json.orderId]);
       assert.equal(payments[0].status, "failed");

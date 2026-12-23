@@ -16,6 +16,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { PassThrough } from "node:stream";
+import { format } from "node:util";
 import jwt from "jsonwebtoken";
 import { startTestEnv } from "./helpers/testEnv.js";
 import { HOST_PASSWORD_MIN, PASSWORD_MIN, passwordProblem } from "../lib/passwords.js";
@@ -323,6 +324,42 @@ test("without email a reset cannot be sent, and the answer says so", async () =>
   } finally {
     server.setMailer(mailer);
   }
+});
+
+test("a sign-up that fails logs what failed, not the address that pg's detail quotes (#173)", async () => {
+  const email = newEmail("race");
+  // Two sign-ups with one address at once: the other commits first. A
+  // test-only trigger adds the same address (in capitals) just before this
+  // insert, so the insert hits the unique index as the real race would.
+  await env.pool.query(`
+    CREATE FUNCTION test_173_race() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF pg_trigger_depth() = 1 THEN
+        INSERT INTO users (name, email, password_hash) VALUES ('Other', upper(NEW.email), NEW.password_hash);
+      END IF;
+      RETURN NEW;
+    END $$`);
+  await env.pool.query("CREATE TRIGGER test_173_race BEFORE INSERT ON users FOR EACH ROW EXECUTE FUNCTION test_173_race()");
+  const logged = [];
+  const errors = console.error;
+  // As the console prints it: a whole error object would show pg's detail.
+  console.error = (...args) => logged.push(format(...args));
+  try {
+    const res = await env.api("/api/auth/register", from(env.newClientAddress(), { body: { name: "Ana", email, password: GOOD_PASSWORD } }));
+    assert.equal(res.status, 500, res.text);
+    assert.equal(res.json.error, "Registration failed");
+  } finally {
+    console.error = errors;
+    await env.pool.query("DROP TRIGGER test_173_race ON users");
+    await env.pool.query("DROP FUNCTION test_173_race()");
+  }
+  const line = logged.find((text) => text.startsWith("Registration failed:"));
+  assert.ok(line, logged.join("\n"));
+  assert.match(line, /duplicate key value violates unique constraint "users_email_lower"/);
+  assert.match(line, /code=23505 constraint=users_email_lower/);
+  assert.ok(!line.toLowerCase().includes(email.toLowerCase()), line);
+  assert.doesNotMatch(line, /Key \(|already exists/);
+  assert.equal((await env.pool.query("SELECT 1 FROM users WHERE lower(email) = lower($1)", [email])).rowCount, 0, "the statement made no account");
 });
 
 test("a sign-in check the database cannot answer is a 503, not a 401 that signs the page out (P6-1)", async () => {

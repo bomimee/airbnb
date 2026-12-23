@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { MessageCircle, Send } from "lucide-react";
-import { useAuth } from "../context/contexts";
+import { useAuth, useBookings } from "../context/contexts";
 import { errorOf } from "../api/client";
 
 // A booking's conversation between its guest and the host (PLAN P4-4), on the
@@ -37,6 +37,7 @@ const PLACEHOLDER = /\[[^\]\n]{1,60}\]/;
 
 export default function MessageThread({ bookingId, hostView = false }) {
   const { apiRequest } = useAuth();
+  const { reloadBookings } = useBookings();
   const [thread, setThread] = useState(null); // { messages, you, maxLength }
   const [loadError, setLoadError] = useState(null);
   const [freshIds, setFreshIds] = useState(() => new Set()); // unread when opened
@@ -113,12 +114,15 @@ export default function MessageThread({ bookingId, hostView = false }) {
   // The other side's unread messages, once they are in front of the reader,
   // are read: only the ones shown. A page left open in the background, or
   // scrolled above the conversation, marks nothing, so their email still goes.
+  // The guest's booking list then loads again: its count of new messages from
+  // the host (My bookings, the payment page, PLAN #92) leaves these out.
   const unreadKey = thread
     ? thread.messages
         .filter((m) => m.from !== thread.you && !m.readAt)
         .map((m) => m.id)
         .join(",")
     : "";
+  const guestReads = thread?.you === "guest";
   useEffect(() => {
     if (!onScreen || !attentive || !unreadKey) return;
     const ids = unreadKey
@@ -127,8 +131,10 @@ export default function MessageThread({ bookingId, hostView = false }) {
       .filter((id) => !marked.current.has(id));
     if (ids.length === 0) return;
     ids.forEach((id) => marked.current.add(id));
-    apiRequest(`/api/bookings/${bookingId}/messages/read`, { method: "POST", body: { ids } });
-  }, [onScreen, attentive, unreadKey, apiRequest, bookingId]);
+    apiRequest(`/api/bookings/${bookingId}/messages/read`, { method: "POST", body: { ids } }).then((res) => {
+      if (res.ok && guestReads) void reloadBookings();
+    });
+  }, [onScreen, attentive, unreadKey, apiRequest, bookingId, guestReads, reloadBookings]);
 
   // An emailed link ends in #messages: bring the conversation into view once.
   useEffect(() => {

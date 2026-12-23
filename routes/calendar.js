@@ -29,6 +29,7 @@ import { isAnswerError } from "../lib/httpErrors.js";
 import { buildCalendar, exportUid, icalTimestamp } from "../lib/ical.js";
 import { checkFeedUrl, FeedError } from "../lib/icalFetch.js";
 import { LIMITS, TOO_MANY_REQUESTS } from "../lib/rateLimits.js";
+import { errorForLog } from "../lib/redact.js";
 import { bookingWindowEnd, stayRuleError, stayRulesOf, stayRulesOn } from "../lib/stayRules.js";
 import {
   availabilityQuerySchema,
@@ -55,7 +56,7 @@ router.get("/api/blocked-dates", authenticate, async (req, res) => {
     const { blockedDates, importedDates } = await getAllBlockedDates();
     res.json({ blockedDates, importedDates });
   } catch (error) {
-    console.error("Failed to fetch blocked dates:", error);
+    console.error("Failed to fetch blocked dates:", errorForLog(error));
     res.status(500).json({ error: "Failed to fetch blocked dates" });
   }
 });
@@ -85,7 +86,7 @@ router.post("/api/properties/:villaId/blocks", authenticate, requireRole("host",
     }
     res.status(201).json({ block });
   } catch (error) {
-    console.error("Failed to block dates:", error);
+    console.error("Failed to block dates:", errorForLog(error));
     res.status(500).json({ error: "Failed to block dates" });
   }
 });
@@ -107,7 +108,7 @@ router.delete("/api/properties/:villaId/blocks", authenticate, requireRole("host
     const { importedKept } = await unblockNights(villaId, startDate, endDate);
     res.json({ success: true, importedKept });
   } catch (error) {
-    console.error("Failed to unblock dates:", error);
+    console.error("Failed to unblock dates:", errorForLog(error));
     res.status(500).json({ error: "Failed to unblock dates" });
   }
 });
@@ -267,7 +268,7 @@ router.delete("/api/properties/:villaId/ical/calendars/:calendarId", authenticat
   const input = validInput(res, calendarParamSchema, { calendarId: req.params.calendarId });
   if (!input) return;
   try {
-    const removed = await deleteExternalCalendar(villaId, input.calendarId);
+    const removed = await deleteExternalCalendar(villaId, input.calendarId, todayInVillaTz());
     if (!removed) return res.status(404).json({ error: "Channel calendar not found" });
     res.json({ success: true, removedStays: removed.removedStays });
   } catch (error) {
@@ -303,7 +304,9 @@ router.post("/api/properties/:villaId/ical/calendars/:calendarId/sync", authenti
 // Public: which nights of [from, to) can be booked, their price, and the
 // villa's stay rules (P1-5). Says nothing about who booked or why a night is
 // blocked (invariant 10). A signed-in guest's own holds count as open for
-// them (P1-6); the answer then differs per user, hence Vary.
+// them (P1-6), except one whose payment PayPal may still be taking (#50, #154:
+// getTakenRanges), whose nights then say yourPayment: true to them alone
+// (#163); the answer differs per user, hence Vary.
 router.get("/api/properties/:villaId/calendar", async (req, res) => {
   const { villaId } = req.params;
   const input = validInput(res, calendarQuerySchema, req.query);
@@ -339,7 +342,7 @@ router.get("/api/properties/:villaId/calendar", async (req, res) => {
     if (isAnswerError(error)) {
       return res.status(error.status).json({ error: error.message });
     }
-    console.error("Calendar failed:", error);
+    console.error("Calendar failed:", errorForLog(error));
     res.status(500).json({ error: "Failed to load calendar" });
   }
 });
@@ -395,8 +398,10 @@ router.get("/api/properties/:villaId/host-calendar", authenticate, requireRole("
 
 // Whether the stay [checkInDate, checkOutDate) can be booked: the same stay
 // rules and taken nights as booking creation (guests are not asked for). A stay
-// that cannot be booked comes with a reason for the guest. An inverted or
-// malformed range is a 400, not an answer (#24).
+// that cannot be booked comes with a reason for the guest. Nights of their own
+// stay PayPal may still be taking payment for are said to be that, to them
+// alone, with yourPayment: true (#170, as the calendar's yourPayment, #163).
+// An inverted or malformed range is a 400, not an answer (#24).
 router.get("/api/properties/:villaId/availability", async (req, res) => {
   const { villaId } = req.params;
   const input = validInput(res, availabilityQuerySchema, req.query);
@@ -422,12 +427,27 @@ router.get("/api/properties/:villaId/availability", async (req, res) => {
     const taken = await getTakenRanges(villaId, checkInDate, checkOutDate, undefined, {
       openHoldsOf: await optionalViewerId(req),
     });
+    const yours = taken.filter((range) => range.your_payment === true).length;
+    if (taken.length > 0 && yours === taken.length) {
+      return res.json({
+        available: false,
+        reason: "PayPal may still be taking your payment for a stay you are holding on some of these nights; check it in My bookings",
+        yourPayment: true,
+      });
+    }
+    if (yours > 0) {
+      return res.json({
+        available: false,
+        reason: "Some of these nights are not available, and PayPal may still be taking your payment for a stay you are holding on some of them; check it in My bookings",
+        yourPayment: true,
+      });
+    }
     if (taken.length > 0) {
       return res.json({ available: false, reason: "Some of these nights are not available" });
     }
     res.json({ available: true });
   } catch (error) {
-    console.error("Availability check failed:", error);
+    console.error("Availability check failed:", errorForLog(error));
     res.status(500).json({ error: "Failed to check availability" });
   }
 });

@@ -2,6 +2,7 @@
 // parser: the signature covers the raw body.
 import express from "express";
 import { handleWebhookEvent } from "../lib/payments/checkout.js";
+import { errorForLog } from "../lib/redact.js";
 import { deliverEmailsSoon } from "../services/afterAnswering.js";
 import { finishBeforeExit } from "../services/inFlight.js";
 import { providers } from "../services/providers.js";
@@ -50,7 +51,7 @@ router.post("/api/webhooks/paypal", express.raw({ type: () => true, limit: "1mb"
     res.json({ received: true, outcome });
     deliverEmailsSoon();
   } catch (error) {
-    console.error("[payments] PayPal webhook handling failed:", error);
+    console.error("[payments] PayPal webhook handling failed:", errorForLog(error));
     res.status(500).json({ error: "Webhook handling failed" });
   }
 }));

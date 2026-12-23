@@ -172,6 +172,79 @@ test("other channels' nights count from yesterday on; months before say theirs a
   assert.ok(yesterdayVilla.months[Number(yesterday.slice(5, 7)) - 1].channelNights >= 1);
 });
 
+test("other channels' recorded nights count after the sync lets them go; a villa is whole from the night its calendars were first recorded (#138)", async () => {
+  const villaId = await env.seedVilla({ price: 100 });
+  const recordedFrom = daysFromNow(-60);
+  const calendar = await env.pool.query(
+    "INSERT INTO external_calendars (villa_id, name, url, nights_recorded_from) VALUES ($1, 'Airbnb', 'https://example.test/r.ics', $2) RETURNING id",
+    [villaId, recordedFrom],
+  );
+  const night = daysFromNow(-30);
+  // The same night from two calendars, one of them removed since: once.
+  await env.pool.query(
+    `INSERT INTO channel_nights (villa_id, night, source, external_uid) VALUES ($1, $2, $3, 'a'), ($1, $2, 'ical:999999', 'b')`,
+    [villaId, night, `ical:${calendar.rows[0].id}`],
+  );
+  const villaIn = async (date) => {
+    const res = await report(`?year=${date.slice(0, 4)}`);
+    assert.equal(res.status, 200, res.text);
+    const villa = res.json.villas.find((v) => v.villaId === villaId);
+    return { villa, row: villa.months[Number(date.slice(5, 7)) - 1] };
+  };
+
+  const { villa, row } = await villaIn(night);
+  assert.equal(villa.channelKnownFrom, recordedFrom);
+  assert.equal(row.channelNights, 1);
+  assert.equal(row.channelComplete, true);
+  assert.equal((await villaIn(addDays(recordedFrom, -31))).row.channelComplete, false);
+
+  // A calendar not recorded yet: the villa is whole only from yesterday.
+  await env.pool.query("INSERT INTO external_calendars (villa_id, name, url) VALUES ($1, 'Booking.com', 'https://example.test/s.ics')", [villaId]);
+  const unrecorded = await villaIn(night);
+  assert.equal(unrecorded.villa.channelKnownFrom, daysFromNow(-1));
+  assert.equal(unrecorded.row.channelNights, 1);
+  assert.equal(unrecorded.row.channelComplete, false);
+});
+
+test("a villa whose channel calendar was removed is whole only from that calendar's recorded start, and nights a sync may have missed are marked (#142)", async () => {
+  const villaId = await env.seedVilla({ price: 100 });
+  const recordedFrom = daysFromNow(-60);
+  // Its only calendar is gone; what it recorded, when, and a gap remain.
+  await env.pool.query("INSERT INTO channel_recordings (villa_id, source, recorded_from) VALUES ($1, 'ical:999998', $2)", [villaId, recordedFrom]);
+  const gapFrom = daysFromNow(-20);
+  await env.pool.query("INSERT INTO channel_night_gaps (villa_id, source, from_night, to_night) VALUES ($1, 'ical:999998', $2, $3)", [
+    villaId,
+    gapFrom,
+    addDays(gapFrom, 2),
+  ]);
+  const villaIn = async (date) => {
+    const res = await report(`?year=${date.slice(0, 4)}`);
+    assert.equal(res.status, 200, res.text);
+    const villa = res.json.villas.find((v) => v.villaId === villaId);
+    return { res, villa, row: villa.months[Number(date.slice(5, 7)) - 1] };
+  };
+  const { res, villa, row } = await villaIn(gapFrom);
+  assert.equal(villa.channelKnownFrom, recordedFrom, "not whole before it, as while the calendar was there");
+  assert.equal(row.channelComplete, false, "the gap's month");
+  assert.deepEqual(villa.channelGaps, [{ from: gapFrom, to: addDays(gapFrom, 2) }]);
+  assert.ok(res.json.channelGaps.some((gap) => gap.villaId === villaId && gap.from === gapFrom));
+  assert.equal((await villaIn(addDays(recordedFrom, -31))).row.channelComplete, false);
+
+  // A calendar of another villa whose feed has failed for ten days: the
+  // nights since may be missing, shown while it still fails.
+  const failing = await env.seedVilla({ price: 100 });
+  await env.pool.query(
+    `INSERT INTO external_calendars (villa_id, name, url, nights_recorded_from, last_synced_at)
+     VALUES ($1, 'Airbnb', 'https://example.test/f.ics', $2, NOW() - INTERVAL '10 days')`,
+    [failing, recordedFrom],
+  );
+  const night = daysFromNow(-5);
+  const res2 = await report(`?year=${night.slice(0, 4)}`);
+  const failingVilla = res2.json.villas.find((v) => v.villaId === failing);
+  assert.equal(failingVilla.months[Number(night.slice(5, 7)) - 1].channelComplete, false);
+  assert.deepEqual(failingVilla.channelGaps.filter((gap) => gap.ongoing).map((gap) => gap.to), [daysFromNow(-1)]);
+});
+
 test("without a year it is this year at the villa", async () => {
   const res = await report();
   assert.equal(res.status, 200, res.text);

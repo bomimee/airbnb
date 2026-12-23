@@ -197,6 +197,61 @@ test("the booking page shows the payments, refunds and what cancelling would ref
   assert.equal(JSON.stringify(res.json).includes("CAPTURE-1"), false, "no payment provider ids");
 });
 
+test("a payment PayPal has not answered about shows as being checked for as long as the payment page says so (#143)", async () => {
+  const { CAPTURE_ANSWER_WAIT_MINUTES } = await import("../lib/payments/checkout.js");
+  const guest = await env.createUser();
+  // The hold ended after the capture call (the payment page then says "we are
+  // still waiting for PayPal's answer", #140).
+  const bookingId = await env.seedBooking({
+    villaId,
+    guestId: guest.id,
+    checkIn: daysFromNow(50),
+    checkOut: daysFromNow(52),
+    bookingStatus: "cancelled",
+    paymentStatus: "pending",
+  });
+  const { rows } = await env.pool.query("SELECT booking_number FROM bookings WHERE id = $1", [bookingId]);
+  const page = async () => {
+    const res = await env.api(`/api/bookings/by-number/${rows[0].booking_number}`, { token: guest.token });
+    assert.equal(res.status, 200, res.text);
+    return res.json.booking;
+  };
+  const payment = await env.pool.query(
+    `INSERT INTO payments (booking_id, provider, amount, currency, status, amount_minor, provider_reference, metadata)
+     VALUES ($1, 'paypal', 274, 'USD', 'pending', 27400, 'ORDER-143', '{}'::jsonb) RETURNING id`,
+    [bookingId],
+  );
+  const paymentId = payment.rows[0].id;
+  // A capture call PayPal did not answer `minutes` ago.
+  const unanswered = (minutes) =>
+    env.pool.query(
+      "UPDATE payments SET metadata = jsonb_build_object('capture_unanswered_at', NOW() - make_interval(mins => $2)) WHERE id = $1",
+      [paymentId, minutes],
+    );
+
+  // An order never captured: nothing to check, no payment.
+  let shown = await page();
+  assert.equal(shown.paymentBeingChecked, false);
+  assert.deepEqual(shown.payments, []);
+
+  await unanswered(1);
+  shown = await page();
+  assert.equal(shown.paymentBeingChecked, true);
+  assert.deepEqual(shown.payments, [], "not listed as a payment: PayPal has not said it took the money");
+  assert.equal(JSON.stringify(shown).includes("ORDER-143"), false, "no payment provider ids");
+
+  // The payment page stops saying so then, and so does this page.
+  await unanswered(CAPTURE_ANSWER_WAIT_MINUTES + 1);
+  assert.equal((await page()).paymentBeingChecked, false);
+
+  // Once its capture is recorded, it is a payment, not something being checked.
+  await unanswered(1);
+  await env.pool.query("UPDATE payments SET provider_capture_id = 'CAPTURE-143' WHERE id = $1", [paymentId]);
+  shown = await page();
+  assert.equal(shown.paymentBeingChecked, false);
+  assert.equal(shown.payments.length, 1);
+});
+
 test("a booking paid before online payment says its refund goes through the host", async () => {
   const guest = await env.createUser();
   // Marked paid, with no payment on record (#8).

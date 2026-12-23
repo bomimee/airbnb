@@ -5,6 +5,7 @@
 import express from "express";
 import { getRevenueReportRows } from "../db.js";
 import { todayInVillaTz } from "../lib/dates.js";
+import { errorForLog } from "../lib/redact.js";
 import { isReportYear, reportRange, revenueReport, REPORT_YEAR_MAX, REPORT_YEAR_MIN } from "../lib/revenueReport.js";
 import { authenticate, requireRole } from "../services/auth.js";
 
@@ -25,7 +26,7 @@ router.get("/api/host/revenue-report", authenticate, requireRole("host", "admin"
     const { from, to } = reportRange(year);
     res.json(revenueReport({ year, today, ...(await getRevenueReportRows(from, to)) }));
   } catch (error) {
-    console.error("Failed to build the revenue report:", error);
+    console.error("Failed to build the revenue report:", errorForLog(error));
     res.status(500).json({ error: "Failed to build the revenue report" });
   }
 });

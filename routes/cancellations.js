@@ -15,6 +15,7 @@ import { actorOf } from "../lib/bookingStatus.js";
 import { isAnswerError } from "../lib/httpErrors.js";
 import { REFUNDABLE_PROVIDERS, sendRefunds } from "../lib/payments/checkout.js";
 import { toMinorUnits } from "../lib/payments/money.js";
+import { errorForLog } from "../lib/redact.js";
 import { cancelRequestSchema } from "../lib/validation.js";
 import { deliverEmailsSoon } from "../services/afterAnswering.js";
 import { authenticate, isHost } from "../services/auth.js";
@@ -62,7 +63,7 @@ router.get("/api/bookings/:id/cancellation-preview", authenticate, async (req, r
     if (!booking) return;
     res.json(cancellationPreviewOf(await planCancellation(booking, req.user)));
   } catch (error) {
-    console.error("Failed to preview a cancellation:", error);
+    console.error("Failed to preview a cancellation:", errorForLog(error));
     res.status(500).json({ error: "Failed to preview the cancellation" });
   }
 });
@@ -174,7 +175,7 @@ router.post("/api/bookings/:id/cancel", authenticate, finishBeforeExit(async (re
   } catch (error) {
     // 503 when the booking stayed locked too long (a slow capture): nothing changed.
     if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
-    console.error("Failed to cancel booking:", error);
+    console.error("Failed to cancel booking:", errorForLog(error));
     res.status(500).json({ error: "Failed to cancel booking" });
   }
 }));

@@ -403,6 +403,45 @@ test("a send that fails is tried again later, then failed for the host, who can 
   assert.ok(!(await env.api("/api/email-outbox/attention", { token: host.token })).json.emails.some((email) => email.id === confirmation.id));
 });
 
+test("a refusal that names an address is kept for the host, and logged, without the address (#169)", async () => {
+  const { hideEmailAddresses } = await import("../lib/redact.js");
+  assert.equal(hideEmailAddresses("to guest@example.com failed"), "to [address] failed");
+  assert.equal(hideEmailAddresses('{"to":["Jane.O+stay@mail.example.co.uk"]}'), '{"to":["[address]"]}');
+  assert.equal(hideEmailAddresses("Sentilow <bookings@sentilow.test>, a@b.co"), "Sentilow <[address]>, [address]");
+  assert.equal(hideEmailAddresses("Resend refused the email (HTTP 503): try later"), "Resend refused the email (HTTP 503): try later");
+  assert.equal(hideEmailAddresses(""), "");
+  // What Resend answers is kept (up to 300 characters, lib/mailer/resend.js),
+  // and it may name who the email was for.
+  const refusing = {
+    provider: "refusing",
+    send: async (mail) => {
+      throw new Error(`Resend refused the email (HTTP 422): {"message":"${mail.to} is on the suppression list (from Sentilow <bookings@sentilow.test>)"}`);
+    },
+  };
+  server.setMailer(refusing);
+  const logged = [];
+  const consoleError = console.error;
+  console.error = (...args) => logged.push(args.join(" "));
+  let booking;
+  try {
+    booking = await paidStay(20);
+  } finally {
+    console.error = consoleError;
+    server.setMailer(mailer);
+  }
+  const queued = await outboxOf(booking.id);
+  assert.equal(queued.length, 4);
+  for (const row of queued) {
+    assert.deepEqual(
+      [row.status, row.attempts, row.last_error],
+      ["pending", 1, 'Resend refused the email (HTTP 422): {"message":"[address] is on the suppression list (from Sentilow <[address]>)"}'],
+    );
+  }
+  const lines = logged.filter((line) => line.includes("was not sent") && queued.some((row) => line.includes(`email ${row.id} `)));
+  assert.equal(lines.length, 4, logged.join("\n"));
+  for (const line of lines) assert.ok(!line.includes("@") && line.includes("[address] is on the suppression list"), line);
+});
+
 test("two deliveries at once send each email once", async () => {
   server.setMailer(downMailer());
   const first = await paidStay(20);
@@ -478,6 +517,80 @@ test("each try sends the email as first drawn up, under the same key; the host's
     server.setMailer(mailer);
     await put(null);
   }
+});
+
+test("an email the provider took whose sending could not be recorded is not left failed: it is sent again under the same key and recorded (#121)", async () => {
+  server.setMailer(downMailer());
+  const booking = await paidStay(20);
+  server.setMailer(mailer);
+  const [row] = await outboxOf(booking.id);
+  // Its last try: the ones before failed.
+  await env.pool.query("UPDATE email_outbox SET attempts = $2, next_attempt_at = NOW() - INTERVAL '1 second' WHERE id = $1", [
+    row.id,
+    outbox.EMAIL_RETRY_MINUTES.length,
+  ]);
+  // The database is lost as the email is recorded as sent.
+  await env.pool.query(
+    "CREATE FUNCTION test_121_lost() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'connection lost (test)'; END $$",
+  );
+  await env.pool.query(
+    `CREATE TRIGGER test_121_lost BEFORE UPDATE ON email_outbox FOR EACH ROW
+       WHEN (NEW.status = 'sent' AND OLD.id = ${Number(row.id)}) EXECUTE FUNCTION test_121_lost()`,
+  );
+  const logged = [];
+  const consoleError = console.error;
+  console.error = (...args) => logged.push(args.join(" "));
+  let counts;
+  try {
+    counts = await deliver();
+  } finally {
+    console.error = consoleError;
+    await env.pool.query("DROP TRIGGER test_121_lost ON email_outbox");
+    await env.pool.query("DROP FUNCTION test_121_lost()");
+  }
+  // (Other tests' emails may be due too.)
+  assert.ok(counts.retrying >= 1 && counts.failed === 0, JSON.stringify(counts));
+  const key = `sentilow-email-${row.id}`;
+  assert.equal(mailer.sent.filter((mail) => mail.idempotencyKey === key).length, 1, "the provider took it");
+  let kept = (await outboxOf(booking.id)).find((item) => item.id === row.id);
+  assert.deepEqual([kept.status, kept.last_error], ["pending", "the provider is down"], "not failed: the email went");
+  const wait = (new Date(kept.next_attempt_at) - Date.now()) / 60000;
+  assert.ok(wait > outbox.EMAIL_LEASE_MINUTES - 1 && wait < outbox.EMAIL_LEASE_MINUTES + 0.1, `tried again once its lease ends, not in ${wait}`);
+  assert.ok(
+    logged.some((line) => line.includes(`email ${row.id} `) && line.includes("could not be recorded")),
+    logged.join("\n"),
+  );
+
+  // Once the lease ended: sent again under the same key (the provider sends
+  // one email for a key, for a day), and recorded this time.
+  await env.pool.query("UPDATE email_outbox SET next_attempt_at = NOW() - INTERVAL '1 second' WHERE id = $1", [row.id]);
+  await deliver();
+  assert.equal(mailer.sent.filter((mail) => mail.idempotencyKey === key).length, 2, "the same key");
+  kept = (await outboxOf(booking.id)).find((item) => item.id === row.id);
+  assert.deepEqual([kept.status, kept.last_error], ["sent", null]);
+
+  // Lost only for the first try at recording it: the second, at once, records
+  // it, and the email is not sent again.
+  const other = (await outboxOf(booking.id)).find((item) => item.status === "pending");
+  await env.pool.query("UPDATE email_outbox SET next_attempt_at = NOW() - INTERVAL '1 second' WHERE id = $1", [other.id]);
+  await env.pool.query("CREATE SEQUENCE test_121_once");
+  await env.pool.query(
+    `CREATE FUNCTION test_121_once() RETURNS trigger LANGUAGE plpgsql AS $$
+     BEGIN IF nextval('test_121_once') = 1 THEN RAISE EXCEPTION 'connection lost (test)'; END IF; RETURN NEW; END $$`,
+  );
+  await env.pool.query(
+    `CREATE TRIGGER test_121_once BEFORE UPDATE ON email_outbox FOR EACH ROW
+       WHEN (NEW.status = 'sent' AND OLD.id = ${Number(other.id)}) EXECUTE FUNCTION test_121_once()`,
+  );
+  try {
+    await deliver();
+  } finally {
+    await env.pool.query("DROP TRIGGER test_121_once ON email_outbox");
+    await env.pool.query("DROP FUNCTION test_121_once()");
+    await env.pool.query("DROP SEQUENCE test_121_once");
+  }
+  assert.equal(mailer.sent.filter((mail) => mail.idempotencyKey === `sentilow-email-${other.id}`).length, 1);
+  assert.equal((await outboxOf(booking.id)).find((item) => item.id === other.id).status, "sent");
 });
 
 test("check-in reminders: once per stay, the day before check-in, not right after the confirmation, and not if cancelled before sending", async () => {
@@ -597,4 +710,168 @@ test("with email off nothing is queued, and an email that cannot be queued never
   } finally {
     await env.pool.query("ALTER TABLE email_outbox DROP CONSTRAINT test_refuse_all");
   }
+});
+
+test("a guest email is not sent once the guest's account is closed, also one taken for sending before the close or queued as it closed; the old address is not kept (#158)", async () => {
+  server.setMailer(downMailer());
+  const booking = await paidStay(20);
+  server.setMailer(mailer);
+  const closedEmail = `closed-${guest.id}@closed.invalid`;
+  // The account is closed during the delivery, after the first guest email
+  // went: the rest were taken with the old address, and the close's own
+  // update of waiting emails did not see them (as for one committed at the
+  // same moment).
+  let closed = false;
+  const closing = {
+    provider: "fake",
+    send: async (mail) => {
+      await mailer.send(mail);
+      if (!closed && mail.to === guest.email) {
+        closed = true;
+        await env.pool.query("UPDATE users SET email = $2 WHERE id = $1", [guest.id, closedEmail]);
+      }
+    },
+  };
+  await makeDue(booking.id);
+  await deliver(closing);
+  assert.ok(closed);
+  const guestRows = (await outboxOf(booking.id)).filter((row) => ["booking_confirmed", "payment_receipt"].includes(row.kind));
+  assert.equal(guestRows.length, 2);
+  const aboutIt = (address) => mailer.sent.filter((mail) => mail.to === address && mail.subject.includes(booking.booking_number));
+  assert.equal(aboutIt(guest.email).length, 1, "only the one sent before the close");
+  assert.equal(aboutIt(closedEmail).length, 0);
+  const [sent, skipped] = [guestRows.find((row) => row.status === "sent"), guestRows.find((row) => row.status !== "sent")];
+  assert.ok(sent);
+  assert.deepEqual([skipped.status, skipped.last_error, skipped.recipient], ["skipped", "account closed", closedEmail]);
+  // The hosts' emails are not the guest's: sent.
+  const hostRows = (await outboxOf(booking.id)).filter((row) => row.kind === "host_new_booking");
+  assert.ok(hostRows.length > 0);
+  assert.deepEqual([...new Set(hostRows.map((row) => row.status))], ["sent"]);
+});
+
+test("a guest email that would be skipped for another reason after the account closed does not keep the old address either (#158)", async () => {
+  server.setMailer(downMailer());
+  const booking = await paidStay(20);
+  assert.equal((await cancel(guest, booking.id)).status, 200);
+  await server.mailSettled();
+  server.setMailer(mailer);
+  const closedEmail = `closed-${guest.id}@closed.invalid`;
+  // Closed as these emails were queued: the close's own update did not see
+  // them. The confirmation would be skipped anyway (the stay was cancelled).
+  await env.pool.query("UPDATE users SET email = $2 WHERE id = $1", [guest.id, closedEmail]);
+  await makeDue(booking.id);
+  await deliver();
+  const guestRows = (await outboxOf(booking.id)).filter((row) => !row.kind.startsWith("host_"));
+  assert.ok(guestRows.some((row) => row.kind === "booking_confirmed"));
+  assert.deepEqual(
+    guestRows.map((row) => [row.kind, row.status, row.last_error, row.recipient]),
+    guestRows.map((row) => [row.kind, "skipped", "account closed", closedEmail]),
+  );
+  assert.equal(mailer.sent.filter((mail) => mail.subject.includes(booking.booking_number) && !mail.to.startsWith("host-")).length, 0);
+});
+
+test("an account closed during a delivery (the real close) gets none of the guest emails taken before it, and no row keeps the old address (#158)", async () => {
+  const close = await import("../lib/accountClose.js");
+  server.setMailer(downMailer());
+  const booking = await paidStay(20);
+  assert.equal((await cancel(guest, booking.id)).status, 200);
+  await server.mailSettled();
+  server.setMailer(mailer);
+  const oldEmail = guest.email;
+  // The guest asks for the account to be closed (the stay is cancelled and
+  // refunded, so nothing stops it) while the waiting emails go out: the owner
+  // closes it after the first guest email went.
+  let closedAs = null;
+  const closing = {
+    provider: "fake",
+    send: async (mail) => {
+      await mailer.send(mail);
+      if (!closedAs && mail.to === oldEmail) closedAs = (await close.closeGuestAccount({ email: oldEmail, userId: guest.id })).closedEmail;
+    },
+  };
+  await makeDue(booking.id);
+  await deliver(closing);
+  assert.ok(closedAs, "the close went through");
+  const aboutIt = (address) => mailer.sent.filter((mail) => mail.to === address && mail.subject.includes(booking.booking_number));
+  assert.equal(aboutIt(oldEmail).length, 1, "only the one sent before the close");
+  const all = await outboxOf(booking.id);
+  assert.deepEqual(all.filter((row) => row.recipient.toLowerCase() === oldEmail.toLowerCase()), [], "no row keeps the old address");
+  const guestRows = all.filter((row) => row.recipient === closedAs);
+  assert.ok(guestRows.filter((row) => row.status === "skipped").length >= 2, JSON.stringify(guestRows.map((row) => [row.kind, row.status])));
+  assert.deepEqual(guestRows.filter((row) => row.status === "pending"), []);
+});
+
+test("email delivery told to stop sends no more, and hands back the emails it took for the next run (#127)", async () => {
+  server.setMailer(downMailer());
+  const booking = await paidStay(20);
+  server.setMailer(mailer);
+  await makeDue(booking.id);
+  const before = await outboxOf(booking.id);
+  assert.ok(before.length >= 2, `${before.length} emails`);
+  assert.ok(before.every((row) => row.status === "pending"));
+
+  const stopping = new AbortController();
+  const stoppingMailer = {
+    provider: "fake",
+    send: async (mail) => {
+      stopping.abort();
+      return mailer.send(mail);
+    },
+  };
+  const counts = await outbox.deliverDueEmails({ mailer: stoppingMailer, frontendOrigin: FRONTEND, signal: stopping.signal });
+  assert.equal(counts.sent, 1, JSON.stringify(counts));
+  assert.equal(counts.stopped, true, JSON.stringify(counts));
+  const handedBack = (await outboxOf(booking.id)).filter((row) => row.status === "pending");
+  assert.ok(handedBack.length >= 1, "some are left for the next run");
+  for (const row of handedBack) {
+    assert.equal(row.attempts, before.find((was) => was.id === row.id).attempts, "a try that never happened is not counted");
+  }
+
+  // Due again at once: the next run sends them.
+  await deliver();
+  assert.deepEqual(
+    (await outboxOf(booking.id)).map((row) => row.status),
+    before.map(() => "sent"),
+  );
+});
+
+test("emails sent after an answer stop between emails once the server is stopping, and hand back the rest (#156)", async () => {
+  server.setMailer(downMailer());
+  const booking = await paidStay(24);
+  await makeDue(booking.id);
+  const before = await outboxOf(booking.id);
+  assert.ok(before.length >= 2, `${before.length} emails`);
+
+  const stopping = await import("../services/stopping.js");
+  const { deliverEmailsSoon } = await import("../services/afterAnswering.js");
+  server.setMailer({
+    provider: "fake",
+    send: async (mail) => {
+      stopping.beginStopping();
+      return mailer.send(mail);
+    },
+  });
+  try {
+    deliverEmailsSoon();
+    await server.mailSettled();
+    const after = await outboxOf(booking.id);
+    assert.equal(after.filter((row) => row.status === "sent").length, 1, "no email after the stop signal");
+    const handedBack = after.filter((row) => row.status === "pending");
+    assert.equal(handedBack.length, before.length - 1);
+    for (const row of handedBack) {
+      assert.equal(row.attempts, before.find((was) => was.id === row.id).attempts, "a try that never happened is not counted");
+    }
+    // While stopping, a call starts no delivery at all.
+    deliverEmailsSoon();
+    await server.mailSettled();
+    assert.equal((await outboxOf(booking.id)).filter((row) => row.status === "sent").length, 1);
+  } finally {
+    stopping.resetStoppingForTests();
+    server.setMailer(mailer);
+  }
+  await deliver();
+  assert.deepEqual(
+    (await outboxOf(booking.id)).map((row) => row.status),
+    before.map(() => "sent"),
+  );
 });

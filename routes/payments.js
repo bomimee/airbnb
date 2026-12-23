@@ -2,7 +2,14 @@
 // refunds and payment events (P3-2). The webhook has its own router, mounted
 // before the JSON body parser (its signature covers the raw body).
 import express from "express";
-import { getBookingForPayment, getPaymentAttention, getRefundById, getRefundHistory } from "../db.js";
+import {
+  getBookingForPayment,
+  getPaymentAttention,
+  getRefundById,
+  getRefundHistory,
+  noteUnansweredCaptureDismissed,
+  takeRateLimitSlot,
+} from "../db.js";
 import { isAnswerError } from "../lib/httpErrors.js";
 import {
   captureOrderForBooking,
@@ -13,14 +20,17 @@ import {
 import { refundCosts } from "../lib/payments/fees.js";
 import { toMinorUnits } from "../lib/payments/money.js";
 import { PaymentProviderError } from "../lib/payments/paypal.js";
-import { paypalCaptureSchema, refundRetrySchema } from "../lib/validation.js";
+import { PAYPAL_ORDERS_ACCOUNT, TOO_MANY_ORDERS } from "../lib/rateLimits.js";
+import { errorForLog } from "../lib/redact.js";
+import { paypalCaptureSchema, refundRetrySchema, unansweredCheckedSchema } from "../lib/validation.js";
 import { deliverEmailsSoon } from "../services/afterAnswering.js";
 import { authenticate, requireRole } from "../services/auth.js";
 import { finishBeforeExit } from "../services/inFlight.js";
 import { bookingFor, bookingForGuest } from "../services/bookings.js";
 import { amountOf, refundView } from "../services/cancellation.js";
 import { providers } from "../services/providers.js";
-import { validInput, villaIdParam } from "../services/requests.js";
+import { sendTooMany, validInput, villaIdParam } from "../services/requests.js";
+import { stopping } from "../services/stopping.js";
 
 const router = express.Router();
 router.param("villaId", villaIdParam);
@@ -35,6 +45,13 @@ const PAYMENTS_OFF = { error: "Online payment is not available yet", code: "PAYM
 const PAYMENT_IN_PROGRESS = {
   error: "PayPal is still processing an earlier payment for this booking. Please wait a few minutes instead of paying again.",
   code: "PAYMENT_IN_PROGRESS",
+};
+// A capture call of another order of the booking PayPal has not answered yet
+// (#162): sent with that order (`orderId`), which the payment page checks
+// instead of paying again.
+const PAYMENT_BEING_CHECKED = {
+  error: "We are still waiting for PayPal's answer about an earlier payment for this booking. Please check that payment instead of paying again.",
+  code: "PAYMENT_BEING_CHECKED",
 };
 const PROVIDER_UNREACHABLE = {
   error: "We could not get an answer from PayPal. Please try again in a moment; you will not be charged twice.",
@@ -52,20 +69,30 @@ const CAPTURE_REFUSED = {
   error: "PayPal did not take this payment, so you have not been charged. Please go back to the calendar and try again.",
   code: "PAYMENT_NOT_COMPLETED",
 };
+// Another channel's booking covers one of the hold's nights (P1-7, #147).
+const DATES_TAKEN = { error: "These dates were just booked on another channel. You have not been charged.", code: "DATES_TAKEN" };
 
 // Creates a PayPal order for the booking's stored total (PLAN P3-3). Only its
 // guest may pay; anything the client sends about amounts is ignored
-// (invariant 4). 409 when it is not a hold with enough time left to pay.
+// (invariant 4). 409 when it is not a hold with enough time left to pay, or
+// another channel has taken one of its nights. 429 past the orders one
+// account may start in a short time (#151).
 router.post("/api/bookings/:id/paypal-order", authenticate, finishBeforeExit(async (req, res) => {
   if (!providers.paymentAdapter) return res.status(503).json(PAYMENTS_OFF);
   try {
     const booking = await bookingFor(req, res, { hostToo: false });
     if (!booking) return;
+    const slot = await takeRateLimitSlot({ ...PAYPAL_ORDERS_ACCOUNT, subject: String(req.user.id) });
+    if (!slot.allowed) return sendTooMany(res, slot.retryAfterSeconds, { error: TOO_MANY_ORDERS, code: "TOO_MANY_ORDERS" });
     const result = await createOrderForBooking(providers.paymentAdapter, booking.id);
     if (result.outcome === "not_payable") {
       return res.status(409).json({ error: "This booking is not waiting for payment.", code: "NOT_PAYABLE" });
     }
     if (result.outcome === "payment_in_progress") return res.status(409).json(PAYMENT_IN_PROGRESS);
+    if (result.outcome === "payment_unanswered") {
+      return res.status(409).json({ ...PAYMENT_BEING_CHECKED, orderId: result.unansweredOrderId });
+    }
+    if (result.outcome === "dates_taken") return res.status(409).json(DATES_TAKEN);
     if (result.outcome === "hold_ending") {
       return res.status(409).json({
         error: "Your hold on these dates is about to end. Please start the booking again.",
@@ -80,7 +107,7 @@ router.post("/api/bookings/:id/paypal-order", authenticate, finishBeforeExit(asy
       if (refusedOutright(error)) return res.status(422).json(ORDER_REFUSED);
       return res.status(502).json(PROVIDER_UNREACHABLE);
     }
-    console.error("Failed to create PayPal order:", error);
+    console.error("Failed to create PayPal order:", errorForLog(error));
     res.status(500).json({ error: "Failed to start the payment" });
   }
 }));
@@ -93,15 +120,55 @@ const CAPTURE_ANSWERS = {
   capture_pending: [202, { message: "PayPal is still processing this payment. Your booking is confirmed as soon as it completes." }],
   refunding: [409, { error: "We could not confirm the booking with this payment, so it is being refunded in full.", code: "NOT_CONFIRMED" }],
   payment_not_found: [404, { error: "Payment not found" }],
-  already_paid: [409, { error: "This booking is already paid. This payment was not taken.", code: "ALREADY_PAID" }],
+  already_paid: [409, { error: "This booking is already paid. If PayPal took this payment as well, it is refunded in full.", code: "ALREADY_PAID" }],
+  // 202: the payment page keeps asking (#140). A live hold gets
+  // CAPTURE_UNCONFIRMED_LIVE instead (see below).
+  capture_unconfirmed: [
+    202,
+    {
+      message:
+        "We are still waiting for PayPal's answer about this payment. It can no longer confirm this booking, so if PayPal took the money, it is refunded in full.",
+      code: "CAPTURE_UNCONFIRMED",
+    },
+  ],
   hold_expired: [409, { error: "Your hold on these dates ended before the payment went through. You have not been charged.", code: "HOLD_EXPIRED" }],
-  dates_taken: [409, { error: "These dates were just booked on another channel. You have not been charged.", code: "DATES_TAKEN" }],
+  booking_cancelled: [
+    409,
+    { error: "This booking was cancelled before this payment went through. You have not been charged for this payment.", code: "BOOKING_CANCELLED" },
+  ],
+  dates_taken: [409, DATES_TAKEN],
   restart: [422, { error: "PayPal could not use that payment method. Please choose another one.", code: "PAYMENT_METHOD_DECLINED" }],
   declined: [422, { error: "PayPal declined this payment. You have not been charged.", code: "PAYMENT_DECLINED" }],
   refused: [422, CAPTURE_REFUSED],
   not_approved: [409, { error: "The payment has not been approved in PayPal yet.", code: "ORDER_NOT_APPROVED" }],
   payment_in_progress: [409, PAYMENT_IN_PROGRESS],
+  payment_unanswered: [409, PAYMENT_BEING_CHECKED],
   review: [202, { message: "We are checking this payment with PayPal. The host will contact you about this booking.", code: "UNDER_REVIEW" }],
+};
+
+// capture_unconfirmed while the hold is live: the payment, if it lands, still
+// confirms the booking (#140).
+const CAPTURE_UNCONFIRMED_LIVE = [
+  202,
+  {
+    message:
+      "We are still waiting for PayPal's answer about this payment. If PayPal took the money while your dates are held, your booking is confirmed; anything taken after that is refunded in full.",
+    code: "CAPTURE_UNCONFIRMED",
+  },
+];
+
+// "Not charged" for an order that was never captured, while another order of
+// the booking is refunded in full (#167): both are said.
+const OTHER_REFUND_NOTES = {
+  refunding: (several) =>
+    several ? "Earlier payments for this booking are being refunded in full." : "An earlier payment for this booking is being refunded in full.",
+  refunded: (several) =>
+    several ? "Earlier payments for this booking were refunded in full." : "An earlier payment for this booking was refunded in full.",
+};
+const withOtherRefund = (body, otherRefund) => {
+  const note = otherRefund && OTHER_REFUND_NOTES[otherRefund.state]?.(otherRefund.payments > 1);
+  if (!note || !body.error) return body;
+  return { ...body, error: `${body.error.replace("You have not been charged.", "You have not been charged for this payment.")} ${note}` };
 };
 
 router.post("/api/bookings/:id/paypal-capture", authenticate, finishBeforeExit(async (req, res) => {
@@ -111,10 +178,15 @@ router.post("/api/bookings/:id/paypal-capture", authenticate, finishBeforeExit(a
   try {
     const booking = await bookingFor(req, res, { hostToo: false });
     if (!booking) return;
-    const result = await captureOrderForBooking(providers.paymentAdapter, booking.id, input.orderId);
-    const [status, body] = CAPTURE_ANSWERS[result.outcome];
+    const result = await captureOrderForBooking(providers.paymentAdapter, booking.id, input.orderId, {
+      guestId: booking.guest_id,
+      signal: stopping(),
+    });
+    const [status, answer] = result.outcome === "capture_unconfirmed" && result.confirmable ? CAPTURE_UNCONFIRMED_LIVE : CAPTURE_ANSWERS[result.outcome];
+    const body = withOtherRefund(answer, result.otherRefund);
     const current = bookingForGuest(await getBookingForPayment(booking.id));
-    res.status(status).json({ outcome: result.outcome, booking: current, ...body });
+    const orderToCheck = result.unansweredOrderId ? { orderId: result.unansweredOrderId } : {};
+    res.status(status).json({ outcome: result.outcome, booking: current, ...body, ...orderToCheck });
     deliverEmailsSoon();
   } catch (error) {
     // 503 when the villa's locks were busy: nothing was captured, try again.
@@ -128,17 +200,20 @@ router.post("/api/bookings/:id/paypal-capture", authenticate, finishBeforeExit(a
       console.error("[payments] PayPal capture got no clear answer:", error.message, error.debugId ?? "");
       return res.status(502).json(PROVIDER_UNREACHABLE);
     }
-    console.error("Failed to capture PayPal order:", error);
+    console.error("Failed to capture PayPal order:", errorForLog(error));
     res.status(500).json({ error: "Failed to complete the payment" });
   }
 }));
 
 // What needs the host (PLAN P3-2, #46): refunds still pending or failed, with
-// whether the retry below can send them, and payment events filed for a
-// person in the last 90 days. Booking numbers only, no guest details.
+// whether the retry below can send them, payment events filed for a person in
+// the last 90 days, and capture calls PayPal never answered about in a day
+// (#148) that the host has not checked (#153). The newest 100 events and
+// captures (PAYMENT_ATTENTION_LIMIT); unansweredCapturesTruncated says there
+// were more captures. Booking numbers only, no guest details.
 router.get("/api/payments/attention", authenticate, requireRole("host", "admin"), async (req, res) => {
   try {
-    const { refunds, events } = await getPaymentAttention();
+    const { refunds, events, captures, capturesTruncated } = await getPaymentAttention();
     res.json({
       refunds: refunds.map((refund) => ({
         id: refund.id,
@@ -174,10 +249,47 @@ router.get("/api/payments/attention", authenticate, requireRole("host", "admin")
         bookingNumber: event.booking_number,
         receivedAt: event.received_at,
       })),
+      unansweredCaptures: captures.map((payment) => ({
+        paymentId: payment.id,
+        bookingId: payment.booking_id,
+        bookingNumber: payment.booking_number,
+        villaId: payment.villa_id,
+        orderId: payment.order_id,
+        amount: amountOf(Number(payment.amount_minor), payment.currency),
+        currency: payment.currency,
+        unansweredAt: payment.unanswered_at,
+      })),
+      unansweredCapturesTruncated: capturesTruncated,
     });
   } catch (error) {
-    console.error("Failed to list payments needing attention:", error);
+    console.error("Failed to list payments needing attention:", errorForLog(error));
     res.status(500).json({ error: "Failed to list payments needing attention" });
+  }
+});
+
+// The host checked in PayPal a capture PayPal never answered about (#153):
+// the call `unansweredAt` the list showed leaves it. The payment is left as
+// it is: whatever PayPal did, the host settles in PayPal. 409 CAPTURE_CHANGED
+// when the payment is not listed for that call (a newer call since, PayPal
+// answered, or not such a payment); the host reloads the list.
+router.post("/api/payments/:id/unanswered-checked", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const paymentId = /^\d{1,15}$/.test(req.params.id) ? Number(req.params.id) : 0;
+  if (!paymentId) return res.status(400).json({ error: "Invalid payment id" });
+  const input = validInput(res, unansweredCheckedSchema, req.body ?? {});
+  if (!input) return;
+  try {
+    const outcome = await noteUnansweredCaptureDismissed(paymentId, input.unansweredAt, req.user.id);
+    if (outcome === "not_found") return res.status(404).json({ error: "Payment not found" });
+    if (outcome === "changed") {
+      return res.status(409).json({
+        error: "This payment has changed since the list was loaded. Please check the list again.",
+        code: "CAPTURE_CHANGED",
+      });
+    }
+    res.json({ checked: true });
+  } catch (error) {
+    console.error("Failed to note a checked payment:", errorForLog(error));
+    res.status(500).json({ error: "Failed to note the check" });
   }
 });
 
@@ -248,7 +360,7 @@ router.get("/api/payments/refunds", authenticate, requireRole("host", "admin"), 
       }),
     });
   } catch (error) {
-    console.error("Failed to list refund history:", error);
+    console.error("Failed to list refund history:", errorForLog(error));
     res.status(500).json({ error: "Failed to list refund history" });
   }
 });
@@ -297,7 +409,7 @@ router.post("/api/refunds/:id/retry", authenticate, requireRole("host", "admin")
     deliverEmailsSoon();
   } catch (error) {
     if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
-    console.error("Failed to retry a refund:", error);
+    console.error("Failed to retry a refund:", errorForLog(error));
     res.status(500).json({ error: "Failed to retry the refund" });
   }
 }));

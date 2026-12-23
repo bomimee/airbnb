@@ -12,10 +12,13 @@ import {
   checkOutProblem,
   minNightsFor,
   minNightsFromCalendarDays,
+  lostSelectionNotice,
   NIGHTS_NOT_AVAILABLE,
+  noVillaAvailableNotice,
   nightsFromCalendarDays,
   selectionProblem,
   selectionStillOpen,
+  yourPaymentNightsFromCalendarDays,
 } from "../lib/stayPicker.js";
 
 const rules = { minNights: 2, maxNights: 5, maxGuests: 4, lastCheckOut: "2031-08-01" };
@@ -101,6 +104,60 @@ test("selectionProblem tells a taken night from a stay the villa's rules no long
     "searched for 2 nights, this villa takes 3",
   );
   assert.equal(selectionProblem({ nights, rules, checkIn: "2031-07-01", checkOut: "2031-07-03" }), null);
+});
+
+test("dates picked earlier in the guest's own stay PayPal may still be taking payment for are explained, not called taken (#163)", () => {
+  const paying = yourPaymentNightsFromCalendarDays([
+    { date: "2031-07-13", available: false, yourPayment: true },
+    { date: "2031-07-14", available: true },
+  ]);
+  assert.deepEqual(paying, { "2031-07-13": true, "2031-07-14": false });
+  assert.deepEqual(yourPaymentNightsFromCalendarDays(undefined), {});
+
+  let nights = nightsWithout("2031-07-13");
+  const notice = (yourPaymentNights, checkIn, checkOut) =>
+    lostSelectionNotice({ problem: selectionProblem({ nights, rules, checkIn, checkOut }), nights, yourPaymentNights, rules, checkIn, checkOut });
+  assert.match(notice(paying, "2031-07-12", "2031-07-14"), /PayPal may still be taking your payment for a stay you are holding/);
+  assert.match(notice(paying, "2031-07-12", "2031-07-14"), /My bookings/);
+  assert.match(notice(paying, "2031-07-13", ""), /PayPal may still be taking/, "a check-in alone, by its shortest stay");
+  assert.equal(
+    notice({}, "2031-07-12", "2031-07-14"),
+    "Some of the nights you picked are no longer available. The calendar is up to date; please choose other dates.",
+  );
+  assert.equal(
+    lostSelectionNotice({ problem: "This villa takes stays of at least 3 nights", yourPaymentNights: paying, rules, checkIn: "2031-07-12", checkOut: "2031-07-14" }),
+    "This villa takes stays of at least 3 nights. Please choose other dates.",
+  );
+  // Another night taken by someone else too: both are said.
+  nights = nightsWithout("2031-07-13", "2031-07-14");
+  assert.equal(
+    notice(paying, "2031-07-12", "2031-07-15"),
+    "Some of the nights you picked are no longer available. The calendar is up to date; please choose other dates. " +
+      "PayPal may still be taking your payment for a stay you are holding on some of these nights. Check it in My bookings.",
+  );
+});
+
+test("the Home search's notice when no villa is free: a shared reason as it is, and the guest's own payment without other dates (#170)", () => {
+  const taken = { available: false, reason: "Some of these nights are not available" };
+  const rule = { available: false, reason: "This villa takes stays of at least 3 nights" };
+  const yours = {
+    available: false,
+    reason: "PayPal may still be taking your payment for a stay you are holding on some of these nights; check it in My bookings",
+    yourPayment: true,
+  };
+  const mixed = {
+    available: false,
+    reason: "Some of these nights are not available, and PayPal may still be taking your payment for a stay you are holding on some of them; check it in My bookings",
+    yourPayment: true,
+  };
+  assert.equal(noVillaAvailableNotice([taken, taken]), "Some of these nights are not available. Try other dates.");
+  assert.equal(noVillaAvailableNotice([taken, rule]), "Sorry, none of our villas is available for those dates. Try other dates.");
+  assert.equal(noVillaAvailableNotice([yours]), `${yours.reason}.`);
+  assert.equal(noVillaAvailableNotice([mixed]), `${mixed.reason}.`);
+  const named = "None of our villas is available for those dates, and PayPal may still be taking your payment for a stay you are holding on some of these nights. Check it in My bookings.";
+  assert.equal(noVillaAvailableNotice([yours, taken]), named);
+  assert.equal(noVillaAvailableNotice([taken, mixed]), named);
+  assert.equal(noVillaAvailableNotice([{ available: false, reason: null }]), "Sorry, none of our villas is available for those dates. Try other dates.");
 });
 
 test("calendarFetchRange covers the grid, a look-ahead for check-ins, and the picked stay", () => {

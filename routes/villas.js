@@ -41,6 +41,7 @@ import { afterAnswering } from "../services/afterAnswering.js";
 import { authenticate, requireRole } from "../services/auth.js";
 import { providers } from "../services/providers.js";
 import { validInput, villaIdParam } from "../services/requests.js";
+import { stopping } from "../services/stopping.js";
 
 const router = express.Router();
 router.param("villaId", villaIdParam);
@@ -201,11 +202,14 @@ const storedPhotoOf = (res, upload) => {
 // A removed photo goes from the storage too, after the answer. Its removal was
 // queued with the photo's row (030); one that fails, or waits for the storage
 // to be set up, is tried again by the photo-deletions job (#109). The photo is
-// off the site either way.
+// off the site either way. A call to the storage is cut off once the server is
+// stopping (#156); the job asks again.
 const removeFromStorage = (photo) => {
   const storage = providers.photoStorage;
   if (!storage || !photo?.storage_key) return;
-  afterAnswering("removing a photo from the photo storage", () => removeStoredPhoto(storage, photo.storage_key));
+  afterAnswering("removing a photo from the photo storage", () =>
+    removeStoredPhoto(storage, photo.storage_key, { signal: stopping() }),
+  );
 };
 
 router.post("/api/properties/:villaId/photos", authenticate, requireRole("host", "admin"), async (req, res) => {

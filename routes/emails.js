@@ -8,6 +8,7 @@ import {
   HOST_EMAIL_KINDS,
   readEmailIntro,
 } from "../lib/mailer/bookingEmails.js";
+import { errorForLog } from "../lib/redact.js";
 import { deliverEmailsSoon } from "../services/afterAnswering.js";
 import { authenticate, requireRole } from "../services/auth.js";
 import { providers } from "../services/providers.js";
@@ -48,7 +49,7 @@ router.get("/api/email-texts", authenticate, requireRole("host", "admin"), async
   try {
     res.json({ texts: emailTextItems(await getEmailTexts()), maxLength: EMAIL_INTRO_MAX, mailOn: Boolean(providers.mailer) });
   } catch (error) {
-    console.error("Failed to read email texts:", error);
+    console.error("Failed to read email texts:", errorForLog(error));
     res.status(500).json({ error: "Failed to read the email texts" });
   }
 });
@@ -67,7 +68,7 @@ router.put("/api/email-texts/:kind", authenticate, requireRole("host", "admin"),
     const text = emailTextItems(await getEmailTexts()).find((item) => item.kind === kind);
     res.json({ text });
   } catch (error) {
-    console.error("Failed to save an email text:", error);
+    console.error("Failed to save an email text:", errorForLog(error));
     res.status(500).json({ error: "Failed to save the email text" });
   }
 });
@@ -79,7 +80,7 @@ router.get("/api/email-outbox/attention", authenticate, requireRole("host", "adm
   try {
     res.json({ emails: (await getEmailAttention()).map(emailItemOf), mailOn: Boolean(providers.mailer) });
   } catch (error) {
-    console.error("Failed to read the email outbox:", error);
+    console.error("Failed to read the email outbox:", errorForLog(error));
     res.status(500).json({ error: "Failed to read the emails" });
   }
 });
@@ -95,7 +96,7 @@ router.post("/api/email-outbox/:id/retry", authenticate, requireRole("host", "ad
     res.json({ email: { id: row.id, kind: row.kind, status: row.status } });
     deliverEmailsSoon();
   } catch (error) {
-    console.error("Failed to retry an email:", error);
+    console.error("Failed to retry an email:", errorForLog(error));
     res.status(500).json({ error: "Failed to retry the email" });
   }
 });

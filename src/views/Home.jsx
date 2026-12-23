@@ -5,6 +5,7 @@ import { PHOTO_WIDTH, fallbackHueOf, formatUsd, getCoverFromPhotos } from "../ut
 import ApproxPrice from "../components/ApproxPrice";
 import { bookingCalendarPath, villaPath } from "../utils/paths";
 import { isDateString, todayInVillaTz } from "../../lib/dates.js";
+import { noVillaAvailableNotice } from "../../lib/stayPicker.js";
 import {
   Calendar,
   Users,
@@ -100,12 +101,7 @@ export default function Home() {
     } else if (answers.every((answer) => answer.available === null)) {
       setSearchError(answers[0]?.reason || "Could not check availability. Please try again.");
     } else if (answers.every((answer) => answer.available === false)) {
-      const reasons = [...new Set(answers.map((answer) => answer.reason).filter(Boolean))];
-      setSearchError(
-        reasons.length === 1
-          ? `${reasons[0]}. Try other dates.`
-          : "Sorry, none of our villas is available for those dates. Try other dates.",
-      );
+      setSearchError(noVillaAvailableNotice(answers));
       setSearchDates({ checkIn: "", checkOut: "", guests });
     } else {
       setSearchDates({ checkIn, checkOut, guests });

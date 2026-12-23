@@ -5,7 +5,8 @@ import { errorOf } from "../api/client";
 import { bookingCalendarPath, bookingPath, checkoutPath } from "../utils/paths";
 import { cancellationPolicyLines, discountLabel, taxPercent } from "../utils/villaHelpers";
 import { MIN_MINUTES_LEFT_TO_PAY } from "../../lib/holds.js";
-import { CheckCircle, ChevronLeft, Clock, CreditCard, Info, Pencil } from "lucide-react";
+import { newMessagesNote } from "../../lib/messages.js";
+import { CheckCircle, ChevronLeft, Clock, CreditCard, Info, Mail, Pencil } from "lucide-react";
 import { GuestDetailsForm, GuestDetailsSummary } from "../components/GuestDetails";
 import { ApproxTotal } from "../components/ApproxPrice";
 import { formValuesOf, saveGuestDetails } from "../utils/guestDetailsForm";
@@ -27,6 +28,16 @@ import { formValuesOf, saveGuestDetails } from "../utils/guestDetailsForm";
 // PayPal, never here.
 
 const SDK_SCRIPT_ID = "paypal-js-sdk";
+
+// How long a capture, or a check of one, waits for the server's answer (#149).
+// Without a limit, a connection lost without a reset would keep the page
+// waiting for good. The server's longest usual answer is under a minute (a few
+// PayPal calls of at most 10 seconds each, a fresh access token, lock waits of
+// up to 8); one that takes longer is no worse off for being given up: giving
+// up is no answer (status 0), so the guest is asked to check the payment,
+// never to pay again, and the check finds what the server did.
+const ANSWER_WAIT_MS = 60_000;
+const answerWait = () => (typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(ANSWER_WAIT_MS) : undefined);
 
 // A hold's stored cancellation terms (P4-2), as compared when the stay is
 // held again: the first night's charge counts only under a policy that keeps it.
@@ -103,6 +114,10 @@ const readUnsettled = (bookingId) => {
     return null;
   }
 };
+// Answers that end the page's payment for good with nothing taken, though the
+// page shows them as a failure: the payment is let go of, so a reload offers
+// to pay again instead of asking about it (#146).
+const NOTHING_TAKEN = ["PAYMENT_NOT_COMPLETED", "HOLD_EXPIRED", "BOOKING_CANCELLED", "DATES_TAKEN"];
 
 export default function PaymentGateway() {
   const { bookingId: routeBookingId } = useParams();
@@ -121,7 +136,7 @@ export default function PaymentGateway() {
   const givenBreakdown = location.state?.priceBreakdown ?? null;
 
   // loading → missing | closed | confirmed | off | ready → paying → confirmed | processing | uncertain | failed
-  // (unavailable: the dates could not be held again)
+  // (unavailable: the dates could not be held again; uncertain → checking → as paying)
   const [phase, setPhase] = useState("loading");
   const [paypalConfig, setPaypalConfig] = useState(null);
   const [booking, setBooking] = useState(null);
@@ -136,6 +151,9 @@ export default function PaymentGateway() {
   // hold_seconds_left without trusting this device's clock against the server's.
   const holdSeenRef = useRef(0);
   const lastOrderRef = useRef(null);
+  // createOrder stopped with its reason on screen: PayPal's onError, which
+  // follows, adds nothing to it.
+  const explainedRef = useRef(false);
   const buttonsRef = useRef(null);
   const containerRef = useRef(null);
 
@@ -260,8 +278,9 @@ export default function PaymentGateway() {
       // A payment this browser sent for the booking and never heard back
       // about: check it before offering to pay again.
       const unsettled = readUnsettled(found.id);
+      // An order of a booking shown before is not this one's (#145 review).
+      lastOrderRef.current = unsettled;
       if (unsettled) {
-        lastOrderRef.current = unsettled;
         setMessage("We have not had an answer about your last payment for this booking yet.");
         setPhase("uncertain");
         return;
@@ -303,16 +322,29 @@ export default function PaymentGateway() {
   // go of it once the booking is paid or the payment was declined.
   useEffect(() => {
     if (!shownBookingId) return;
-    if (["processing", "uncertain", "paying"].includes(phase) && lastOrderRef.current) {
+    if (["processing", "uncertain", "paying", "checking"].includes(phase) && lastOrderRef.current) {
       sessionStorage.setItem(unsettledKey(shownBookingId), JSON.stringify({ orderId: lastOrderRef.current }));
     } else if (["confirmed", "ready", "closed"].includes(phase)) {
       sessionStorage.removeItem(unsettledKey(shownBookingId));
     }
   }, [phase, shownBookingId]);
 
-  // What the server answered to a capture.
+  // A capture call of an earlier order of the booking (another tab's) has had
+  // no answer yet, and PayPal may still take that money (#162): the page
+  // checks that order (Check the payment) instead of letting the guest pay
+  // again. Without one, it watches the booking.
+  const checkEarlierPayment = useCallback((orderId) => {
+    lastOrderRef.current = orderId ?? null;
+    setMessage("We have not had an answer about an earlier payment for this booking yet.");
+    setPhase(orderId ? "uncertain" : "processing");
+  }, []);
+
+  // What the server answered to a capture of `orderId`. An answer about an
+  // order the page has moved on from (a new order since) is not about this
+  // payment, and changes nothing (#145).
   const settle = useCallback(
-    (res, actions) => {
+    (res, actions, orderId) => {
+      if (orderId !== lastOrderRef.current) return undefined;
       const { status, data } = res;
       if (status === 200) {
         setBooking(data.booking);
@@ -326,10 +358,14 @@ export default function PaymentGateway() {
         setPhase("processing");
         return undefined;
       }
-      if (data.code === "PAYMENT_METHOD_DECLINED" && actions) {
+      // PayPal could not use the payment method. In PayPal's window, PayPal
+      // asks for another one; asked again from this page (Check the payment,
+      // the processing poll), the guest pays again, and the new order lets
+      // them choose (#146).
+      if (data.code === "PAYMENT_METHOD_DECLINED") {
         setError(data.error);
         setPhase("ready");
-        return actions.restart();
+        return actions ? actions.restart() : undefined;
       }
       if (data.code === "ALREADY_PAID") {
         setPhase("confirmed");
@@ -343,6 +379,10 @@ export default function PaymentGateway() {
         setPhase("uncertain");
         return undefined;
       }
+      if (data.code === "PAYMENT_BEING_CHECKED") {
+        checkEarlierPayment(data.orderId);
+        return undefined;
+      }
       if (data.code === "PAYMENT_IN_PROGRESS") {
         setMessage(data.error);
         setPhase("processing");
@@ -353,12 +393,13 @@ export default function PaymentGateway() {
         setPhase("ready");
         return undefined;
       }
-      // HOLD_EXPIRED, NOT_CONFIRMED (refunded), anything else.
+      // HOLD_EXPIRED, BOOKING_CANCELLED, NOT_CONFIRMED (refunded), anything else.
+      if (NOTHING_TAKEN.includes(data.code)) sessionStorage.removeItem(unsettledKey(bookingRef.current.id));
       setMessage(data.error || "The payment could not be completed.");
       setPhase("failed");
       return undefined;
     },
-    [refreshMyBookings],
+    [refreshMyBookings, checkEarlierPayment],
   );
 
   const capture = useCallback(
@@ -366,6 +407,7 @@ export default function PaymentGateway() {
       apiRequest(`/api/bookings/${bookingRef.current.id}/paypal-capture`, {
         method: "POST",
         body: { orderId },
+        signal: answerWait(),
       }),
     [apiRequest],
   );
@@ -403,6 +445,11 @@ export default function PaymentGateway() {
           style: { layout: "vertical", shape: "rect", label: "pay" },
           createOrder: async () => {
             setError("");
+            explainedRef.current = false;
+            const stop = (reason) => {
+              explainedRef.current = true;
+              return new Error(reason);
+            };
             // The hold on screen is paid as it is while it has time left: its
             // total was fixed when it was made, whatever the host has changed
             // since (invariant 5). Only a hold about to end is asked for again
@@ -437,24 +484,38 @@ export default function PaymentGateway() {
               ? shown.hold_seconds_left - (Date.now() - holdSeenRef.current) / 1000
               : 0;
             let held = secondsLeft > MIN_MINUTES_LEFT_TO_PAY * 60 + 30 ? shown : await holdAgain();
-            if (!held) throw new Error("hold");
+            if (!held) throw stop("hold");
             let res = await orderFor(held);
             // The hold on screen was cancelled meanwhile (another stay asked
             // for in another tab, the host) or is ending sooner than counted
             // here: hold the stay again, on the same terms as above.
             if (held === shown && ["NOT_PAYABLE", "HOLD_ENDING"].includes(res.data.code)) {
               held = await holdAgain();
-              if (!held) throw new Error("hold");
+              if (!held) throw stop("hold");
               res = await orderFor(held);
             }
+            // Another channel has taken one of the nights (#147): no hold of
+            // them can be paid.
+            if (res.data.code === "DATES_TAKEN") {
+              setMessage(res.data.error);
+              setPhase("unavailable");
+              throw stop(res.data.code);
+            }
+            if (res.data.code === "PAYMENT_BEING_CHECKED") {
+              checkEarlierPayment(res.data.orderId);
+              throw stop(res.data.code);
+            }
+            // The booking is watched, not an order this page made before
+            // (#162 review): that one may be approved and still uncaptured.
             if (res.data.code === "PAYMENT_IN_PROGRESS") {
+              lastOrderRef.current = null;
               setMessage(res.data.error);
               setPhase("processing");
-              throw new Error(res.data.code);
+              throw stop(res.data.code);
             }
             if (!res.ok) {
               setError(res.data.error || "The payment could not be started.");
-              throw new Error(res.data.code || "order");
+              throw stop(res.data.code || "order");
             }
             lastOrderRef.current = res.data.orderId;
             return res.data.orderId;
@@ -462,11 +523,16 @@ export default function PaymentGateway() {
           onApprove: async (data, actions) => {
             setPhase("paying");
             lastOrderRef.current = data.orderID;
-            return settle(await capture(data.orderID), actions);
+            return settle(await capture(data.orderID), actions, data.orderID);
           },
           onCancel: () => setError("Payment cancelled. Your dates stay held until the timer runs out."),
-          onError: () =>
-            setError((current) => current || "PayPal ran into a problem. Please try again in a moment."),
+          onError: () => {
+            if (explainedRef.current) {
+              explainedRef.current = false;
+              return;
+            }
+            setError((current) => current || "PayPal ran into a problem. Please try again in a moment.");
+          },
         });
         buttonsRef.current = buttons;
         return buttons.render(containerRef.current);
@@ -479,7 +545,7 @@ export default function PaymentGateway() {
       buttonsRef.current?.close?.();
       buttonsRef.current = null;
     };
-  }, [paypalConfig, hasHold, detailsGiven, requestHold, apiRequest, capture, settle]);
+  }, [paypalConfig, hasHold, detailsGiven, requestHold, apiRequest, capture, settle, checkEarlierPayment]);
 
   // Where the details form starts when the hold has none yet.
   const needsDetailsStart = phase === "ready" && hasHold && !detailsGiven && detailsStart === undefined;
@@ -502,21 +568,42 @@ export default function PaymentGateway() {
   useEffect(() => {
     if (phase !== "processing" || !bookingId) return undefined;
     let tries = 0;
-    const timer = setInterval(async () => {
+    let stopped = false;
+    let timer;
+    const check = async () => {
       tries += 1;
       if (lastOrderRef.current) {
-        const checked = await capture(lastOrderRef.current);
+        const orderId = lastOrderRef.current;
+        const checked = await capture(orderId);
+        if (stopped) return;
         if (checked.status !== 202 && checked.data.code !== "PAYMENT_IN_PROGRESS") {
-          settle(checked, null);
+          settle(checked, null, orderId);
           return;
         }
         if (tries >= 24) {
-          setMessage("PayPal is still processing the payment. We will confirm the booking as soon as it completes; check My Bookings later.");
+          // What the booking is now says what the payment can still do: a
+          // hold that ended is never promised a confirmation (#140).
+          const current = checked.data.booking;
+          if (current?.booking_status === "confirmed") {
+            setBooking(current);
+            setPhase("confirmed");
+            refreshMyBookings();
+            return;
+          }
+          const holdOn = current?.booking_status === "pending" && current.hold_seconds_left > 0;
+          if (checked.data.code === "UNDER_REVIEW") setMessage(checked.data.message);
+          else
+            setMessage(
+              holdOn
+                ? "PayPal is still processing the payment. If it completes while your dates are held, your booking is confirmed; anything taken after that is refunded in full. Check My Bookings later."
+                : "PayPal has not finished with this payment yet. It can no longer confirm this booking: if PayPal took the money, it is refunded in full. Check My Bookings later.",
+            );
           setPhase("failed");
         }
         return;
       }
-      const res = await apiRequest(`/api/bookings/${bookingId}`);
+      const res = await apiRequest(`/api/bookings/${bookingId}`, { signal: answerWait() });
+      if (stopped) return;
       if (res.ok && res.data.booking.booking_status === "confirmed") {
         setBooking(res.data.booking);
         setPhase("confirmed");
@@ -528,13 +615,29 @@ export default function PaymentGateway() {
         setMessage("PayPal is still processing the payment. We will confirm the booking as soon as it completes; check My Bookings later.");
         setPhase("failed");
       }
-    }, 5000);
-    return () => clearInterval(timer);
+    };
+    // Each check goes 5 seconds after the one before has its answer, never
+    // while it waits: the server asks PayPal for each (#145).
+    const checkThenWait = async () => {
+      try {
+        await check();
+      } finally {
+        if (!stopped) timer = setTimeout(checkThenWait, 5000);
+      }
+    };
+    timer = setTimeout(checkThenWait, 5000);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
   }, [phase, bookingId, apiRequest, capture, settle, refreshMyBookings]);
 
+  // Asks about the payment again. Its own phase: the PayPal buttons stay
+  // hidden while the answer is awaited (#141).
   const checkAgain = async () => {
-    setPhase("paying");
-    settle(await capture(lastOrderRef.current), null);
+    setPhase("checking");
+    const orderId = lastOrderRef.current;
+    settle(await capture(orderId), null, orderId);
   };
 
   const holdAgain = async () => {
@@ -594,6 +697,15 @@ export default function PaymentGateway() {
           {!confirmed && phase !== "closed" && (
             <p style={{ ...noteStyle, marginTop: "12px" }}>Only the guest who made this booking can pay for it.</p>
           )}
+          {/* The host's messages not read yet, from the guest's own list (#92). */}
+          {!someoneElses && newMessagesNote(listed?.unreadMessages) && (
+            <p style={{ ...noteStyle, marginTop: "12px" }}>
+              <Link to={`${bookingPath(booking.booking_number)}#messages`} style={{ color: "#2563EB", fontWeight: 600 }}>
+                <Mail size={13} style={{ verticalAlign: "-2px", marginRight: "4px" }} />
+                {newMessagesNote(listed.unreadMessages)}
+              </Link>
+            </p>
+          )}
           <div style={{ display: "flex", gap: "12px", justifyContent: "center", flexWrap: "wrap", marginTop: "24px" }}>
             <Link className="btn btn-primary" to={bookingPath(booking.booking_number)}>
               {someoneElses ? "View the booking" : "View my booking"}
@@ -611,15 +723,23 @@ export default function PaymentGateway() {
 
   const holdSecondsLeft = booking?.hold_seconds_left != null ? booking.hold_seconds_left - (now - holdSeenAt) / 1000 : null;
   const holdEnded = phase === "ready" && holdSecondsLeft !== null && holdSecondsLeft <= 0;
-  const showButtons = paypalConfig && hasHold && detailsGiven && !["unavailable", "failed"].includes(phase) && !holdEnded;
+  // Not while a payment's outcome is open: the guest checks it instead of
+  // paying again (#141). Dimmed and out of reach (inert) while one is being
+  // taken.
+  const showButtons =
+    paypalConfig &&
+    hasHold &&
+    detailsGiven &&
+    !["unavailable", "failed", "processing", "uncertain", "checking"].includes(phase) &&
+    !holdEnded;
   // Who is coming: asked for while the hold can be paid, shown while it is.
-  const showDetails = paypalConfig && hasHold && ["ready", "paying", "processing", "uncertain"].includes(phase) && !holdEnded;
+  const showDetails = paypalConfig && hasHold && ["ready", "paying", "checking", "processing", "uncertain"].includes(phase) && !holdEnded;
   const detailsFormOpen = phase === "ready" && (!detailsGiven || editingDetails);
 
   // While a payment is being taken or its outcome is unknown, the guest stays
   // here: picking dates again would replace this hold, and money already taken
   // for it would then only be refunded (PLAN #50).
-  const paymentUnderway = ["paying", "processing", "uncertain"].includes(phase);
+  const paymentUnderway = ["paying", "checking", "processing", "uncertain"].includes(phase);
   // A long-stay discount (PLAN P2-3), from the hold's quote.
   const discount = quote?.discount ?? null;
 
@@ -685,7 +805,9 @@ export default function PaymentGateway() {
 
           {error && <p style={{ ...errorStyle, marginBottom: "16px" }}>{error}</p>}
 
-          {phase === "paying" && <p style={{ ...noteStyle, marginBottom: "16px" }}>Confirming your payment… please keep this page open.</p>}
+          {["paying", "checking"].includes(phase) && (
+            <p style={{ ...noteStyle, marginBottom: "16px" }}>Confirming your payment… please keep this page open.</p>
+          )}
 
           {phase === "processing" && <p style={{ ...noteStyle, marginBottom: "16px" }}>{message}</p>}
 
@@ -751,6 +873,7 @@ export default function PaymentGateway() {
             <div
               ref={containerRef}
               aria-busy={phase === "paying"}
+              inert={phase !== "ready"}
               style={{
                 display: showButtons ? "block" : "none",
                 opacity: phase === "ready" ? 1 : 0.4,

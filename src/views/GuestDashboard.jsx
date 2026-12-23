@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { useAuth, useBookings, useVillas } from "../context/contexts";
+import { newMessagesNote } from "../../lib/messages.js";
 import { bookingPath, checkoutPath, villaPath } from "../utils/paths";
 import useGuestCancel from "../hooks/useGuestCancel";
 import CancelBookingDialog from "../components/CancelBookingDialog";
@@ -8,9 +9,14 @@ import { User, Mail, Ban, Star, CreditCard } from "lucide-react";
 
 export default function GuestDashboard() {
   const { currentUser } = useAuth();
-  const { bookings, bookingsStatus } = useBookings();
+  const { bookings, bookingsStatus, reloadBookings } = useBookings();
   const { villaConfigs } = useVillas();
   const navigate = useNavigate();
+  // The list again each time this page opens: messages read on a booking's
+  // page meanwhile no longer count as new (PLAN #92).
+  useEffect(() => {
+    void reloadBookings();
+  }, [reloadBookings]);
   const [successMsg, setSuccessMsg] = useState("");
   // Cancelling, with the refund it would give (P3-1), and what the server
   // answered, with what happened to the refund (P3-2).
@@ -262,6 +268,8 @@ export default function GuestDashboard() {
                   const isPending = booking.status === "Pending";
                   const badgeStyle =
                     statusStyles[booking.status] || statusStyles.Cancelled;
+                  // The host's messages not read yet, read on the booking's page (#92).
+                  const messagesNote = newMessagesNote(booking.unreadMessages);
 
                   return (
                     <div
@@ -289,6 +297,18 @@ export default function GuestDashboard() {
                           <Link to={bookingPath(booking.bookingNumber)} style={{ color: "var(--primary)" }}>
                             <strong>{booking.bookingNumber}</strong>
                           </Link>
+                          {messagesNote && (
+                            <>
+                              {" · "}
+                              <Link
+                                to={`${bookingPath(booking.bookingNumber)}#messages`}
+                                style={{ color: "#2563EB", fontWeight: 600 }}
+                              >
+                                <Mail size={13} style={{ verticalAlign: "-2px", marginRight: "4px" }} />
+                                {messagesNote}
+                              </Link>
+                            </>
+                          )}
                         </div>
                         <span
                           style={{

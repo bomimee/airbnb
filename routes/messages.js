@@ -25,6 +25,7 @@ import {
   SAVED_REPLIES_MAX,
   SAVED_REPLY_TITLE_MAX,
 } from "../lib/messages.js";
+import { errorForLog } from "../lib/redact.js";
 import { deliverEmailsSoon } from "../services/afterAnswering.js";
 import { authenticate, requireRole } from "../services/auth.js";
 import { bookingFor } from "../services/bookings.js";
@@ -62,7 +63,7 @@ router.get("/api/bookings/:id/messages", authenticate, async (req, res) => {
     const messages = await getBookingMessages(conversation.booking.id);
     res.json({ messages: messages.map(messageView), you: conversation.side, maxLength: MESSAGE_MAX });
   } catch (error) {
-    console.error("Failed to read messages:", error);
+    console.error("Failed to read messages:", errorForLog(error));
     res.status(500).json({ error: "Failed to load the messages" });
   }
 });
@@ -100,7 +101,7 @@ router.post("/api/bookings/:id/messages", authenticate, async (req, res) => {
     if (providers.mailer) deliverEmailsLater();
   } catch (error) {
     if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
-    console.error("Failed to send a message:", error);
+    console.error("Failed to send a message:", errorForLog(error));
     res.status(500).json({ error: "Failed to send the message" });
   }
 });
@@ -115,7 +116,7 @@ router.post("/api/bookings/:id/messages/read", authenticate, async (req, res) =>
     if (!ids) return res.status(400).json({ error: "ids must be a list of message ids" });
     res.json({ marked: await markBookingMessagesRead(conversation.booking.id, conversation.side, ids) });
   } catch (error) {
-    console.error("Failed to mark messages read:", error);
+    console.error("Failed to mark messages read:", errorForLog(error));
     res.status(500).json({ error: "Failed to mark the messages read" });
   }
 });
@@ -146,7 +147,7 @@ router.get("/api/messages/inbox", authenticate, requireRole("host", "admin"), as
     }));
     res.json({ conversations, unread: conversations.reduce((sum, c) => sum + c.unread, 0) });
   } catch (error) {
-    console.error("Failed to read the inbox:", error);
+    console.error("Failed to read the inbox:", errorForLog(error));
     res.status(500).json({ error: "Failed to load the messages" });
   }
 });
@@ -166,7 +167,7 @@ router.get("/api/message-templates", authenticate, requireRole("host", "admin"),
       max: SAVED_REPLIES_MAX,
     });
   } catch (error) {
-    console.error("Failed to read saved replies:", error);
+    console.error("Failed to read saved replies:", errorForLog(error));
     res.status(500).json({ error: "Failed to load the saved replies" });
   }
 });
@@ -180,7 +181,7 @@ router.post("/api/message-templates", authenticate, requireRole("host", "admin")
     res.status(201).json({ template: savedReplyView(saved) });
   } catch (error) {
     if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
-    console.error("Failed to add a saved reply:", error);
+    console.error("Failed to add a saved reply:", errorForLog(error));
     res.status(500).json({ error: "Failed to save the reply" });
   }
 });
@@ -195,7 +196,7 @@ router.put("/api/message-templates/:id", authenticate, requireRole("host", "admi
     if (!saved) return res.status(404).json({ error: "There is no saved reply with that id" });
     res.json({ template: savedReplyView(saved) });
   } catch (error) {
-    console.error("Failed to change a saved reply:", error);
+    console.error("Failed to change a saved reply:", errorForLog(error));
     res.status(500).json({ error: "Failed to save the reply" });
   }
 });
@@ -207,7 +208,7 @@ router.delete("/api/message-templates/:id", authenticate, requireRole("host", "a
     if (!(await deleteMessageTemplate(id))) return res.status(404).json({ error: "There is no saved reply with that id" });
     res.json({ deleted: true });
   } catch (error) {
-    console.error("Failed to delete a saved reply:", error);
+    console.error("Failed to delete a saved reply:", errorForLog(error));
     res.status(500).json({ error: "Failed to delete the reply" });
   }
 });

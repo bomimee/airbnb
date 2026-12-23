@@ -41,6 +41,7 @@ test("a request in progress is answered; then the background work ends, the pool
   });
   const shutdown = makeShutdown({
     server,
+    beginStopping: () => events.push("stop signal"),
     stopSchedules: async () => {
       events.push("schedules stopping");
       await delay(20);
@@ -72,6 +73,7 @@ test("a request in progress is answered; then the background work ends, the pool
 
   const at = (event) => events.indexOf(event);
   assert.deepEqual(events.slice(0, 2), ["request", "[shutdown] SIGTERM: taking no new requests, finishing the ones in progress"]);
+  assert.ok(at("stop signal") >= 0 && at("stop signal") < at("schedules stopping"), "work under way hears it first (#156)");
   assert.ok(at("schedules stopping") < at("answered"), "timers stop first");
   assert.ok(at("answered") < at("after requests"));
   assert.ok(at("schedules stopped") < at("pool closed"));
@@ -131,6 +133,9 @@ test("background work that does not end in time is named, and a step that fails 
   let poolClosed = false;
   const shutdown = makeShutdown({
     server: failing,
+    beginStopping: () => {
+      throw new Error("test: signal failed");
+    },
     stopSchedules: async () => {
       throw new Error("test: stop failed");
     },
@@ -147,6 +152,7 @@ test("background work that does not end in time is named, and a step that fails 
   await waitFor(() => answerNow);
   const done = shutdown("SIGTERM");
   await delay(50);
+  assert.ok(more.includes("[shutdown] giving the stop signal failed: test: signal failed"));
   assert.ok(more.includes("[shutdown] stopping the schedules failed: test: stop failed"));
   assert.ok(!more.includes("after requests"), "still waiting for the request");
   answerNow();

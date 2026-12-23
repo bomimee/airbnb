@@ -15,6 +15,7 @@ import {
   villaTimeText,
 } from "../lib/mailer/bookingEmails.js";
 import { createResendMailer } from "../lib/mailer/resend.js";
+import { hideEmailAddresses } from "../lib/redact.js";
 
 const booking = {
   bookingNumber: "BK-ABCDEFGHJKMN",
@@ -213,4 +214,35 @@ test("Resend gets the outbox row's idempotency key, and none when not given", as
   assert.equal(requests[0].headers["Idempotency-Key"], "sentilow-email-9");
   assert.ok(!("Idempotency-Key" in requests[1].headers));
   assert.deepEqual(Object.keys(JSON.parse(requests[0].body)), ["from", "to", "subject", "text", "html"]);
+});
+
+test("a refusal keeps what Resend answered, without the addresses in it (#169)", async () => {
+  const answer = JSON.stringify({ statusCode: 422, message: "guest.name@example.test is on the suppression list", name: "validation_error" });
+  const refusing = createResendMailer({ apiKey: "test-key", from: "Sentilow <stay@sentilow.test>", fetchImpl: async () => new Response(answer, { status: 422 }) });
+  await assert.rejects(refusing.send({ to: "guest.name@example.test", subject: "s", text: "t", html: "h" }), {
+    message: 'Resend refused the email (HTTP 422): {"statusCode":422,"message":"[address] is on the suppression list","name":"validation_error"}',
+  });
+  // Taken out before the answer is cut to 300 characters: the cut leaves no
+  // piece of one.
+  const long = createResendMailer({
+    apiKey: "test-key",
+    from: "a@b.test",
+    fetchImpl: async () => new Response(`${"x".repeat(290)} guestname@example.test`, { status: 400 }),
+  });
+  await assert.rejects(long.send({ to: "g@example.test", subject: "s", text: "t", html: "h" }), {
+    message: `Resend refused the email (HTTP 400): ${"x".repeat(290)} [address]`,
+  });
+  // A long answer with no @ in it (an error page): not seconds of work for
+  // the server, which serves no one meanwhile.
+  const page = "x".repeat(100000);
+  let started = performance.now();
+  assert.equal(hideEmailAddresses(page), page);
+  assert.ok(performance.now() - started < 1000, `${Math.round(performance.now() - started)} ms`);
+  const errorPage = createResendMailer({ apiKey: "test-key", from: "a@b.test", fetchImpl: async () => new Response(page, { status: 502 }) });
+  started = performance.now();
+  await assert.rejects(errorPage.send({ to: "g@example.test", subject: "s", text: "t", html: "h" }), {
+    message: `Resend refused the email (HTTP 502): ${"x".repeat(300)}`,
+  });
+  assert.ok(performance.now() - started < 1000, `${Math.round(performance.now() - started)} ms`);
+  assert.equal(hideEmailAddresses(`${"a".repeat(300)}@example.test`), `${"a".repeat(46)}[address]`, "each side at most 254 characters");
 });

@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { startTestEnv, daysFromNow } from "./helpers/testEnv.js";
 import { FeedError } from "../lib/icalFetch.js";
 import { createFakePayPal, fakeWebhookHeaders } from "../lib/payments/fake.js";
-import { parseCalendar, eventNights } from "../lib/ical.js";
+import { parseCalendar, eventNights, importedStays } from "../lib/ical.js";
 
 let env;
 let host;
@@ -15,6 +15,13 @@ let sync;
 let server;
 const feeds = new Map(); // url → text, or an Error to throw
 const fetched = [];
+const fakeFetch = async (url) => {
+  fetched.push(url);
+  const feed = feeds.get(url);
+  if (feed instanceof Error) throw feed;
+  if (feed === undefined) throw new FeedError("The calendar answered HTTP 404");
+  return feed;
+};
 
 before(async () => {
   env = await startTestEnv();
@@ -23,13 +30,7 @@ before(async () => {
   // After startTestEnv: the module imports db.js, which must see the test database.
   sync = await import("../lib/channelSync.js");
   server = await import("../server.js");
-  sync.setFeedFetcher(async (url) => {
-    fetched.push(url);
-    const feed = feeds.get(url);
-    if (feed instanceof Error) throw feed;
-    if (feed === undefined) throw new FeedError("The calendar answered HTTP 404");
-    return feed;
-  });
+  sync.setFeedFetcher(fakeFetch);
 });
 after(async () => {
   sync?.setFeedFetcher(null);
@@ -253,6 +254,165 @@ test("past events are not imported; yesterday's night is kept", async () => {
   );
 });
 
+const channelNights = async (villaId) =>
+  (await env.pool.query("SELECT night, source, external_uid FROM channel_nights WHERE villa_id = $1 ORDER BY night, source", [villaId])).rows;
+const nightsRecordedFrom = async (calendarId) =>
+  (await env.pool.query("SELECT nights_recorded_from FROM external_calendars WHERE id = $1", [calendarId])).rows[0].nights_recorded_from;
+const DAY_MS = 24 * 60 * 60_000;
+// The sync of `text` as it runs `days` from now: that day at the villa, and
+// fetched then (syncExternalCalendar takes both from the clock).
+const syncOn = async ({ villaId, calendarId }, text, days, { releaseAll = false } = {}) => {
+  const db = await import("../db.js");
+  const today = daysFromNow(days);
+  const stays = importedStays(parseCalendar(text), today);
+  return db.applyCalendarImport({ villaId, calendarId, stays, fetchedAt: new Date(Date.now() + days * DAY_MS), today, releaseAll });
+};
+
+test("each sync records the passed nights its calendar blocked; they stay after the sync lets them go (#138)", async () => {
+  const stay = vevent("stay", daysFromNow(-3), daysFromNow(1));
+  const later = vevent("later", daysFromNow(2), daysFromNow(4));
+  const unseen = vevent("unseen", daysFromNow(10), daysFromNow(12));
+  const soon = vevent("soon", daysFromNow(30), daysFromNow(32));
+  const calendar = await villaWithFeed(ics(stay, later, soon));
+  const { villaId, calendarId } = calendar;
+  const source = `ical:${calendarId}`;
+  const night = (days, uid) => ({ night: daysFromNow(days), source, external_uid: uid });
+
+  // The first sync records yesterday's night, the first it keeps; nights
+  // before it never had. From then on every night is recorded.
+  assert.deepEqual(await channelNights(villaId), [night(-1, "stay")]);
+  assert.equal(await nightsRecordedFrom(calendarId), daysFromNow(-1));
+
+  // Tomorrow's sync no longer keeps the night before: it stays recorded, and
+  // tonight's, now passed, is added.
+  assert.deepEqual(await syncOn(calendar, ics(stay, later, soon), 1), { stays: 3, added: 1, removed: 1, holdsCancelled: 0 });
+  assert.deepEqual((await blockRows(villaId)).map((r) => [r.external_uid, r.start_date]), [
+    ["stay", daysFromNow(0)],
+    ["later", daysFromNow(2)],
+    ["soon", daysFromNow(30)],
+  ]);
+  assert.deepEqual(await channelNights(villaId), [night(-1, "stay"), night(0, "stay")]);
+
+  await syncOn(calendar, ics(stay, later, soon), 3);
+  assert.deepEqual(await channelNights(villaId), [night(-1, "stay"), night(0, "stay"), night(2, "later")]);
+  // The day after "later" checks out the channel no longer lists it: its
+  // last night, which the sync before showed, is recorded before it goes.
+  await syncOn(calendar, ics(unseen, soon), 4);
+  assert.deepEqual((await blockRows(villaId)).map((r) => r.external_uid), ["unseen", "soon"]);
+  assert.deepEqual(await channelNights(villaId), [night(-1, "stay"), night(0, "stay"), night(2, "later"), night(3, "later")]);
+
+  // After days without a sync, a stay last seen still to come and gone from
+  // the feed is not recorded: the channel may have let it go before its nights.
+  await syncOn(calendar, ics(soon), 15);
+  assert.deepEqual((await blockRows(villaId)).map((r) => r.external_uid), ["soon"]);
+  assert.equal((await channelNights(villaId)).length, 4);
+  assert.equal(await nightsRecordedFrom(calendarId), daysFromNow(-1), "kept from the first sync");
+});
+
+test("a sync held back for an empty feed records nothing; released, it records the nights the last sync showed (#138)", async () => {
+  // Two events of one calendar on the same nights: one row a night, and the
+  // sync does not fail.
+  const calendar = await villaWithFeed(ics(vevent("a", daysFromNow(-3), daysFromNow(2)), vevent("b", daysFromNow(-2), daysFromNow(1))));
+  const { villaId, calendarId } = calendar;
+  const source = `ical:${calendarId}`;
+  // Which event's UID a shared night keeps is not fixed.
+  assert.deepEqual((await channelNights(villaId)).map((r) => [r.night, r.source]), [[daysFromNow(-1), source]]);
+
+  assert.deepEqual(await syncOn(calendar, ics(), 1), { held: 1 });
+  assert.equal((await channelNights(villaId)).length, 1);
+  assert.equal((await blockRows(villaId)).length, 2, "held: nothing changed");
+
+  // Released two days on: tonight's night, which today's sync showed sold,
+  // is recorded; tomorrow's, last seen still to come, is not.
+  const released = await syncOn(calendar, ics(), 2, { releaseAll: true });
+  assert.equal(released.removed, 2);
+  assert.deepEqual((await channelNights(villaId)).map((r) => r.night), [daysFromNow(-1), daysFromNow(0)]);
+});
+
+test("removing a channel calendar keeps the nights it recorded, and records those its blocks showed sold (#138)", async () => {
+  const calendar = await villaWithFeed(ics(vevent("stay", daysFromNow(-3), daysFromNow(3))));
+  const { villaId, calendarId } = calendar;
+  const { deleteExternalCalendar } = await import("../db.js");
+  // Removed tomorrow, before its first sync of the day: tonight's night,
+  // which today's sync showed, is recorded too.
+  assert.deepEqual(await deleteExternalCalendar(villaId, calendarId, daysFromNow(1)), { removedStays: 1 });
+  assert.deepEqual(await blockRows(villaId), []);
+  assert.deepEqual((await channelNights(villaId)).map((r) => [r.night, r.source]), [
+    [daysFromNow(-1), `ical:${calendarId}`],
+    [daysFromNow(0), `ical:${calendarId}`],
+  ]);
+});
+
+const channelGaps = async (villaId) =>
+  (await env.pool.query("SELECT source, from_night, to_night FROM channel_night_gaps WHERE villa_id = $1 ORDER BY from_night", [villaId])).rows.map(
+    (row) => [row.source, row.from_night, row.to_night],
+  );
+const channelRecordings = async (villaId) =>
+  (await env.pool.query("SELECT source, recorded_from FROM channel_recordings WHERE villa_id = $1 ORDER BY source", [villaId])).rows.map((row) => [
+    row.source,
+    row.recorded_from,
+  ]);
+
+test("a sync after days without one keeps the nights it may have missed as a gap; removing the calendar keeps its recorded start and adds the nights since its last sync (#142)", async () => {
+  const feed = ics(vevent("stay", daysFromNow(-3), daysFromNow(1)), vevent("soon", daysFromNow(30), daysFromNow(32)));
+  const calendar = await villaWithFeed(feed);
+  const { villaId, calendarId } = calendar;
+  const source = `ical:${calendarId}`;
+  assert.deepEqual(await channelRecordings(villaId), [[source, daysFromNow(-1)]]);
+
+  // A sync a day: nothing missed. A day without one: the next feed still
+  // shows yesterday, and the last sync's day was recorded from its blocks.
+  await syncOn(calendar, feed, 1);
+  await syncOn(calendar, feed, 3);
+  assert.deepEqual(await channelGaps(villaId), []);
+  // Days without one: the nights after the last sync's day (3) and before
+  // yesterday (9) may be missing.
+  await syncOn(calendar, feed, 10);
+  assert.deepEqual(await channelGaps(villaId), [[source, daysFromNow(4), daysFromNow(9)]]);
+  // A sync held back for an empty feed is not a sync: the gap is counted
+  // from the last one applied when one is.
+  assert.deepEqual(await syncOn(calendar, ics(), 12), { held: 1 });
+  assert.deepEqual(await channelGaps(villaId), [[source, daysFromNow(4), daysFromNow(9)]]);
+  assert.equal((await channelRecordings(villaId)).length, 1, "recorded once");
+
+  // Removed three days after its last sync: no feed tells of the nights
+  // after that day, nor of its stay still to come (30 to 32), and nothing of
+  // the nights between.
+  const { deleteExternalCalendar } = await import("../db.js");
+  assert.ok(await deleteExternalCalendar(villaId, calendarId, daysFromNow(13)));
+  assert.deepEqual(await channelGaps(villaId), [
+    [source, daysFromNow(4), daysFromNow(9)],
+    [source, daysFromNow(11), daysFromNow(13)],
+    [source, daysFromNow(30), daysFromNow(32)],
+  ]);
+  assert.deepEqual(await channelRecordings(villaId), [[source, daysFromNow(-1)]], "kept after the calendar is gone");
+
+  // Removed the day after its last sync, with no stay to come: no gap.
+  const other = await villaWithFeed(ics(vevent("stay", daysFromNow(-3), daysFromNow(1))));
+  assert.ok(await deleteExternalCalendar(other.villaId, other.calendarId, daysFromNow(1)));
+  assert.deepEqual(await channelGaps(other.villaId), []);
+  // One that synced only before 034 (nothing recorded) counts from the day it
+  // is removed. Of the nights since its last sync, ten days ago, the report
+  // knows yesterday's on that day, so that night is a gap.
+  const old = await env.seedVilla();
+  const oldCalendar = await env.pool.query(
+    `INSERT INTO external_calendars (villa_id, name, url, last_synced_at)
+     VALUES ($1, 'Airbnb', 'https://example.test/o.ics', NOW() - INTERVAL '10 days') RETURNING id`,
+    [old],
+  );
+  const oldSource = `ical:${oldCalendar.rows[0].id}`;
+  assert.ok(await deleteExternalCalendar(old, oldCalendar.rows[0].id, daysFromNow(0)));
+  assert.deepEqual(
+    [await channelGaps(old), await channelRecordings(old)],
+    [[[oldSource, daysFromNow(-1), daysFromNow(0)]], [[oldSource, daysFromNow(0)]]],
+  );
+  // One removed before it ever synced leaves nothing.
+  const never = await env.seedVilla();
+  const added = await env.pool.query("INSERT INTO external_calendars (villa_id, name, url) VALUES ($1, 'Airbnb', 'https://example.test/n.ics') RETURNING id", [never]);
+  assert.ok(await deleteExternalCalendar(never, added.rows[0].id, daysFromNow(5)));
+  assert.deepEqual([await channelGaps(never), await channelRecordings(never)], [[], []]);
+});
+
 test("a sync that fetched earlier than one already applied changes nothing, its error included", async () => {
   const { villaId, url, calendarId } = await villaWithFeed(ics(vevent("new", daysFromNow(70), daysFromNow(72))));
   const { applyCalendarImport, recordCalendarSyncError } = await import("../db.js");
@@ -265,6 +425,7 @@ test("a sync that fetched earlier than one already applied changes nothing, its 
   });
   assert.equal(stale, null);
   assert.deepEqual((await blockRows(villaId)).map((r) => r.external_uid), ["new"]);
+  assert.deepEqual(await channelNights(villaId), [], "records nothing");
   assert.ok(feeds.has(url));
 
   // A failure fetched before the success does not mark the calendar failing.
@@ -360,6 +521,96 @@ test("a hold the sync cancelled cannot be paid; a live hold on nights another ch
     assert.equal(refused.status, 409, refused.text);
     assert.equal(refused.json.code, "DATES_TAKEN");
     assert.equal(paypal.calls.filter((c) => c.method === "captureOrder").length, 0, "no money moved");
+  } finally {
+    server.setPaymentAdapter(null);
+  }
+});
+
+test("a live hold on nights another channel took gets no PayPal order (#147)", async () => {
+  const paypal = createFakePayPal();
+  server.setPaymentAdapter(paypal);
+  try {
+    const villaId = await env.seedVilla();
+    const url = feedUrl();
+    feeds.set(url, ics());
+    const calendarId = (await addCalendar(villaId, url)).json.calendar.id;
+    const payer = await env.createUser();
+    const hold = (await book(payer.token, villaId, daysFromNow(220), daysFromNow(222))).json.booking;
+    // As when the sync left the hold because a capture was then in progress.
+    await env.pool.query(
+      `INSERT INTO availability_blocks (villa_id, start_date, end_date, source, external_uid) VALUES ($1, $2, $3, $4, 'raced')`,
+      [villaId, daysFromNow(221), daysFromNow(222), `ical:${calendarId}`],
+    );
+
+    const refused = await env.api(`/api/bookings/${hold.id}/paypal-order`, { token: payer.token, body: {} });
+    assert.equal(refused.status, 409, refused.text);
+    assert.equal(refused.json.code, "DATES_TAKEN");
+    assert.match(refused.json.error, /not been charged/);
+    assert.equal(paypal.calls.filter((c) => c.method === "createOrder").length, 0, "PayPal is not asked for an order");
+    const payments = await env.pool.query("SELECT id FROM payments WHERE booking_id = $1", [hold.id]);
+    assert.equal(payments.rowCount, 0, "no payment is recorded");
+
+    // A hold on free nights of the same villa still gets its order.
+    const other = (await book(payer.token, villaId, daysFromNow(230), daysFromNow(232))).json.booking;
+    const order = await env.api(`/api/bookings/${other.id}/paypal-order`, { token: payer.token, body: {} });
+    assert.equal(order.status, 201, order.text);
+
+    // Nights another channel takes right up to the check-in, or from the
+    // checkout on, leave the stay free ([check-in, checkout), invariant 2).
+    const neighbour = await env.createUser();
+    const between = (await book(neighbour.token, villaId, daysFromNow(240), daysFromNow(242))).json.booking;
+    await env.pool.query(
+      `INSERT INTO availability_blocks (villa_id, start_date, end_date, source, external_uid)
+       VALUES ($1, $2, $3, $6, 'before'), ($1, $4, $5, $6, 'after')`,
+      [villaId, daysFromNow(238), daysFromNow(240), daysFromNow(242), daysFromNow(244), `ical:${calendarId}`],
+    );
+    const betweenOrder = await env.api(`/api/bookings/${between.id}/paypal-order`, { token: neighbour.token, body: {} });
+    assert.equal(betweenOrder.status, 201, betweenOrder.text);
+
+    // An earlier payment's capture still with PayPal is answered first: it may
+    // yet confirm the hold, so the guest is not told "not charged".
+    const waiting = await env.createUser();
+    const pending = (await book(waiting.token, villaId, daysFromNow(250), daysFromNow(252))).json.booking;
+    const firstOrder = await env.api(`/api/bookings/${pending.id}/paypal-order`, { token: waiting.token, body: {} });
+    assert.equal(firstOrder.status, 201, firstOrder.text);
+    await env.pool.query("UPDATE payments SET provider_capture_id = 'CAPTURE-147' WHERE booking_id = $1", [pending.id]);
+    await env.pool.query(
+      `INSERT INTO availability_blocks (villa_id, start_date, end_date, source, external_uid) VALUES ($1, $2, $3, $4, 'during')`,
+      [villaId, daysFromNow(250), daysFromNow(251), `ical:${calendarId}`],
+    );
+    const again = await env.api(`/api/bookings/${pending.id}/paypal-order`, { token: waiting.token, body: {} });
+    assert.equal(again.status, 409, again.text);
+    assert.equal(again.json.code, "PAYMENT_IN_PROGRESS");
+  } finally {
+    server.setPaymentAdapter(null);
+  }
+});
+
+test("the sync lets go of a hold even right after its capture call got no answer: no double booking (#148)", async () => {
+  const paypal = createFakePayPal();
+  server.setPaymentAdapter(paypal);
+  try {
+    const villaId = await env.seedVilla();
+    const url = feedUrl();
+    feeds.set(url, ics());
+    const calendarId = (await addCalendar(villaId, url)).json.calendar.id;
+    const payer = await env.createUser();
+    const held = (await book(payer.token, villaId, daysFromNow(260), daysFromNow(262))).json.booking;
+    const order = await env.api(`/api/bookings/${held.id}/paypal-order`, { token: payer.token, body: {} });
+    assert.equal(order.status, 201, order.text);
+    paypal.nextCapture({ error: { kind: "unknown" } });
+    const lost = await env.api(`/api/bookings/${held.id}/paypal-capture`, { token: payer.token, body: { orderId: order.json.orderId } });
+    assert.equal(lost.status, 502, lost.text);
+
+    // Another channel takes a night while PayPal may still be taking the
+    // money. Keeping the hold would let that money confirm a stay the other
+    // channel has sold too, so the hold goes now: money PayPal took is then
+    // refunded in full (decided for zero double bookings; owner to confirm,
+    // PLAN #148(3)).
+    feeds.set(url, ics(vevent("sold-148", daysFromNow(261), daysFromNow(263))));
+    assert.equal((await syncNow(villaId, calendarId)).json.result.holdsCancelled, 1);
+    const row = (await env.pool.query("SELECT booking_status FROM bookings WHERE id = $1", [held.id])).rows[0];
+    assert.equal(row.booking_status, "cancelled");
   } finally {
     server.setPaymentAdapter(null);
   }
@@ -608,6 +859,46 @@ test("the scheduled sync imports every calendar and survives one failing", async
   feeds.set(url, ics(vevent("scheduled", daysFromNow(160), daysFromNow(161))));
   await sync.syncAllExternalCalendars();
   assert.deepEqual((await blockRows(good.villaId)).map((r) => r.external_uid), ["scheduled"]);
+});
+
+test("a sync told to stop fetches no more calendars, and a fetch it cut off is not shown to the host as an error (#127)", async () => {
+  await villaWithFeed(ics());
+  await villaWithFeed(ics());
+  const stopping = new AbortController();
+  const signals = [];
+  sync.setFeedFetcher(async (url, { signal } = {}) => {
+    signals.push(signal);
+    stopping.abort();
+    throw new FeedError("The sync was stopped");
+  });
+  try {
+    await sync.syncAllExternalCalendars({ signal: stopping.signal });
+    assert.equal(signals.length, 1, "no calendar after the stop");
+    assert.equal(signals[0], stopping.signal, "the fetch is told too");
+    await sync.syncAllExternalCalendars({ signal: AbortSignal.abort() });
+    assert.equal(signals.length, 1, "a stopped sync fetches nothing");
+  } finally {
+    sync.setFeedFetcher(fakeFetch);
+  }
+  const shown = await env.pool.query("SELECT COUNT(*)::int AS n FROM external_calendars WHERE last_error = 'The sync was stopped'");
+  assert.equal(shown.rows[0].n, 0);
+});
+
+test("stopping the sync schedule tells the sync in progress to stop (#127)", async () => {
+  let seen = null;
+  const stop = sync.startCalendarSyncSchedule({
+    intervalMinutes: 60,
+    firstRunDelayMs: 0,
+    sync: ({ signal }) => {
+      seen = signal;
+      return new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+    },
+  });
+  const until = Date.now() + 5_000;
+  while (!seen && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(seen?.aborted, false, "running");
+  await stop();
+  assert.equal(seen.aborted, true);
 });
 
 test("stopping the sync schedule waits for the sync in progress (#122)", async () => {

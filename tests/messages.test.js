@@ -13,6 +13,7 @@ import {
   MESSAGE_EMAIL_MAX_WAIT_MINUTES,
   MESSAGE_MAX,
   SAVED_REPLIES_MAX,
+  newMessagesNote,
   readMessageBody,
   readMessageIds,
   readSavedReply,
@@ -204,6 +205,43 @@ test("the host's inbox lists each conversation with its last message and unread 
   assert.equal((await inbox(admin)).status, 200);
   assert.equal((await inbox(guest)).status, 403);
   assert.equal((await inbox(null)).status, 401);
+});
+
+test("the guest's own booking list counts the host's messages they have not read, per booking (#92)", async () => {
+  const other = await env.seedBooking({ villaId, guestId: guest.id, checkIn: daysFromNow(20), checkOut: daysFromNow(22) });
+  const someoneElses = await env.seedBooking({ villaId, guestId: stranger.id, checkIn: daysFromNow(30), checkOut: daysFromNow(32) });
+  const unreadOf = async (who = guest) => {
+    const res = await env.api("/api/bookings/me", { token: who.token });
+    assert.equal(res.status, 200, res.text);
+    return Object.fromEntries(res.json.bookings.map((booking) => [booking.id, booking.unread_messages]));
+  };
+  assert.deepEqual(await unreadOf(), { [bookingId]: 0, [other]: 0 });
+  const first = (await send(host, "Welcome!")).json.message;
+  assert.equal((await send(admin, "Airport pickup is at 3pm.")).status, 201, "an admin writes as the host");
+  assert.equal((await send(guest, "Thank you")).status, 201, "the guest's own: not counted");
+  assert.equal((await send(host, "For the other stay", other)).status, 201);
+  assert.equal((await send(host, "Not yours", someoneElses)).status, 201);
+  assert.deepEqual(await unreadOf(), { [bookingId]: 2, [other]: 1 });
+  assert.deepEqual(await unreadOf(stranger), { [someoneElses]: 1 });
+  // Read on the booking page: the count goes down; the host reading the
+  // guest's message changes nothing here.
+  assert.equal((await markRead(guest, [first.id])).status, 200);
+  const guestsOwn = (await thread(host)).json.messages.find((message) => message.from === "guest");
+  assert.equal((await markRead(host, [guestsOwn.id])).status, 200);
+  assert.deepEqual(await unreadOf(), { [bookingId]: 1, [other]: 1 });
+  // The hosts' list does not carry it: their count is the inbox's.
+  const hostList = await env.api("/api/bookings", { token: host.token });
+  assert.equal(hostList.status, 200);
+  assert.ok(hostList.json.bookings.every((booking) => !("unread_messages" in booking)));
+});
+
+test("newMessagesNote: what the guest's screens say about unread messages from the host (#92)", () => {
+  assert.equal(newMessagesNote(0), null);
+  assert.equal(newMessagesNote(undefined), null);
+  assert.equal(newMessagesNote(-1), null);
+  assert.equal(newMessagesNote("2"), null, "a count, not text");
+  assert.equal(newMessagesNote(1), "1 new message from the host");
+  assert.equal(newMessagesNote(3), "3 new messages from the host");
 });
 
 test("a guest's message emails each host account (not an admin) a few minutes later, unless a host read it first", async () => {

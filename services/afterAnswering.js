@@ -5,6 +5,7 @@ import { deliverDueEmails } from "../lib/emailOutbox.js";
 import { FRONTEND_ORIGIN } from "./config.js";
 import { trackUntilSettled } from "./inFlight.js";
 import { providers } from "./providers.js";
+import { stopping } from "./stopping.js";
 
 // Work done after the request is answered (making and emailing a booking
 // link), so a guest's request takes as long whether or not it finds anything:
@@ -28,7 +29,9 @@ export const mailSettled = () => Promise.all([...mailsInFlight]);
 // a payment, cancel or refund may have queued some. The email-delivery job
 // sends whatever this does not. One run at a time on this server (a capture
 // and its webhook arrive together): a call during a run makes it look again
-// once it ends, so the provider is not sent two emails at once.
+// once it ends, so the provider is not sent two emails at once. Once the
+// server is stopping, no email goes after the one under way, and the ones
+// taken are handed back for the next run (#156).
 let deliveringEmails = false;
 let deliverEmailsAgain = false;
 export const deliverEmailsSoon = () => {
@@ -42,8 +45,10 @@ export const deliverEmailsSoon = () => {
     try {
       do {
         deliverEmailsAgain = false;
-        if (providers.mailer) await deliverDueEmails({ mailer: providers.mailer, frontendOrigin: FRONTEND_ORIGIN });
-      } while (deliverEmailsAgain);
+        if (providers.mailer) {
+          await deliverDueEmails({ mailer: providers.mailer, frontendOrigin: FRONTEND_ORIGIN, signal: stopping() });
+        }
+      } while (deliverEmailsAgain && !stopping().aborted);
     } finally {
       deliveringEmails = false;
     }

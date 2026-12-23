@@ -137,15 +137,26 @@ function CancellationSection({ booking, forGuest }) {
 
 function MoneySection({ booking }) {
   const { payments, refunds } = booking;
+  // Worded as the payment page words it (#140, #143).
+  const holdLive = booking.bookingStatus === "pending" && booking.holdSecondsLeft > 0;
   return (
     <div style={section}>
       <h3 style={heading}>Payments and refunds</h3>
-      {payments.length === 0 && refunds.length === 0 ? (
-        <p style={muted}>
-          {["paid", "partially_refunded", "refunded"].includes(booking.paymentStatus)
-            ? "This booking was paid before online payment, so its payment is not shown here. Please contact the host about it."
-            : "No payment has been made for this booking."}
+      {booking.paymentBeingChecked && (
+        <p style={{ ...muted, marginBottom: "8px" }}>
+          {holdLive
+            ? "We are still waiting for PayPal's answer about a payment for this booking. If PayPal took the money while your dates are held, your booking is confirmed; anything taken after that is refunded in full."
+            : "We are still waiting for PayPal's answer about a payment for this booking. It can no longer confirm this booking, so if PayPal took the money, it is refunded in full."}
         </p>
+      )}
+      {payments.length === 0 && refunds.length === 0 ? (
+        !booking.paymentBeingChecked && (
+          <p style={muted}>
+            {["paid", "partially_refunded", "refunded"].includes(booking.paymentStatus)
+              ? "This booking was paid before online payment, so its payment is not shown here. Please contact the host about it."
+              : "No payment has been made for this booking."}
+          </p>
+        )
       ) : (
         <>
           {payments.map((payment) => (

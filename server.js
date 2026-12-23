@@ -15,6 +15,7 @@ import { trustProxyFromEnv } from "./lib/clientAddress.js";
 import { makeHealthCheck } from "./lib/healthCheck.js";
 import { jsonLine, requestLog } from "./lib/requestLog.js";
 import { unhandledErrorAnswer } from "./lib/httpErrors.js";
+import { errorFieldsForLog, errorForLog, errorTextForLog } from "./lib/redact.js";
 import { mailSettings } from "./lib/mailer/config.js";
 import { describeSchemaProblems } from "./lib/migrations.js";
 import { retryUnsentRefunds } from "./lib/payments/checkout.js";
@@ -23,6 +24,7 @@ import { startCalendarSyncSchedule } from "./lib/channelSync.js";
 import { startJobSchedule } from "./lib/jobs.js";
 import { makeShutdown } from "./lib/shutdown.js";
 import { allFinished } from "./services/inFlight.js";
+import { beginStopping } from "./services/stopping.js";
 import paymentWebhookRoutes from "./routes/paymentWebhook.js";
 import authRoutes from "./routes/auth.js";
 import villaRoutes from "./routes/villas.js";
@@ -143,16 +145,12 @@ app.use((err, req, res, _next) => {
   // A server error tells the guest nothing of its cause; the log has it (P5-2).
   const { status, body } = unhandledErrorAnswer(err);
   if (status >= 500) {
-    const error = err instanceof Error ? err.stack || err.message : String(err);
-    // Fields that name the failure and carry nothing about the guest: a
-    // database error's code and constraint, PayPal's status, issue and debug
-    // id (lib/payments/paypal.js). Not pg's `detail`, which quotes row values.
-    const known = Object.fromEntries(
-      ["code", "constraint", "status", "issue", "debugId"]
-        .map((key) => [key, err?.[key]])
-        .filter(([, value]) => typeof value === "string" || typeof value === "number"),
+    // The stack with addresses hidden, and the fields that name the failure
+    // and carry nothing about the guest. Not pg's `detail`, which quotes row
+    // values (lib/redact.js, #173).
+    console.error(
+      jsonLine("error", "unhandled-error", { requestId: res.locals.requestId, ...errorFieldsForLog(err), error: errorTextForLog(err) }),
     );
-    console.error(jsonLine("error", "unhandled-error", { requestId: res.locals.requestId, ...known, error }));
   }
   res.status(status).json(body);
 });
@@ -175,7 +173,7 @@ export const startServer = async (port = PORT) => {
       // seconds after boot (P3-4): a busy row then delays it, not the boot.
     }
   } catch (error) {
-    console.error("Failed to initialize database:", error);
+    console.error("Failed to initialize database:", errorForLog(error));
     process.exit(1);
   }
   if (schemaProblems) {
@@ -222,6 +220,7 @@ export const runServer = async (port = PORT) => {
   const server = await startServer(port);
   const shutdown = makeShutdown({
     server,
+    beginStopping,
     stopSchedules: () => stopSchedules(),
     afterRequests: allFinished,
     closePool,

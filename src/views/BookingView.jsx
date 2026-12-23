@@ -32,8 +32,13 @@ const noticeStyle = {
 export default function BookingView({ onOpenAuth }) {
   const { bookingNumber } = useParams();
   const { authStatus, apiRequest, currentUser } = useAuth();
-  // { phase: "loading" | "ready" | "missing" | "error", booking, yours, error }
-  const [page, setPage] = useState({ phase: "loading", for: null });
+  // Who the page was loaded for (#137): signed in as someone else since (the
+  // session ended in this tab, or another tab signed in or out), it is not
+  // shown while this user's page loads.
+  const viewer = currentUser?.id ?? null;
+  // { phase: "loading" | "ready" | "missing" | "error", booking, yours, error,
+  //   for: the booking number, viewer }
+  const [page, setPage] = useState({ phase: "loading", for: null, viewer: null });
 
   const load = useCallback(
     () =>
@@ -52,16 +57,16 @@ export default function BookingView({ onOpenAuth }) {
     Promise.resolve()
       .then(load)
       .then((next) => {
-        if (current) setPage({ ...next, for: bookingNumber });
+        if (current) setPage({ ...next, for: bookingNumber, viewer });
       });
     return () => {
       current = false;
     };
-  }, [signedIn, load, bookingNumber]);
+  }, [signedIn, load, bookingNumber, viewer]);
 
   const retry = () => {
-    setPage({ phase: "loading", for: bookingNumber });
-    load().then((next) => setPage({ ...next, for: bookingNumber }));
+    setPage({ phase: "loading", for: bookingNumber, viewer });
+    load().then((next) => setPage({ ...next, for: bookingNumber, viewer }));
   };
 
   // What the guest's cancel did ({ for: bookingNumber, text, cancelled }), and
@@ -72,12 +77,13 @@ export default function BookingView({ onOpenAuth }) {
   const [notice, setNotice] = useState(null);
   const guestCancel = useGuestCancel(async (text, result, cancelled) => {
     const number = cancelled.bookingNumber;
-    setNotice({ for: number, text, cancelled: Boolean(result?.ok) });
+    setNotice({ for: number, viewer, text, cancelled: Boolean(result?.ok) });
     window.scrollTo({ top: 0, behavior: "smooth" });
     const next = await load();
     if (next.phase !== "ready") return;
-    setPage((current) => (current.for === number ? { ...next, for: number } : current));
+    setPage((current) => (current.for === number && current.viewer === viewer ? { ...next, for: number, viewer } : current));
   });
+  const noticeShown = notice?.for === bookingNumber && notice.viewer === viewer ? notice : null;
 
   if (authStatus === "checking") {
     return (
@@ -101,8 +107,9 @@ export default function BookingView({ onOpenAuth }) {
     );
   }
 
-  // The page of another booking number is not shown while this one loads.
-  const { phase, booking, yours, error } = page.for === bookingNumber ? page : { phase: "loading" };
+  // The page of another booking number, or one loaded for someone else, is
+  // not shown while this one loads.
+  const { phase, booking, yours, error } = page.for === bookingNumber && page.viewer === viewer ? page : { phase: "loading" };
   if (phase === "loading") {
     return (
       <div className="container" style={pageNote}>
@@ -140,15 +147,15 @@ export default function BookingView({ onOpenAuth }) {
     yours &&
     booking.bookingStatus === "confirmed" &&
     booking.cancellation?.canCancel &&
-    !(notice?.for === bookingNumber && notice.cancelled);
+    !noticeShown?.cancelled;
   return (
     <div className="container animate-fade-in" style={{ padding: "40px 24px 100px" }}>
       <Link to="/account" style={{ color: "var(--primary)", fontWeight: "600", fontSize: "15px" }}>
         ← My bookings
       </Link>
-      {notice?.for === bookingNumber && (
+      {noticeShown && (
         <div role="status" style={noticeStyle}>
-          {notice.text}
+          {noticeShown.text}
         </div>
       )}
       <BookingDetails booking={booking} forGuest={yours}>

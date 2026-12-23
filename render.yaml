@@ -23,6 +23,12 @@ services:
     # applied, so a new version that cannot do either never gets traffic and
     # the previous one keeps serving. /api/health/db checks the database.
     healthCheckPath: /api/health
+    # How long Render waits after SIGTERM before killing the process (1-300,
+    # Render's default 30). The server gives itself 25 of them to finish
+    # (lib/shutdown.js SHUTDOWN_DEADLINE_MS); job runs stop between items when
+    # told (#127). Raise both together if the log shows "[shutdown] still
+    # running".
+    maxShutdownDelaySeconds: 30
     envVars:
       - key: NODE_ENV
         value: production

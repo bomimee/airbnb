@@ -2,7 +2,7 @@ import pkg from "pg";
 import dotenv from "dotenv";
 import { parseBigintAsNumber, parseDateAsString } from "./lib/pgTypes.js";
 import { getMigrationStatus, runMigrations } from "./lib/migrations.js";
-import { eachNight } from "./lib/dates.js";
+import { addDays, eachNight, todayInVillaTz } from "./lib/dates.js";
 import { seasonDatesText, seasonsLongerThan, seasonsShareANight } from "./lib/seasons.js";
 import {
   MAX_HOLDS_PER_GUEST,
@@ -21,6 +21,9 @@ import {
 } from "./lib/validation.js";
 import { PAYPAL_ACTOR, STATUS_REASONS, SYSTEM_ACTOR } from "./lib/bookingStatus.js";
 import { newBookingNumber } from "./lib/bookingNumber.js";
+import { CAPTURE_ANSWER_WAIT_MINUTES, UNANSWERED_CAPTURE_RECHECK_HOURS } from "./lib/payments/timing.js";
+import { isClosedAccountEmail } from "./lib/accountClose.js";
+import { EMAIL_ADDRESS_PATTERN } from "./lib/redact.js";
 
 dotenv.config();
 
@@ -434,6 +437,112 @@ export const deleteSpentAccountLinks = async ({ keepDays }) => {
   return counts;
 };
 
+// ───────────── Closing a guest account (PLAN #131, lib/accountClose.js) ─────────────
+
+// The account's bookings, and what of them still needs the account: stays to
+// come (a live hold; a confirmed stay whose checkout day has not come in
+// Bali); captures PayPal has not finished (PENDING; a call it did not answer,
+// while PayPal may still finish it or the server still asks about it and has
+// had no answer, #140, #144); refunds not settled (pending, or failed with
+// money still owed, as the host's list counts them). Also told of, not
+// counted against closing (#158): cancelled bookings marked paid with no
+// payment row, from before online payment (the host refunded them by hand).
+const closingCounts = async (client, userId, today) => {
+  const result = await client.query(
+    `SELECT
+       (SELECT COUNT(*)::int FROM bookings b WHERE b.guest_id = $1) AS bookings,
+       (SELECT COUNT(*)::int FROM bookings b
+         WHERE b.guest_id = $1
+           AND ((b.booking_status = 'pending' AND (b.hold_expires_at IS NULL OR b.hold_expires_at > NOW()))
+             OR (b.booking_status = 'confirmed' AND b.check_out_date > $2::date))) AS upcoming,
+       (SELECT COUNT(*)::int FROM payments p JOIN bookings b ON b.id = p.booking_id
+         WHERE b.guest_id = $1 AND p.status = 'pending'
+           AND (p.provider_capture_id IS NOT NULL
+             OR (p.metadata->>'capture_unanswered_at')::timestamptz > clock_timestamp() - make_interval(mins => $3)
+             OR ((p.metadata->>'capture_unanswered_at')::timestamptz > NOW() - make_interval(hours => $4)
+               AND COALESCE((p.metadata->>'capture_unanswered_checked_at')::timestamptz
+                              < (p.metadata->>'capture_unanswered_at')::timestamptz, TRUE)))) AS payments_in_progress,
+       (SELECT COUNT(*)::int FROM refunds r JOIN bookings b ON b.id = r.booking_id
+         WHERE b.guest_id = $1
+           AND (r.status = 'pending'
+             OR (r.status = 'failed' AND r.kind <> 'external'
+               AND r.amount_minor - (${EXTERNAL_SINCE("succeeded")} - r.deducted_external_minor) > 0))) AS open_refunds,
+       (SELECT COUNT(*)::int FROM bookings b
+         WHERE b.guest_id = $1 AND b.booking_status = 'cancelled' AND b.payment_status = 'paid'
+           AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.booking_id = b.id)) AS paid_without_record`,
+    [userId, today, CAPTURE_ANSWER_WAIT_MINUTES, UNANSWERED_CAPTURE_RECHECK_HOURS],
+  );
+  const counts = result.rows[0];
+  return {
+    bookings: counts.bookings,
+    upcoming: counts.upcoming,
+    paymentsInProgress: counts.payments_in_progress,
+    openRefunds: counts.open_refunds,
+    paidWithoutRecord: counts.paid_without_record,
+  };
+};
+
+const accountForClosing = (row) => ({
+  id: Number(row.id),
+  email: row.email,
+  name: row.name,
+  role: row.role,
+  hasPassword: row.has_password,
+  hasGoogle: row.has_google,
+});
+const ACCOUNT_FOR_CLOSING_COLUMNS =
+  "id, email, name, role, password_hash IS NOT NULL AS has_password, google_id IS NOT NULL AS has_google";
+
+// The account with `email` and its counts (closingCounts), or null.
+export const guestAccountForClosing = async (email, today) => {
+  const result = await pool.query(`SELECT ${ACCOUNT_FOR_CLOSING_COLUMNS} FROM users WHERE lower(email) = lower($1)`, [email]);
+  if (!result.rows[0]) return null;
+  const user = accountForClosing(result.rows[0]);
+  return { user, ...(await closingCounts(pool, user.id, today)) };
+};
+
+// Closes account `userId` if it still has `email` and `problemOf` (given the
+// account and its counts) finds nothing against it, under the guest's lock (a
+// new booking takes it too, and refuses a closed account under it).
+// { outcome: "closed", bookings, linksDeleted, emailsSkipped, reviewsRenamed },
+// { outcome: "refused", problem } or { outcome: "not_found" }.
+export const closeGuestAccountRow = ({ userId, email, today, closedName, closedEmail, problemOf }) =>
+  withLocks([guestLock(userId)], async (client) => {
+    const found = await client.query(`SELECT ${ACCOUNT_FOR_CLOSING_COLUMNS} FROM users WHERE id = $1 FOR UPDATE`, [userId]);
+    if (!found.rows[0] || found.rows[0].email.toLowerCase() !== String(email).trim().toLowerCase()) return { outcome: "not_found" };
+    const user = accountForClosing(found.rows[0]);
+    const counts = await closingCounts(client, userId, today);
+    const problem = problemOf({ user, ...counts });
+    if (problem) return { outcome: "refused", problem };
+    const taken = await client.query("SELECT 1 FROM users WHERE lower(email) = lower($1)", [closedEmail]);
+    if (taken.rowCount > 0) {
+      return { outcome: "refused", problem: { code: "ADDRESS_TAKEN", message: `Another account has the address ${closedEmail}.` } };
+    }
+
+    await client.query(
+      `UPDATE users SET name = $2, email = $3, google_id = NULL, password_hash = NULL, email_verified_at = NULL,
+              token_version = token_version + 1, updated_at = NOW()
+        WHERE id = $1`,
+      [userId, closedName, closedEmail],
+    );
+    let linksDeleted = 0;
+    for (const table of ["google_sign_in_codes", "email_verifications", "password_resets"]) {
+      linksDeleted += (await client.query(`DELETE FROM ${table} WHERE user_id = $1`, [userId])).rowCount;
+    }
+    const skipped = await client.query(
+      "UPDATE email_outbox SET status = 'skipped', last_error = 'account closed' WHERE lower(recipient) = lower($1) AND status = 'pending'",
+      [user.email],
+    );
+    // An error kept from before #169 may name the old address too.
+    await client.query(
+      "UPDATE email_outbox SET recipient = $2, last_error = regexp_replace(last_error, $3, '[address]', 'g') WHERE lower(recipient) = lower($1)",
+      [user.email, closedEmail, EMAIL_ADDRESS_PATTERN],
+    );
+    // Reviews keep a copy of the name, shown on the villa's page.
+    const reviews = await client.query("UPDATE villa_reviews SET guest_name = $2, updated_at = NOW() WHERE guest_id = $1", [userId, closedName]);
+    return { outcome: "closed", bookings: counts.bookings, linksDeleted, emailsSkipped: skipped.rowCount, reviewsRenamed: reviews.rowCount };
+  });
+
 // ───────────── Rate limits (PLAN P1-8; P5-2 builds on this) ─────────────
 
 // Events older than this are deleted: no limit looks back further.
@@ -461,6 +570,16 @@ export const takeRateLimitSlot = ({ bucket, subject, limit, windowMinutes }) =>
     return { allowed: true, id: event.rows[0].id };
   });
 
+// Deletes events older than RATE_LIMIT_KEEP_HOURS. takeRateLimitSlot does it
+// too, but only when a new event is made: with no requests, old ones would
+// stay (#132). Returns how many were deleted.
+export const deleteOldRateLimitEvents = async () => {
+  const result = await pool.query("DELETE FROM rate_limit_events WHERE created_at < NOW() - make_interval(hours => $1)", [
+    RATE_LIMIT_KEEP_HOURS,
+  ]);
+  return result.rowCount;
+};
+
 // Gives back a slot takeRateLimitSlot took, for limits that count only some
 // outcomes (a failed sign-in, PLAN P5-3): the slot is taken before the work,
 // so concurrent requests cannot all pass, and given back when the outcome
@@ -475,10 +594,14 @@ export const releaseRateLimitSlot = async (id) => {
 const holdLapsed = (alias = "") =>
   `(${alias}booking_status = 'pending' AND (${alias}hold_expires_at IS NULL OR ${alias}hold_expires_at <= NOW()))`;
 
+// The guest's own bookings, each with how many of the host's messages in its
+// conversation they have not read (PLAN #92; booking_messages_unread).
 export const getBookingsByUserId = async (userId) => {
   const result = await pool.query(
     `SELECT id, booking_number, villa_id, check_in_date, check_out_date, guests, nights, price_per_night, total_amount, payment_status, booking_status,
-            hold_expires_at, ${holdLapsed()} AS hold_lapsed, created_at
+            hold_expires_at, ${holdLapsed()} AS hold_lapsed, created_at,
+            (SELECT COUNT(*)::int FROM booking_messages m
+              WHERE m.booking_id = bookings.id AND m.sender = 'host' AND m.read_at IS NULL) AS unread_messages
      FROM bookings
      WHERE guest_id = $1
      ORDER BY created_at DESC`,
@@ -622,24 +745,32 @@ export const isBookingConflict = (villaId, checkInDate, checkOutDate, excludeBoo
 //
 // `openHoldsOf` (a user id) answers for that guest: their own holds do not
 // count, because a new request of theirs reuses or releases them
-// (createBookingHold), except a hold whose PayPal payment is being processed
-// (#50). Only the public calendar and availability pass it (PLAN P1-6);
-// booking creation and host blocks see every hold.
+// (createBookingHold), except a hold whose payment PayPal may still be taking:
+// a capture it is processing (#50), or a capture call it did not answer in the
+// last CAPTURE_ANSWER_WAIT_MINUTES (#154). Their requests for other stays are
+// refused meanwhile (#152), so its nights show taken to them too. (Asking for
+// the same stay again still gets that hold back, or, for the unanswered one, a
+// fresh hold in its place when it is about to end or the terms differ:
+// #148(3).) Only the public calendar and availability pass it (PLAN P1-6);
+// booking creation and host blocks see every hold. `your_payment` marks such
+// a hold of theirs, so their calendar can say why its nights are taken (#163):
+// it is about their own stay only (invariant 10).
 export const getTakenRanges = async (villaId, from, to, db = pool, { openHoldsOf = null } = {}) => {
   const result = await db.query(
-    `SELECT check_in_date AS start_date, check_out_date AS end_date
+    `SELECT check_in_date AS start_date, check_out_date AS end_date,
+            ($4::bigint IS NOT NULL AND guest_id IS NOT DISTINCT FROM $4::bigint AND booking_status = 'pending') AS your_payment
        FROM bookings
       WHERE villa_id = $1 AND ${ACTIVE_BOOKING}
         AND check_in_date < $3 AND check_out_date > $2
         AND NOT ($4::bigint IS NOT NULL AND guest_id IS NOT DISTINCT FROM $4::bigint
-                 AND booking_status = 'pending' AND NOT ${CAPTURE_IN_PROGRESS})
+                 AND booking_status = 'pending' AND NOT ${PAYMENT_MAY_BE_TAKEN("$5")})
      UNION ALL
-     SELECT start_date, end_date
+     SELECT start_date, end_date, false
        FROM availability_blocks
       WHERE villa_id = $1
         AND start_date < $3 AND end_date > $2
      ORDER BY start_date`,
-    [villaId, from, to, openHoldsOf],
+    [villaId, from, to, openHoldsOf, CAPTURE_ANSWER_WAIT_MINUTES],
   );
   return result.rows;
 };
@@ -860,17 +991,41 @@ export const createExternalCalendar = ({ villaId, name, url }) =>
 
 // Removes the calendar and the nights imported from it (they open again,
 // unless something else holds them). Null when the villa has no such calendar.
-export const deleteExternalCalendar = (villaId, calendarId) =>
+// The nights its blocks showed sold until then stay recorded (PLAN #138).
+export const deleteExternalCalendar = (villaId, calendarId, today) =>
   withLocks([villaLock(villaId)], async (client) => {
     const removed = await client.query(
-      "DELETE FROM external_calendars WHERE villa_id = $1 AND id = $2 RETURNING id",
+      "DELETE FROM external_calendars WHERE villa_id = $1 AND id = $2 RETURNING id, last_synced_at, nights_recorded_from",
       [villaId, calendarId],
     );
     if (removed.rowCount === 0) return null;
-    const blocks = await client.query(
-      "DELETE FROM availability_blocks WHERE villa_id = $1 AND source = $2",
-      [villaId, sourceOfCalendar(calendarId)],
-    );
+    const source = sourceOfCalendar(calendarId);
+    const { last_synced_at: lastSyncedAt, nights_recorded_from: recordedFrom } = removed.rows[0];
+    const confirmedEnd = confirmedNightsEnd(lastSyncedAt, today);
+    if (confirmedEnd) await recordPassedChannelNights(client, villaId, source, confirmedEnd);
+    // What the report must still know once the calendar is gone (#142): from
+    // when its nights are recorded (a calendar synced only before 034 recorded
+    // none: from today), and, as gaps, the nights no feed will tell of: those
+    // after its last sync's day, and each of its stays still to come. For a
+    // calendar synced only before 034 the nights before yesterday count as
+    // unknown already (the report knows nights from yesterday at the latest).
+    if (lastSyncedAt) {
+      await client.query(
+        `INSERT INTO channel_recordings (villa_id, source, recorded_from) VALUES ($1, $2, $3)
+         ON CONFLICT (villa_id, source) DO NOTHING`,
+        [villaId, source, recordedFrom ?? today],
+      );
+      const yesterday = addDays(today, -1);
+      await recordChannelGap(client, villaId, source, recordedFrom || confirmedEnd > yesterday ? confirmedEnd : yesterday, today);
+      const ahead = await client.query(
+        "SELECT start_date, end_date FROM availability_blocks WHERE villa_id = $1 AND source = $2 AND end_date > $3 ORDER BY start_date, end_date",
+        [villaId, source, today],
+      );
+      for (const stay of ahead.rows) {
+        await recordChannelGap(client, villaId, source, stay.start_date > today ? stay.start_date : today, stay.end_date);
+      }
+    }
+    const blocks = await client.query("DELETE FROM availability_blocks WHERE villa_id = $1 AND source = $2", [villaId, source]);
     return { removedStays: blocks.rowCount };
   });
 
@@ -886,6 +1041,42 @@ export const recordCalendarSyncError = (calendarId, message, fetchedAt) =>
     [calendarId, message, fetchedAt],
   );
 
+// The calendar's nights [from, to) may be missing from channel_nights (#142):
+// no sync showed them. Nothing when the range is empty.
+const recordChannelGap = async (client, villaId, source, from, to) => {
+  if (!(from < to)) return;
+  await client.query(
+    "INSERT INTO channel_night_gaps (villa_id, source, from_night, to_night) VALUES ($1, $2, $3, $4)",
+    [villaId, source, from, to],
+  );
+};
+
+// Records in channel_nights each night before `before` that the calendar's
+// blocks (`source`) hold, once a night: other channels' nights for the
+// revenue report, kept after the sync lets them go (PLAN #138). Never fails
+// on a night two blocks share (DO NOTHING): a sync that failed here would
+// leave nights another channel sold open for booking.
+const recordPassedChannelNights = (client, villaId, source, before) =>
+  client.query(
+    `INSERT INTO channel_nights (villa_id, night, source, external_uid)
+     SELECT b.villa_id, b.start_date + g, b.source, b.external_uid
+       FROM availability_blocks b,
+            generate_series(0, LEAST(b.end_date, $3::date) - b.start_date - 1) AS g
+      WHERE b.villa_id = $1 AND b.source = $2 AND b.start_date < $3::date
+     ON CONFLICT (villa_id, night, source) DO NOTHING`,
+    [villaId, source, before],
+  );
+
+// The end of the nights the calendar's blocks, as they are, show sold: up to
+// and including the day of its last applied sync, and before `today`. A night
+// after that day was last seen still to come, and the channel may have let
+// it go since. Null before its first sync (it has no blocks).
+const confirmedNightsEnd = (lastSyncedAt, today) => {
+  if (!lastSyncedAt) return null;
+  const end = addDays(todayInVillaTz(lastSyncedAt), 1);
+  return end < today ? end : today;
+};
+
 // Makes the calendar's imported blocks exactly `stays` ([{ uid, start, end }]),
 // under the villa lock that booking creation and host blocks take:
 //   - its blocks no longer in the feed are deleted (only this calendar's);
@@ -895,7 +1086,14 @@ export const recordCalendarSyncError = (calendarId, message, fetchedAt) =>
 //     now would be double booked. A hold whose capture is in progress and a
 //     confirmed booking are never cancelled here: they show up for the host as
 //     conflicts (getImportConflicts);
-//   - last_synced_at becomes fetchedAt and last_error is cleared.
+//   - last_synced_at becomes fetchedAt and last_error is cleared;
+//   - passed nights are recorded in channel_nights (PLAN #138): the next
+//     day's sync keeps only the nights from yesterday on, and a channel may
+//     stop listing a stay once it has passed. Before the change, those of its
+//     blocks up to the day of the last sync (confirmedNightsEnd); after it,
+//     those before `today`, which this feed just showed. nights_recorded_from
+//     is set to yesterday at the first such sync: every night from then on is
+//     recorded while syncs run.
 // Returns null and changes nothing when the calendar is gone or a sync that
 // fetched later was applied first. A feed with no stays at all, while this
 // calendar still blocks nights after `today`, changes nothing either unless
@@ -904,7 +1102,7 @@ export const recordCalendarSyncError = (calendarId, message, fetchedAt) =>
 export const applyCalendarImport = ({ villaId, calendarId, stays, fetchedAt, today, releaseAll = false }) =>
   withLocks([villaLock(villaId)], async (client) => {
     const calendar = await client.query(
-      `SELECT id FROM external_calendars
+      `SELECT id, last_synced_at, nights_recorded_from FROM external_calendars
         WHERE id = $1 AND villa_id = $2 AND (last_synced_at IS NULL OR last_synced_at <= $3)
         FOR UPDATE`,
       [calendarId, villaId, fetchedAt],
@@ -919,6 +1117,13 @@ export const applyCalendarImport = ({ villaId, calendarId, stays, fetchedAt, tod
       if (current.rows[0].n > 0) return { held: current.rows[0].n };
     }
     await cancelHoldsThatLapsed(client, villaId);
+    const confirmedEnd = confirmedNightsEnd(calendar.rows[0].last_synced_at, today);
+    if (confirmedEnd) await recordPassedChannelNights(client, villaId, source, confirmedEnd);
+    // After days without a sync (#142): the nights after the last sync's day
+    // and before yesterday (which this feed shows) may be missing.
+    if (confirmedEnd && calendar.rows[0].nights_recorded_from) {
+      await recordChannelGap(client, villaId, source, confirmedEnd, addDays(today, -1));
+    }
 
     const feed = [villaId, source, stays.map((s) => s.uid), stays.map((s) => s.start), stays.map((s) => s.end)];
     const removed = await client.query(
@@ -949,9 +1154,19 @@ export const applyCalendarImport = ({ villaId, calendarId, stays, fetchedAt, tod
                AND b.start_date < bookings.check_out_date AND b.end_date > bookings.check_in_date)`,
       [villaId, source],
     );
+    await recordPassedChannelNights(client, villaId, source, today);
+    const recorded = await client.query(
+      `UPDATE external_calendars
+          SET last_synced_at = $2, last_error = NULL, nights_recorded_from = COALESCE(nights_recorded_from, $3)
+        WHERE id = $1
+        RETURNING nights_recorded_from`,
+      [calendarId, fetchedAt, addDays(today, -1)],
+    );
+    // Kept after the calendar is removed (#142).
     await client.query(
-      "UPDATE external_calendars SET last_synced_at = $2, last_error = NULL WHERE id = $1",
-      [calendarId, fetchedAt],
+      `INSERT INTO channel_recordings (villa_id, source, recorded_from) VALUES ($1, $2, $3)
+       ON CONFLICT (villa_id, source) DO NOTHING`,
+      [villaId, source, recorded.rows[0].nights_recorded_from],
     );
     return { stays: stays.length, added: added.rowCount, removed: removed.rowCount, holdsCancelled: holds.rowCount };
   });
@@ -985,6 +1200,23 @@ export const getImportConflicts = async (today) => {
 const CAPTURE_IN_PROGRESS =
   "EXISTS (SELECT 1 FROM payments p WHERE p.booking_id = bookings.id AND p.provider_capture_id IS NOT NULL AND p.status = 'pending')";
 
+// A booking (as `bookings`) whose payment PayPal may still be taking: a
+// capture it is processing, or, with no capture recorded, a capture call it did
+// not answer in the last `minutes` (the parameter that holds
+// CAPTURE_ANSWER_WAIT_MINUTES, #140). A payment PayPal refused once is pending
+// again while it is captured again (reopenFailedPayment, #159).
+const PAYMENT_MAY_BE_TAKEN = (minutes) =>
+  `(${CAPTURE_IN_PROGRESS} OR EXISTS (SELECT 1 FROM payments p WHERE p.booking_id = bookings.id` +
+  ` AND p.provider_capture_id IS NULL AND p.status = 'pending'` +
+  ` AND (p.metadata->>'capture_unanswered_at')::timestamptz > clock_timestamp() - make_interval(mins => ${minutes})))`;
+
+// A booking (as `bookings`) PayPal took no money for: no capture recorded,
+// and no payment that succeeded (even if refunded since). Its nights count
+// against the guest asking for them again (P1-8, nextHoldTerms).
+const NEVER_CAPTURED =
+  "NOT EXISTS (SELECT 1 FROM payments p WHERE p.booking_id = bookings.id" +
+  " AND (p.provider_capture_id IS NOT NULL OR p.status IN ('succeeded', 'refunded')))";
+
 const BOOKING_COLUMNS =
   "id, booking_number, villa_id, guest_id, check_in_date, check_out_date, guests, nights, " +
   "price_per_night, total_amount, first_night_amount, cancellation_policy, price_breakdown, payment_status, booking_status, hold_expires_at, hold_extended, created_at, " +
@@ -1006,7 +1238,9 @@ const BOOKING_COLUMNS =
 //      (nextHoldTerms, P1-8): it keeps the earliest of the nights' ends, gets
 //      the one extension, or is a 409 while a night's end has passed. Asking
 //      again, with other guests or other dates, never makes a hold last longer;
-//   5. the guest's other live holds beyond MAX_HOLDS_PER_GUEST - 1 are
+//   5. a guest with another live hold whose payment PayPal may still be
+//      taking gets a 409 until it is settled or the hold ends (#152);
+//      otherwise their other live holds beyond MAX_HOLDS_PER_GUEST - 1 are
 //      released, oldest first;
 //   6. a booked or blocked night is a 409, and everything above rolls back,
 //      so a failed request leaves the guest's existing hold alone;
@@ -1038,6 +1272,12 @@ export const createBookingHold = ({
   guestDetails = null,
 }) =>
   withLocks([guestLock(guestId), villaLock(villaId)], async (client) => {
+    // An account closed after the request was signed in (PLAN #131): closing
+    // takes the guest's lock too, so it is seen here.
+    const account = await client.query("SELECT email FROM users WHERE id = $1", [guestId]);
+    if (!account.rows[0] || isClosedAccountEmail(account.rows[0].email)) {
+      throw Object.assign(new Error("Please sign in again."), { status: 401, code: "SIGNED_OUT" });
+    }
     await cancelHoldsThatLapsed(client, villaId);
 
     const existing = await client.query(
@@ -1076,18 +1316,20 @@ export const createBookingHold = ({
     // another request or by a cancel, or lapsed less than the window ago, and
     // never paid for (a payment PayPal took, even if refunded since, is not
     // abuse). Each night is held until the latest of the holds on it ends; the
-    // new hold keeps the earliest of those ends.
+    // new hold keeps the earliest of those ends. Whether one that ended was
+    // waiting on PayPal's answer about a capture call (#160).
     const recent = await client.query(
       `WITH recent AS (
-         SELECT check_in_date, check_out_date, hold_expires_at, hold_extended
+         SELECT check_in_date, check_out_date, hold_expires_at, hold_extended,
+                hold_expires_at <= clock_timestamp() AND EXISTS (
+                  SELECT 1 FROM payments p
+                   WHERE p.booking_id = bookings.id AND p.status = 'pending' AND p.metadata ? 'capture_unanswered_at'
+                ) AS ended_unanswered
            FROM bookings
           WHERE guest_id = $1 AND villa_id = $2 AND check_in_date < $4 AND check_out_date > $3
             AND booking_status IN ('pending', 'cancelled') AND payment_status = 'pending'
             AND hold_expires_at > clock_timestamp() - make_interval(mins => $5)
-            AND NOT EXISTS (
-              SELECT 1 FROM payments p
-               WHERE p.booking_id = bookings.id
-                 AND (p.provider_capture_id IS NOT NULL OR p.status IN ('succeeded', 'refunded')))
+            AND ${NEVER_CAPTURED}
        ), nights AS (
          SELECT night, MAX(r.hold_expires_at) AS ends_at
            FROM generate_series($3::date, $4::date - 1, INTERVAL '1 day') AS night
@@ -1097,7 +1339,8 @@ export const createBookingHold = ({
        SELECT MIN(ends_at) AS ends_at,
               EXTRACT(EPOCH FROM MIN(ends_at) - clock_timestamp())::float8 AS seconds_left,
               EXTRACT(EPOCH FROM MAX(ends_at) - clock_timestamp())::float8 AS latest_end_seconds_left,
-              (SELECT BOOL_OR(hold_extended) FROM recent) AS extended
+              (SELECT BOOL_OR(hold_extended) FROM recent) AS extended,
+              (SELECT BOOL_OR(ended_unanswered) FROM recent) AS ended_unanswered
          FROM nights`,
       [guestId, villaId, checkInDate, checkOutDate, REHOLD_WINDOW_MINUTES],
     );
@@ -1110,9 +1353,14 @@ export const createBookingHold = ({
       : null;
     const terms = nextHoldTerms(previous);
     if (terms.ended) {
+      // A capture call PayPal never answered may still take money for the
+      // ended hold: a late capture of it is refunded in full (decideCapture).
+      const wait = inMinutes(terms.retryAfterSeconds);
       throw Object.assign(
         new Error(
-          `Your hold on these dates has ended. So that other guests can book them too, you can hold them again in ${inMinutes(terms.retryAfterSeconds)}.`,
+          recent.rows[0].ended_unanswered
+            ? `Your hold on these dates ended before PayPal answered about your payment. If PayPal took it, it will be refunded in full: check My bookings. So that other guests can book these dates too, you can hold them again in ${wait}.`
+            : `Your hold on these dates has ended. So that other guests can book them too, you can hold them again in ${wait}.`,
         ),
         { status: 409, code: "HOLD_ENDED", retryAfterSeconds: terms.retryAfterSeconds },
       );
@@ -1127,6 +1375,45 @@ export const createBookingHold = ({
           AND booking_status = 'pending' AND NOT ${CAPTURE_IN_PROGRESS}`,
       [guestId, villaId, checkInDate, checkOutDate],
     );
+
+    // A hold the guest may already have paid for is not let go for a new
+    // search, and no second stay is held beside it: money PayPal takes late
+    // would be left with no stay, or pay for a second stay on the same nights
+    // (#152). The same stay asking again was answered or replaced above.
+    // Whether such a hold shares nights with this request, and would count
+    // among the recent holds above once it ends (#160).
+    const paying = await client.query(
+      `SELECT CEIL(EXTRACT(EPOCH FROM MAX(hold_expires_at) - clock_timestamp()))::int AS seconds_left,
+              BOOL_OR(shares_nights) AS shares_nights
+         FROM (SELECT hold_expires_at,
+                      villa_id = $3 AND check_in_date < $5 AND check_out_date > $4
+                        AND payment_status = 'pending' AND ${NEVER_CAPTURED} AS shares_nights
+                 FROM bookings
+                WHERE guest_id = $1 AND booking_status = 'pending' AND hold_expires_at > NOW()
+                  AND ${PAYMENT_MAY_BE_TAKEN("$2")}) AS paying`,
+      [guestId, CAPTURE_ANSWER_WAIT_MINUTES, villaId, checkInDate, checkOutDate],
+    );
+    if (paying.rows[0].seconds_left !== null) {
+      // Until the hold ends: an unanswered call may stop counting sooner (once
+      // CAPTURE_ANSWER_WAIT_MINUTES have passed), never later. If a night's
+      // end among the recent holds above has passed by then, the request is
+      // refused until the window after the latest of them is over, as
+      // nextHoldTerms answers (#160): such a paying hold is one of them.
+      let retryAfterSeconds = Math.max(paying.rows[0].seconds_left, 1);
+      if (previous && previous.secondsLeft <= retryAfterSeconds) {
+        const latestEnd = Math.max(previous.secondsLeft, previous.latestEndSecondsLeft ?? previous.secondsLeft);
+        retryAfterSeconds = Math.max(retryAfterSeconds, Math.ceil(REHOLD_WINDOW_MINUTES * 60 + latestEnd));
+      }
+      const wait = inMinutes(retryAfterSeconds);
+      throw Object.assign(
+        new Error(
+          paying.rows[0].shares_nights
+            ? `PayPal may still be taking your payment for a stay you are holding on some of these nights. Check it in My bookings. So that other guests can book them too, you can hold these nights again in ${wait}.`
+            : `PayPal may still be taking your payment for a stay you are holding. Check it in My bookings before holding other dates, or try again in ${wait}.`,
+        ),
+        { status: 409, code: "OTHER_PAYMENT_IN_PROGRESS", retryAfterSeconds },
+      );
+    }
 
     await actAs(client, actor, STATUS_REASONS.holdLimit);
     await client.query(
@@ -1287,6 +1574,18 @@ const guestEmailOf = async (client, bookingId) => {
   return typeof email === "string" && email.indexOf("@") > 0 ? email : null;
 };
 
+// The booking guest's address now, read before a guest email is drawn up and
+// again just before it is sent (#158), or null. FOR SHARE waits for an
+// account close still under way (it holds the user's row) and reads what it
+// left.
+export const currentGuestEmail = async (bookingId) => {
+  const result = await pool.query(
+    "SELECT u.email FROM bookings b JOIN users u ON u.id = b.guest_id WHERE b.id = $1 FOR SHARE OF u",
+    [bookingId],
+  );
+  return result.rows[0]?.email ?? null;
+};
+
 // The same email to every host account (role host; not admin: the owner's
 // call, 2026-12-21), one row each.
 // `keyPart`: what the dedupe key names besides the kind (the booking, or a
@@ -1394,6 +1693,19 @@ export const claimDueEmails = async (limit, leaseMinutes) => {
   return result.rows.sort((a, b) => a.id - b.id);
 };
 
+// Hands back emails claimDueEmails took but that were not tried (the server
+// was stopping, #127): due at once, and the try they never had not counted.
+// Only while still as claimed (same try count, still pending).
+export const releaseClaimedEmails = async (rows) => {
+  if (rows.length === 0) return;
+  await pool.query(
+    `UPDATE email_outbox e SET attempts = e.attempts - 1, next_attempt_at = NOW()
+       FROM unnest($1::bigint[], $2::int[]) AS c(id, attempts)
+      WHERE e.id = c.id AND e.attempts = c.attempts AND e.status = 'pending'`,
+    [rows.map((row) => row.id), rows.map((row) => row.attempts)],
+  );
+};
+
 // Keeps what an email was first drawn up as (`rendered`, and what it told of
 // a refund), so a try after a lost answer sends the same email under the same
 // idempotency key: the provider takes it as the one it has.
@@ -1431,6 +1743,15 @@ export const markEmailAttemptFailed = async (id, { error, retryInMinutes }) => {
 // An email that no longer applies when its time came.
 export const markEmailSkipped = async (id, reason) => {
   await pool.query("UPDATE email_outbox SET status = 'skipped', last_error = $2 WHERE id = $1 AND status = 'pending'", [id, reason]);
+};
+// A guest email whose account was closed after it was queued or taken
+// (#158): not sent, and it keeps the closed account's address, not the old
+// one (as the close does for the emails it sees).
+export const skipEmailOfClosedAccount = async (id, closedEmail) => {
+  await pool.query(
+    "UPDATE email_outbox SET status = 'skipped', last_error = 'account closed', recipient = $2 WHERE id = $1 AND status = 'pending'",
+    [id, closedEmail],
+  );
 };
 
 // What the host is shown (#88): emails that failed for good, and ones that
@@ -1734,14 +2055,67 @@ export const withBookingLocked = async (bookingId, work) => {
   });
 };
 
-// A booking with how many seconds of its hold are left (null if none).
+// A booking with how many seconds of its hold are left (null if none), and
+// nights_blocked as withBookingLocked has it (read without the locks).
 export const getBookingForPayment = async (bookingId) => {
   const result = await pool.query(
-    `SELECT *, EXTRACT(EPOCH FROM hold_expires_at - clock_timestamp())::float8 AS hold_seconds_left
+    `SELECT *, EXTRACT(EPOCH FROM hold_expires_at - clock_timestamp())::float8 AS hold_seconds_left,
+            EXISTS (SELECT 1 FROM availability_blocks ab
+                     WHERE ab.villa_id = bookings.villa_id
+                       AND ab.start_date < bookings.check_out_date AND ab.end_date > bookings.check_in_date) AS nights_blocked
        FROM bookings WHERE id = $1`,
     [bookingId],
   );
   return result.rows[0] || null;
+};
+
+// A payment of the booking (other than `exceptPaymentId`), with no capture
+// recorded, whose capture call PayPal did not answer in the last `minutes`
+// (#140): PayPal may still be finishing it, so no other payment of the
+// booking starts or is captured meanwhile (#162). Its id and PayPal order id,
+// or null.
+export const unansweredCaptureOf = async (bookingId, minutes, { exceptPaymentId = null, db = pool } = {}) => {
+  const result = await db.query(
+    `SELECT id, provider_reference AS order_id FROM payments
+      WHERE booking_id = $1 AND ($3::bigint IS NULL OR id <> $3::bigint)
+        AND provider_capture_id IS NULL AND status = 'pending'
+        AND (metadata->>'capture_unanswered_at')::timestamptz > clock_timestamp() - make_interval(mins => $2)
+      ORDER BY (metadata->>'capture_unanswered_at')::timestamptz DESC
+      LIMIT 1`,
+    [bookingId, minutes, exceptPaymentId],
+  );
+  const row = result.rows[0];
+  return row ? { paymentId: row.id, orderId: row.order_id } : null;
+};
+
+// Other payments of the booking (than `exceptPaymentId`) that took money
+// refunded in full for confirming nothing (an unconfirmed_payment refund,
+// #167): { state, payments }, state "refunding" while any is not refunded yet
+// (its refund pending, or failed and owed), "refunded" once all are (the
+// refund succeeded, or the payment was refunded otherwise, as in PayPal's
+// dashboard); or null when there are none.
+export const unconfirmedRefundOf = async (bookingId, exceptPaymentId, db = pool) => {
+  const result = await db.query(
+    `SELECT COUNT(DISTINCT p.id)::int AS payments,
+            BOOL_OR(r.status <> 'succeeded' AND p.status <> 'refunded') AS unfinished
+       FROM refunds r
+       JOIN payments p ON p.id = r.payment_id
+      WHERE p.booking_id = $1 AND p.id <> $2 AND r.kind = 'unconfirmed_payment'`,
+    [bookingId, exceptPaymentId],
+  );
+  const { payments, unfinished } = result.rows[0];
+  return payments === 0 ? null : { state: unfinished ? "refunding" : "refunded", payments };
+};
+
+// Whether a booking was cancelled by a person (cancelBookingForHost: the
+// guest or the host cancelled it), not let go as a hold (lapsed, replaced,
+// released, another channel's booking): booking_events keeps why (#171).
+export const cancelledByPerson = async (bookingId, db = pool) => {
+  const result = await db.query("SELECT 1 FROM booking_events WHERE booking_id = $1 AND to_status = 'cancelled' AND reason = $2 LIMIT 1", [
+    bookingId,
+    STATUS_REASONS.cancelled,
+  ]);
+  return result.rowCount > 0;
 };
 
 // Whether another payment of the booking has a capture PayPal is still processing.
@@ -1794,13 +2168,53 @@ export const lockBookingRow = async (client, bookingId) => {
 // a definite no (a declined card), so the buyer's next choice is not answered
 // with the stored refusal. A capture that got no answer keeps its id.
 export const noteCaptureRefused = async (client, paymentId) => {
+  // A definite no also answers an earlier capture call that got none (#140).
   await client.query(
     `UPDATE payments
-        SET metadata = metadata || jsonb_build_object('capture_attempt', COALESCE((metadata->>'capture_attempt')::int, 0) + 1),
+        SET metadata = (metadata - 'capture_unanswered_at')
+                       || jsonb_build_object('capture_attempt', COALESCE((metadata->>'capture_attempt')::int, 0) + 1),
             updated_at = NOW()
       WHERE id = $1`,
     [paymentId],
   );
+};
+
+// A declined capture PayPal reported for the payment (#161): a definite no,
+// as noteCaptureRefused records one, with the capture kept in
+// declined_capture_ids so a later report of it changes nothing.
+export const noteCaptureDeclined = async (client, paymentId, captureId) => {
+  await client.query(
+    `UPDATE payments
+        SET metadata = (metadata - 'capture_unanswered_at')
+                       || jsonb_build_object(
+                            'capture_attempt', COALESCE((metadata->>'capture_attempt')::int, 0) + 1,
+                            'declined_capture_ids', COALESCE(metadata->'declined_capture_ids', '[]'::jsonb) || to_jsonb($2::text)),
+            updated_at = NOW()
+      WHERE id = $1`,
+    [paymentId, captureId],
+  );
+};
+
+// A capture call of the payment that got no answer: PayPal may still finish
+// it (PLAN #140). Kept in its metadata, by the database clock.
+export const noteCaptureUnanswered = async (client, paymentId) => {
+  await client.query(
+    `UPDATE payments
+        SET metadata = metadata || jsonb_build_object('capture_unanswered_at', clock_timestamp()),
+            updated_at = NOW()
+      WHERE id = $1`,
+    [paymentId],
+  );
+};
+
+// Whether a capture call of the payment got no answer in the last `minutes`.
+export const captureUnansweredWithin = async (client, paymentId, minutes) => {
+  const result = await client.query(
+    `SELECT (metadata->>'capture_unanswered_at')::timestamptz > clock_timestamp() - make_interval(mins => $2) AS recent
+       FROM payments WHERE id = $1`,
+    [paymentId, minutes],
+  );
+  return result.rows[0]?.recent === true;
 };
 
 // A payment row for an order about to be created. `amount` (dollars) is kept
@@ -1824,6 +2238,19 @@ export const setPaymentOrder = async (paymentId, orderId, invoiceId) => {
   return result.rows[0] || null;
 };
 
+// A payment PayPal refused (failed) whose order is captured again: pending
+// again while the call is made, as a new payment is (#159). A call that gets
+// no answer then leaves it as every other unanswered one: asked about again by
+// the recheck job, shown being checked, counted as in progress. A definite no
+// makes it failed again (markPaymentFailed), with that answer's reason.
+export const reopenFailedPayment = async (client, paymentId) => {
+  await client.query(
+    `UPDATE payments SET status = 'pending', updated_at = NOW()
+      WHERE id = $1 AND status = 'failed' AND provider_capture_id IS NULL`,
+    [paymentId],
+  );
+};
+
 // No money moved: the order was not created, or PayPal declined the capture.
 export const markPaymentFailed = async (paymentId, reason, db = pool) => {
   await db.query(
@@ -1838,6 +2265,15 @@ export const markPaymentFailed = async (paymentId, reason, db = pool) => {
 export const lockPaymentForOrder = async (client, bookingId, orderId) => {
   const result = await client.query(
     `SELECT * FROM payments WHERE provider = 'paypal' AND provider_reference = $1 AND booking_id = $2 FOR UPDATE`,
+    [orderId, bookingId],
+  );
+  return result.rows[0] || null;
+};
+
+// The same row, not locked: what a caller reads before taking the locks.
+export const findPaymentForOrder = async (bookingId, orderId) => {
+  const result = await pool.query(
+    "SELECT * FROM payments WHERE provider = 'paypal' AND provider_reference = $1 AND booking_id = $2",
     [orderId, bookingId],
   );
   return result.rows[0] || null;
@@ -1863,7 +2299,10 @@ export const findPayPalPayment = async ({ orderId = null, captureId = null, invo
 };
 
 // Writes what PayPal said about the capture onto the payment row. `status` is
-// the payment's new status, or null to leave it (a capture still pending).
+// the payment's new status, or null to leave it (a capture still pending). A
+// payment PayPal refused before (failed) is pending again once it has a
+// capture: PayPal is taking its money after all (a webhook, or an answer about
+// an earlier call), and it is followed up as any capture in progress (#159).
 // PayPal's fee (P3-7) is kept from a COMPLETED capture in the payment's
 // currency (a PENDING one's breakdown may not be final); a later answer
 // without it leaves the one known.
@@ -1871,7 +2310,7 @@ export const recordCapture = async (client, paymentId, capture, status) => {
   await client.query(
     `UPDATE payments
         SET provider_capture_id = $2,
-            status = COALESCE($3, status),
+            status = COALESCE($3, CASE WHEN status = 'failed' THEN 'pending' ELSE status END),
             metadata = metadata || jsonb_build_object('capture_status', $4::text),
             provider_fee_minor = CASE WHEN $4::text = 'COMPLETED' AND $6::text = currency
                                       THEN COALESCE($5::bigint, provider_fee_minor) ELSE provider_fee_minor END,
@@ -2155,8 +2594,15 @@ export const getRefundHistory = async (days, limit) => {
 
 // The rows of the revenue report (PLAN P7-2, lib/revenueReport.js) for the
 // nights [from, to): every villa, the confirmed, completed and cancelled
-// bookings with a night in it, and the blocks on it. For each villa, whether
-// it has a calendar from another channel. For each booking, what PayPal
+// bookings with a night in it, the blocks on it, and the other channels'
+// nights in it that syncs recorded (channel_nights, PLAN #138). For each
+// villa, whether it has (or had: channel_recordings, #142) a calendar from
+// another channel and the night from which all its calendars' nights are
+// recorded (the latest of their recorded starts, removed calendars' too;
+// null while a calendar it has has none), the nights of the year a sync
+// may have missed (channel_night_gaps, #142), and the day each recording
+// calendar last synced (a gap still open while its feed fails, #142). For
+// each booking, what PayPal
 // finished refunding of the payment that paid for it, what of it is still
 // being refunded or failed, and whether such a payment exists: one that took
 // money and was not refunded for not confirming the booking (kind
@@ -2164,10 +2610,16 @@ export const getRefundHistory = async (days, limit) => {
 // IDR comes with Xendit, P3-5). Payments from before PayPal (amount_minor
 // NULL) do not count.
 export const getRevenueReportRows = async (from, to) => {
-  const [villas, bookings, blocks] = await Promise.all([
+  const [villas, bookings, blocks, channelNights, [channelSyncs, channelGaps]] = await Promise.all([
     pool.query(
       `SELECT v.villa_id, v.name,
-              EXISTS (SELECT 1 FROM external_calendars e WHERE e.villa_id = v.villa_id) AS has_channel_calendar
+              (EXISTS (SELECT 1 FROM external_calendars e WHERE e.villa_id = v.villa_id)
+                OR EXISTS (SELECT 1 FROM channel_recordings r WHERE r.villa_id = v.villa_id)) AS has_channel_calendar,
+              CASE WHEN EXISTS (SELECT 1 FROM external_calendars e WHERE e.villa_id = v.villa_id AND e.nights_recorded_from IS NULL)
+                   THEN NULL
+                   ELSE GREATEST((SELECT MAX(e.nights_recorded_from) FROM external_calendars e WHERE e.villa_id = v.villa_id),
+                                 (SELECT MAX(r.recorded_from) FROM channel_recordings r WHERE r.villa_id = v.villa_id))
+              END AS channel_recorded_from
          FROM (SELECT COALESCE(p.villa_id, c.villa_id) AS villa_id,
                       COALESCE(NULLIF(c.config->>'name', ''), p.title, p.villa_id, c.villa_id) AS name
                  FROM properties p
@@ -2206,9 +2658,39 @@ export const getRevenueReportRows = async (from, to) => {
         ORDER BY id`,
       [from, to],
     ),
+    pool.query(
+      `SELECT DISTINCT villa_id, night
+         FROM channel_nights
+        WHERE night >= $1::date AND night < $2::date
+        ORDER BY villa_id, night`,
+      [from, to],
+    ),
+    // The last syncs before the gaps: a sync that ends an outage between the
+    // two reads shows its nights twice (open and kept), never not at all.
+    pool
+      .query(
+        `SELECT villa_id, last_synced_at FROM external_calendars
+          WHERE nights_recorded_from IS NOT NULL AND last_synced_at IS NOT NULL
+          ORDER BY villa_id, id`,
+      )
+      .then(async (syncs) => [
+        syncs,
+        await pool.query(
+          `SELECT villa_id, from_night, to_night
+             FROM channel_night_gaps
+            WHERE from_night < $2::date AND to_night > $1::date
+            ORDER BY villa_id, from_night, to_night`,
+          [from, to],
+        ),
+      ]),
   ]);
   return {
-    villas: villas.rows.map((row) => ({ villaId: row.villa_id, name: row.name, hasChannelCalendar: row.has_channel_calendar })),
+    villas: villas.rows.map((row) => ({
+      villaId: row.villa_id,
+      name: row.name,
+      hasChannelCalendar: row.has_channel_calendar,
+      channelRecordedFrom: row.channel_recorded_from,
+    })),
     bookings: bookings.rows.map((row) => ({
       villaId: row.villa_id,
       checkIn: row.check_in_date,
@@ -2223,6 +2705,9 @@ export const getRevenueReportRows = async (from, to) => {
       hasPayment: row.has_payment,
     })),
     blocks: blocks.rows.map((row) => ({ villaId: row.villa_id, startDate: row.start_date, endDate: row.end_date, source: row.source })),
+    channelNights: channelNights.rows.map((row) => ({ villaId: row.villa_id, night: row.night })),
+    channelGaps: channelGaps.rows.map((row) => ({ villaId: row.villa_id, from: row.from_night, to: row.to_night })),
+    channelSyncedOn: channelSyncs.rows.map((row) => ({ villaId: row.villa_id, day: todayInVillaTz(row.last_synced_at) })),
   };
 };
 
@@ -2244,7 +2729,10 @@ export const ATTENTION_EVENT_OUTCOMES = [
   "capture_status_unexpected",
   "capture_amount_unreadable",
 ];
-export const getPaymentAttention = async () => {
+// The most events and captures the host's list shows (#153): the newest.
+// capturesTruncated says there were more captures.
+export const PAYMENT_ATTENTION_LIMIT = 100;
+export const getPaymentAttention = async ({ unansweredCaptureHours = UNANSWERED_CAPTURE_RECHECK_HOURS, limit = PAYMENT_ATTENTION_LIMIT } = {}) => {
   const refunds = await pool.query(
     `SELECT * FROM (
        SELECT r.id, r.booking_id, b.booking_number, b.villa_id, r.kind, r.provider, r.amount_minor, r.currency,
@@ -2266,10 +2754,29 @@ export const getPaymentAttention = async () => {
        FROM webhook_events w LEFT JOIN bookings b ON b.id = w.booking_id
       WHERE w.outcome = ANY($1::text[]) AND w.received_at > NOW() - INTERVAL '90 days'
       ORDER BY w.received_at DESC, w.id DESC
-      LIMIT 100`,
-    [ATTENTION_EVENT_OUTCOMES],
+      LIMIT $2`,
+    [ATTENTION_EVENT_OUTCOMES, limit],
   );
-  return { refunds: refunds.rows, events: events.rows };
+  // Capture calls PayPal never answered about (#148), in the last 90 days,
+  // but those the host has checked in PayPal (noteUnansweredCaptureDismissed).
+  // unanswered_at is the call as stored, which the host's check names.
+  const captures = await pool.query(
+    `SELECT p.id, p.booking_id, b.booking_number, b.villa_id, p.provider_reference AS order_id, p.amount_minor, p.currency,
+            p.metadata->>'capture_unanswered_at' AS unanswered_at
+       FROM payments p JOIN bookings b ON b.id = p.booking_id
+      WHERE ${NEVER_ANSWERED_CAPTURE}
+        AND (p.metadata->>'capture_unanswered_at')::timestamptz > NOW() - INTERVAL '90 days'
+        AND p.metadata->>'capture_unanswered_dismissed_for' IS DISTINCT FROM p.metadata->>'capture_unanswered_at'
+      ORDER BY (p.metadata->>'capture_unanswered_at')::timestamptz DESC, p.id DESC
+      LIMIT $2`,
+    [unansweredCaptureHours, limit + 1],
+  );
+  return {
+    refunds: refunds.rows,
+    events: events.rows,
+    captures: captures.rows.slice(0, limit),
+    capturesTruncated: captures.rows.length > limit,
+  };
 };
 
 // Stores a webhook event once. Returns the new row's id, or null when this
@@ -2372,7 +2879,18 @@ export const findBookingByNumberAndEmail = async (bookingNumber, email) => {
 // The money of a booking, for its page: payments that took money (or are
 // taking it: a capture PayPal is still processing), and every refund, oldest
 // first. Orders the guest never paid are left out.
-export const getBookingMoney = async (bookingId) => {
+// `paymentBeingChecked`: a payment of the booking whose capture call PayPal
+// did not answer in the last `answerWaitMinutes`, and that has no capture
+// recorded: PayPal may still have taken the money (#140, #143).
+export const getBookingMoney = async (bookingId, { answerWaitMinutes = 0 } = {}) => {
+  const checking = await pool.query(
+    `SELECT EXISTS (
+       SELECT 1 FROM payments
+        WHERE booking_id = $1 AND provider_capture_id IS NULL AND status = 'pending'
+          AND (metadata->>'capture_unanswered_at')::timestamptz > clock_timestamp() - make_interval(mins => $2)
+     ) AS checking`,
+    [bookingId, answerWaitMinutes],
+  );
   const payments = await pool.query(
     `SELECT id, provider, status, amount, amount_minor, currency, created_at
        FROM payments
@@ -2387,7 +2905,7 @@ export const getBookingMoney = async (bookingId) => {
       ORDER BY id`,
     [bookingId],
   );
-  return { payments: payments.rows, refunds: refunds.rows };
+  return { payments: payments.rows, refunds: refunds.rows, paymentBeingChecked: checking.rows[0].checking === true };
 };
 
 // A link that opens the booking once (booking_access_links). Only the token's
@@ -2464,6 +2982,97 @@ export const pendingCapturesOlderThan = async (minutes) => {
   );
   return result.rows;
 };
+// Payments whose capture call got no answer (#140) and that have no capture
+// recorded, last changed `minutes` ago or more and no more than `withinHours`
+// after that call: the recheck job asks PayPal about them (#144).
+export const unansweredCapturesOlderThan = async (minutes, withinHours) => {
+  const result = await pool.query(
+    `SELECT id, booking_id, provider_reference AS order_id, metadata->>'capture_unanswered_at' AS unanswered_at FROM payments
+      WHERE provider = 'paypal' AND provider_capture_id IS NULL AND status = 'pending'
+        AND (metadata->>'capture_unanswered_at')::timestamptz > NOW() - make_interval(hours => $2)
+        AND updated_at <= NOW() - make_interval(mins => $1)
+      ORDER BY id`,
+    [minutes, withinHours],
+  );
+  return result.rows;
+};
+// A capture call PayPal never answered about, not even once when asked again
+// for `hours` after it (#148): no capture recorded, and no answer since the
+// call (capture_unanswered_checked_at, noteUnansweredCaptureChecked). $1 is
+// `hours`.
+const NEVER_ANSWERED_CAPTURE = `p.provider = 'paypal' AND p.provider_capture_id IS NULL AND p.status = 'pending'
+  AND (p.metadata->>'capture_unanswered_at')::timestamptz <= NOW() - make_interval(hours => $1)
+  AND COALESCE((p.metadata->>'capture_unanswered_checked_at')::timestamptz < (p.metadata->>'capture_unanswered_at')::timestamptz, TRUE)`;
+
+// PayPal answered about a capture call that got none: no capture (#148).
+// Kept only if that call (`unansweredAt`, as unansweredCapturesOlderThan read
+// it) is still the latest: an answer about an older call says nothing about a
+// newer one made while PayPal was being asked. updated_at is left as it was:
+// it paces the rechecks.
+export const noteUnansweredCaptureChecked = async (paymentId, unansweredAt) => {
+  await pool.query(
+    `UPDATE payments SET metadata = metadata || jsonb_build_object('capture_unanswered_checked_at', clock_timestamp())
+      WHERE id = $1 AND status = 'pending' AND provider_capture_id IS NULL
+        AND metadata->>'capture_unanswered_at' = $2`,
+    [paymentId, unansweredAt],
+  );
+};
+
+// The host checked in PayPal a capture call PayPal never answered about
+// (#153), the call `unansweredAt` as the host's list showed it: it leaves the
+// list until a newer call. The payment is left as it is. "dismissed" when it
+// is now off the list (or already was, for that call), "not_found" for no
+// such payment, "changed" when the payment is not listed for that call: a
+// newer call came since, or PayPal answered, or it is not such a payment.
+export const noteUnansweredCaptureDismissed = async (paymentId, unansweredAt, userId) => {
+  const result = await pool.query(
+    `UPDATE payments p
+        SET metadata = p.metadata || jsonb_build_object(
+              'capture_unanswered_dismissed_for', p.metadata->>'capture_unanswered_at',
+              'capture_unanswered_dismissed_at', clock_timestamp(),
+              'capture_unanswered_dismissed_by', $4::bigint)
+      WHERE p.id = $2 AND ${NEVER_ANSWERED_CAPTURE}
+        AND p.metadata->>'capture_unanswered_at' = $3
+        AND p.metadata->>'capture_unanswered_dismissed_for' IS DISTINCT FROM $3`,
+    [UNANSWERED_CAPTURE_RECHECK_HOURS, paymentId, unansweredAt, userId],
+  );
+  if (result.rowCount > 0) return "dismissed";
+  const found = await pool.query(
+    `SELECT p.metadata->>'capture_unanswered_at' = $3 AND p.metadata->>'capture_unanswered_dismissed_for' = $3
+              AND ${NEVER_ANSWERED_CAPTURE} AS dismissed
+       FROM payments p WHERE p.id = $2`,
+    [UNANSWERED_CAPTURE_RECHECK_HOURS, paymentId, unansweredAt],
+  );
+  if (found.rowCount === 0) return "not_found";
+  return found.rows[0].dismissed ? "dismissed" : "changed";
+};
+
+// Payments whose capture call PayPal never answered about in `hours`, that
+// call not yet reported (noteUnansweredCaptureReported), with their booking
+// number and the call (`unanswered_at`). Reported once per call, as the host's
+// list takes one off per call (#153): a newer call on the same payment that
+// goes a day unanswered too is reported again (#168).
+export const unansweredCapturesNeverAnswered = async (hours) => {
+  const result = await pool.query(
+    `SELECT p.id, p.booking_id, b.booking_number, p.provider_reference AS order_id,
+            p.metadata->>'capture_unanswered_at' AS unanswered_at
+       FROM payments p JOIN bookings b ON b.id = p.booking_id
+      WHERE ${NEVER_ANSWERED_CAPTURE}
+        AND p.metadata->>'capture_unanswered_reported_for' IS DISTINCT FROM p.metadata->>'capture_unanswered_at'
+      ORDER BY p.id`,
+    [hours],
+  );
+  return result.rows;
+};
+export const noteUnansweredCaptureReported = async (paymentId, unansweredAt) => {
+  await pool.query(
+    `UPDATE payments
+        SET metadata = metadata || jsonb_build_object('capture_unanswered_reported_for', $2::text, 'capture_unanswered_reported_at', clock_timestamp())
+      WHERE id = $1`,
+    [paymentId, unansweredAt],
+  );
+};
+
 export const pendingRefundIdsOlderThan = async (minutes) => {
   const result = await pool.query(
     `SELECT id FROM refunds
