@@ -36,6 +36,47 @@ const searchFor = async (page, checkIn, checkOut) => {
   await form.getByRole("button", { name: "Check", exact: true }).click();
 };
 
+// Holds the stay at the villa as the seeded guest and says who is coming:
+// the checkout then shows PayPal.
+const holdWithDetails = async (page, checkIn, checkOut, leadGuestName) => {
+  await page.goto("/");
+  await searchFor(page, checkIn, checkOut);
+  await expect(villaCard(page).getByText("Available for your dates")).toBeVisible();
+  await villaCard(page).getByRole("button", { name: "Book Now" }).click();
+  await page.getByRole("button", { name: "Sign In to Book" }).click();
+  const signIn = page.locator("form").filter({ has: page.getByLabel("Password", { exact: true }) });
+  await signIn.getByLabel("Email", { exact: true }).fill(GUEST.email);
+  await signIn.getByLabel("Password", { exact: true }).fill(GUEST.password);
+  await signIn.getByRole("button", { name: "Sign In", exact: true }).click();
+  await expect(signIn).toBeHidden();
+  await page.getByRole("button", { name: "Proceed to Payment" }).click();
+  await expect(page).toHaveURL(/\/checkout\/\d+$/);
+  await page.getByLabel("Lead guest's full name").fill(leadGuestName);
+  await page.getByLabel("Phone / WhatsApp").fill("+62 812 3456 7890");
+  await page.getByLabel("Nationality").selectOption("ID");
+  await page.getByRole("button", { name: "Continue to payment" }).click();
+};
+
+// The checkout's capture calls, answered here instead of by the server. The
+// API is another origin, so each answer carries its CORS header. Playwright
+// answers the preflight itself; one that comes here goes on to the server.
+const CAPTURE = "**/api/bookings/*/paypal-capture";
+const answerCapture = (page, answer) =>
+  page.route(CAPTURE, async (route) => {
+    if (route.request().method() === "OPTIONS") return route.continue();
+    return answer(route);
+  });
+// An answer as the server sends one.
+const reply = (route, status, body) =>
+  route.fulfill({
+    status,
+    headers: { "access-control-allow-origin": route.request().headers().origin },
+    contentType: "application/json",
+    body: JSON.stringify(body),
+  });
+// The server's answer when PayPal did not answer (the capture is not sent).
+const NO_ANSWER = { error: "We could not get an answer from PayPal.", code: "PAYMENT_PROVIDER_ERROR" };
+
 // The "Total (USD)" line of the booking calendar's and the checkout's summary.
 const summaryTotal = async (page) => {
   const row = page.locator(".justify-between").filter({ has: page.getByText("Total (USD)", { exact: true }) });
@@ -391,45 +432,12 @@ test("a payment with no clear answer is checked, not paid again (#141)", async (
   const checkIn = addDays(todayInVillaTz(), 90);
   const checkOut = addDays(checkIn, 2);
 
-  await test.step("hold a stay and give who is coming", async () => {
-    await page.goto("/");
-    await searchFor(page, checkIn, checkOut);
-    await expect(villaCard(page).getByText("Available for your dates")).toBeVisible();
-    await villaCard(page).getByRole("button", { name: "Book Now" }).click();
-    await page.getByRole("button", { name: "Sign In to Book" }).click();
-    const signIn = page.locator("form").filter({ has: page.getByLabel("Password", { exact: true }) });
-    await signIn.getByLabel("Email", { exact: true }).fill(GUEST.email);
-    await signIn.getByLabel("Password", { exact: true }).fill(GUEST.password);
-    await signIn.getByRole("button", { name: "Sign In", exact: true }).click();
-    await expect(signIn).toBeHidden();
-    await page.getByRole("button", { name: "Proceed to Payment" }).click();
-    await expect(page).toHaveURL(/\/checkout\/\d+$/);
-    await page.getByLabel("Lead guest's full name").fill("E2E Unsure Guest");
-    await page.getByLabel("Phone / WhatsApp").fill("+62 812 3456 7890");
-    await page.getByLabel("Nationality").selectOption("ID");
-    await page.getByRole("button", { name: "Continue to payment" }).click();
-  });
+  await test.step("hold a stay and give who is coming", () => holdWithDetails(page, checkIn, checkOut, "E2E Unsure Guest"));
 
-  // The capture call, answered here instead of by the server. The API is
-  // another origin: its CORS preflight still goes to the server.
-  const CAPTURE = "**/api/bookings/*/paypal-capture";
-  const answerCapture = (answer) =>
-    page.route(CAPTURE, async (route) => {
-      if (route.request().method() === "OPTIONS") return route.continue();
-      return answer(route);
-    });
   const payButton = page.getByRole("button", { name: "Pay with the PayPal stand-in" });
 
   await test.step("the capture gets no clear answer: only checking is offered", async () => {
-    // The server's answer when PayPal did not answer (the capture is not sent).
-    await answerCapture((route) =>
-      route.fulfill({
-        status: 502,
-        headers: { "access-control-allow-origin": route.request().headers().origin },
-        contentType: "application/json",
-        body: JSON.stringify({ error: "We could not get an answer from PayPal.", code: "PAYMENT_PROVIDER_ERROR" }),
-      }),
-    );
+    await answerCapture(page, (route) => reply(route, 502, NO_ANSWER));
     await payButton.click();
     await expect(page.getByText("We could not get an answer from PayPal. Please do not pay again: check the payment instead.")).toBeVisible();
     await expect(payButton).toBeHidden();
@@ -441,7 +449,7 @@ test("a payment with no clear answer is checked, not paid again (#141)", async (
     const released = new Promise((resolve) => {
       release = resolve;
     });
-    await answerCapture(async (route) => {
+    await answerCapture(page, async (route) => {
       await released;
       await route.continue();
     });
@@ -449,6 +457,64 @@ test("a payment with no clear answer is checked, not paid again (#141)", async (
     await expect(page.getByText("Confirming your payment… please keep this page open.")).toBeVisible();
     await expect(payButton).toBeHidden();
     release();
+    await expect(page.getByRole("heading", { name: "Booking confirmed" })).toBeVisible();
+  });
+});
+
+test("a payment PayPal turns down when checked can be paid again (#146)", async ({ page }) => {
+  const checkIn = addDays(todayInVillaTz(), 100);
+  const checkOut = addDays(checkIn, 2);
+  const payButton = page.getByRole("button", { name: "Pay with the PayPal stand-in" });
+  const checkOffered = page.getByRole("button", { name: "Check the payment" });
+
+  await test.step("hold a stay and give who is coming", () => holdWithDetails(page, checkIn, checkOut, "E2E Declined Guest"));
+
+  // Pays, gets no clear answer, then checks: the check gets `answer`.
+  const payThenCheck = async (status, answer) => {
+    await answerCapture(page, (route) => reply(route, 502, NO_ANSWER));
+    await payButton.click();
+    await expect(checkOffered).toBeVisible();
+    await page.unroute(CAPTURE);
+    await answerCapture(page, (route) => reply(route, status, answer));
+    await checkOffered.click();
+  };
+
+  await test.step("PayPal could not use the payment method: the guest pays again, choosing another", async () => {
+    await payThenCheck(422, { error: "PayPal could not use that payment method. Please choose another one.", code: "PAYMENT_METHOD_DECLINED" });
+    await expect(page.getByText("PayPal could not use that payment method. Please choose another one.")).toBeVisible();
+    await expect(payButton).toBeVisible();
+    await page.unroute(CAPTURE);
+    // The page lets go of the declined payment, so a reload does not ask about it.
+    const unsettled = () =>
+      page.evaluate(() => Object.keys(sessionStorage).some((key) => key.startsWith("sentilow_unsettled_payment_")));
+    await expect.poll(unsettled).toBe(false);
+    await page.reload();
+    await expect(payButton).toBeVisible();
+    await expect(checkOffered).toBeHidden();
+  });
+
+  await test.step("PayPal did not take the payment: after a reload the guest can pay", async () => {
+    const notTaken = "PayPal did not take this payment, so you have not been charged. Please go back to the calendar and try again.";
+    await payThenCheck(422, { error: notTaken, code: "PAYMENT_NOT_COMPLETED" });
+    await expect(page.getByText(notTaken)).toBeVisible();
+    await page.unroute(CAPTURE);
+    await page.reload();
+    await expect(payButton).toBeVisible();
+    await expect(checkOffered).toBeHidden();
+  });
+
+  await test.step("a failure that may have taken the money is still asked about after a reload; the check confirms", async () => {
+    // Taken and being refunded, the server says (made up here: PayPal has not
+    // captured the order).
+    const refunding = "We could not confirm the booking with this payment, so it is being refunded in full.";
+    await payThenCheck(409, { error: refunding, code: "NOT_CONFIRMED" });
+    await expect(page.getByText(refunding)).toBeVisible();
+    await page.unroute(CAPTURE);
+    await page.reload();
+    await expect(checkOffered).toBeVisible();
+    await expect(payButton).toBeHidden();
+    // The check reaches the server now, which captures the order.
+    await checkOffered.click();
     await expect(page.getByRole("heading", { name: "Booking confirmed" })).toBeVisible();
   });
 });

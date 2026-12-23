@@ -103,6 +103,10 @@ const readUnsettled = (bookingId) => {
     return null;
   }
 };
+// Answers that end the page's payment for good with nothing taken, though the
+// page shows them as a failure: the payment is let go of, so a reload offers
+// to pay again instead of asking about it (#146).
+const NOTHING_TAKEN = ["PAYMENT_NOT_COMPLETED", "HOLD_EXPIRED", "DATES_TAKEN"];
 
 export default function PaymentGateway() {
   const { bookingId: routeBookingId } = useParams();
@@ -326,10 +330,14 @@ export default function PaymentGateway() {
         setPhase("processing");
         return undefined;
       }
-      if (data.code === "PAYMENT_METHOD_DECLINED" && actions) {
+      // PayPal could not use the payment method. In PayPal's window, PayPal
+      // asks for another one; asked again from this page (Check the payment,
+      // the processing poll), the guest pays again, and the new order lets
+      // them choose (#146).
+      if (data.code === "PAYMENT_METHOD_DECLINED") {
         setError(data.error);
         setPhase("ready");
-        return actions.restart();
+        return actions ? actions.restart() : undefined;
       }
       if (data.code === "ALREADY_PAID") {
         setPhase("confirmed");
@@ -354,6 +362,7 @@ export default function PaymentGateway() {
         return undefined;
       }
       // HOLD_EXPIRED, NOT_CONFIRMED (refunded), anything else.
+      if (NOTHING_TAKEN.includes(data.code)) sessionStorage.removeItem(unsettledKey(bookingRef.current.id));
       setMessage(data.error || "The payment could not be completed.");
       setPhase("failed");
       return undefined;
