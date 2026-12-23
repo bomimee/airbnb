@@ -564,3 +564,54 @@ test("while PayPal finishes a payment, the page asks again only after each answe
     await page.unroute(CAPTURE);
   });
 });
+
+// My bookings cancels through the same dialog as the booking's page (#130),
+// with its own button and message (#136).
+test("a guest cancels a paid stay from My bookings for a full refund (#136)", async ({ page }) => {
+  const checkIn = addDays(todayInVillaTz(), 120);
+  const checkOut = addDays(checkIn, 2);
+  let bookingNumber = null;
+  let total = null;
+
+  await test.step("hold a stay and pay for it", async () => {
+    await holdWithDetails(page, checkIn, checkOut, "E2E Dashboard Guest");
+    total = await summaryTotal(page);
+    await page.getByRole("button", { name: "Pay with the PayPal stand-in" }).click();
+    await expect(page.getByRole("heading", { name: "Booking confirmed" })).toBeVisible();
+    bookingNumber = await page.locator("p").filter({ hasText: "Booking number" }).locator("strong").innerText();
+    expect(bookingNumber).toBeTruthy();
+  });
+
+  // The booking's card in My bookings: the one box with both its number (in
+  // the top bar) and its total (in the body).
+  const card = (status) =>
+    page
+      .locator("div")
+      .filter({ has: page.getByRole("link", { name: bookingNumber }) })
+      .filter({ has: page.getByText("TOTAL PRICE", { exact: true }) })
+      .filter({ has: page.getByText(status, { exact: true }) })
+      .last();
+
+  await test.step("cancel it from My bookings", async () => {
+    await page.getByRole("button", { name: GUEST.name }).click();
+    await page.getByRole("button", { name: "My Reservations" }).click();
+    await expect(page).toHaveURL(/\/account$/);
+    await card("Confirmed").getByRole("button", { name: "Cancel Reservation" }).click();
+
+    await expect(page.getByRole("heading", { name: "Cancel Reservation?" })).toBeVisible();
+    expect(dollars(await page.getByText(/Refund: \$/).innerText())).toBe(total);
+    await page.getByRole("button", { name: "Yes, Cancel Booking" }).click();
+
+    const done = page.getByText(/Your reservation has been cancelled\./);
+    await expect(done).toContainText("has been sent to the account you paid with");
+    expect(dollars(await done.innerText())).toBe(total);
+  });
+
+  await test.step("the card shows it cancelled, and the dates are free again", async () => {
+    await expect(card("Cancelled")).toBeVisible();
+    await expect(card("Cancelled").getByRole("button", { name: "Cancel Reservation" })).toHaveCount(0);
+    await page.goto("/");
+    await searchFor(page, checkIn, checkOut);
+    await expect(villaCard(page).getByText("Available for your dates")).toBeVisible();
+  });
+});
