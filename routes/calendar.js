@@ -397,8 +397,10 @@ router.get("/api/properties/:villaId/host-calendar", authenticate, requireRole("
 
 // Whether the stay [checkInDate, checkOutDate) can be booked: the same stay
 // rules and taken nights as booking creation (guests are not asked for). A stay
-// that cannot be booked comes with a reason for the guest. An inverted or
-// malformed range is a 400, not an answer (#24).
+// that cannot be booked comes with a reason for the guest. Nights of their own
+// stay PayPal may still be taking payment for are said to be that, to them
+// alone, with yourPayment: true (#170, as the calendar's yourPayment, #163).
+// An inverted or malformed range is a 400, not an answer (#24).
 router.get("/api/properties/:villaId/availability", async (req, res) => {
   const { villaId } = req.params;
   const input = validInput(res, availabilityQuerySchema, req.query);
@@ -424,6 +426,21 @@ router.get("/api/properties/:villaId/availability", async (req, res) => {
     const taken = await getTakenRanges(villaId, checkInDate, checkOutDate, undefined, {
       openHoldsOf: await optionalViewerId(req),
     });
+    const yours = taken.filter((range) => range.your_payment === true).length;
+    if (taken.length > 0 && yours === taken.length) {
+      return res.json({
+        available: false,
+        reason: "PayPal may still be taking your payment for a stay you are holding on some of these nights; check it in My bookings",
+        yourPayment: true,
+      });
+    }
+    if (yours > 0) {
+      return res.json({
+        available: false,
+        reason: "Some of these nights are not available, and PayPal may still be taking your payment for a stay you are holding on some of them; check it in My bookings",
+        yourPayment: true,
+      });
+    }
     if (taken.length > 0) {
       return res.json({ available: false, reason: "Some of these nights are not available" });
     }

@@ -224,8 +224,10 @@ export const BookingsProvider = ({ children }) => {
   );
 
   // Whether the stay [checkIn, checkOut) can be booked at a villa, by the same
-  // rules as a booking request. { available: true|false, reason } or, when the
-  // server could not answer, { available: null, reason }.
+  // rules as a booking request. { available: true|false, reason, yourPayment }
+  // or, when the server could not answer, { available: null, reason }.
+  // yourPayment: nights of the guest's own stay PayPal may still be taking
+  // payment for are in the way (#170).
   const checkStayAvailability = useCallback(
     async (villaId, checkIn, checkOut) => {
       const res = await apiFetch(
@@ -236,7 +238,7 @@ export const BookingsProvider = ({ children }) => {
         { token: authToken },
       );
       if (!res.ok) return { available: null, reason: errorOf(res, "Could not check availability.") };
-      return { available: res.data.available === true, reason: res.data.reason || null };
+      return { available: res.data.available === true, reason: res.data.reason || null, yourPayment: res.data.yourPayment === true };
     },
     [authToken],
   );

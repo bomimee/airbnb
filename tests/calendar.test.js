@@ -566,6 +566,37 @@ test("the calendar tells a guest which nights are of their own stay PayPal may s
   );
 });
 
+test("the availability check tells a guest that nights are of their own stay PayPal may still be taking payment for, and tells nobody else (#170)", async () => {
+  const villaId = await env.seedVilla();
+  const me = await env.createUser();
+  const other = await env.createUser();
+  const held = await book(me.token, villaId, daysFromNow(210), daysFromNow(212));
+  assert.equal(held.status, 201);
+  const id = held.json.booking.id;
+  await env.pool.query(
+    `INSERT INTO payments (booking_id, provider, provider_reference, amount, amount_minor, currency, status, metadata)
+     VALUES ($1, 'paypal', $2, 100, 10000, 'USD', 'pending', jsonb_build_object('capture_unanswered_at', clock_timestamp()))`,
+    [id, `ORDER-170-${id}`],
+  );
+  const check = async (token, checkIn, checkOut) =>
+    (await env.api(`/api/properties/${villaId}/availability?checkInDate=${daysFromNow(checkIn)}&checkOutDate=${daysFromNow(checkOut)}`, { token }))
+      .json;
+  const yours = "PayPal may still be taking your payment for a stay you are holding on some of these nights; check it in My bookings";
+  // yourPayment: the search then does not ask them to try other dates
+  // (noVillaAvailableNotice).
+  assert.deepEqual(await check(me.token, 211, 213), { available: false, reason: yours, yourPayment: true });
+  assert.deepEqual(await check(other.token, 211, 213), { available: false, reason: "Some of these nights are not available" });
+  assert.deepEqual(await check(undefined, 211, 213), { available: false, reason: "Some of these nights are not available" });
+  // Someone else's night too: both are said.
+  assert.equal((await block(villaId, daysFromNow(212), daysFromNow(213))).status, 201);
+  assert.deepEqual(await check(me.token, 211, 214), { available: false, reason: "Some of these nights are not available, and PayPal may still be taking your payment for a stay you are holding on some of them; check it in My bookings", yourPayment: true });
+  assert.deepEqual(await check(other.token, 211, 214), { available: false, reason: "Some of these nights are not available" });
+  assert.deepEqual(await check(undefined, 211, 214), { available: false, reason: "Some of these nights are not available" });
+  // Their own confirmed stay is not a payment PayPal may still be taking.
+  await env.seedBooking({ villaId, guestId: me.id, checkIn: daysFromNow(220), checkOut: daysFromNow(222) });
+  assert.deepEqual(await check(me.token, 221, 223), { available: false, reason: "Some of these nights are not available" });
+});
+
 test("a booking request and a host block for the same night at once: exactly one succeeds", async () => {
   // Both take the villa lock; without it each could check before the other
   // wrote, leaving a booking on a blocked night (invariant 3). The exclusion
