@@ -3032,22 +3032,29 @@ export const noteUnansweredCaptureDismissed = async (paymentId, unansweredAt, us
   return found.rows[0].dismissed ? "dismissed" : "changed";
 };
 
-// Payments whose capture call PayPal never answered about in `hours`, not yet
-// reported (noteUnansweredCaptureReported), with their booking number.
+// Payments whose capture call PayPal never answered about in `hours`, that
+// call not yet reported (noteUnansweredCaptureReported), with their booking
+// number and the call (`unanswered_at`). Reported once per call, as the host's
+// list takes one off per call (#153): a newer call on the same payment that
+// goes a day unanswered too is reported again (#168).
 export const unansweredCapturesNeverAnswered = async (hours) => {
   const result = await pool.query(
-    `SELECT p.id, p.booking_id, b.booking_number, p.provider_reference AS order_id
+    `SELECT p.id, p.booking_id, b.booking_number, p.provider_reference AS order_id,
+            p.metadata->>'capture_unanswered_at' AS unanswered_at
        FROM payments p JOIN bookings b ON b.id = p.booking_id
-      WHERE ${NEVER_ANSWERED_CAPTURE} AND NOT p.metadata ? 'capture_unanswered_reported_at'
+      WHERE ${NEVER_ANSWERED_CAPTURE}
+        AND p.metadata->>'capture_unanswered_reported_for' IS DISTINCT FROM p.metadata->>'capture_unanswered_at'
       ORDER BY p.id`,
     [hours],
   );
   return result.rows;
 };
-export const noteUnansweredCaptureReported = async (paymentId) => {
+export const noteUnansweredCaptureReported = async (paymentId, unansweredAt) => {
   await pool.query(
-    "UPDATE payments SET metadata = metadata || jsonb_build_object('capture_unanswered_reported_at', clock_timestamp()) WHERE id = $1",
-    [paymentId],
+    `UPDATE payments
+        SET metadata = metadata || jsonb_build_object('capture_unanswered_reported_for', $2::text, 'capture_unanswered_reported_at', clock_timestamp())
+      WHERE id = $1`,
+    [paymentId, unansweredAt],
   );
 };
 

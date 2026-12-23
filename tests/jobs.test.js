@@ -651,6 +651,54 @@ test("the host takes a capture PayPal never answered about off the list once che
   assert.equal((await paymentOf(paidId)).metadata.capture_unanswered_dismissed_at, undefined);
 });
 
+test("a newer capture call PayPal never answered about, on a payment already told of, is told of too (#168)", async () => {
+  const { payment } = await neverAnswered(guest, 24);
+  const errors = console.error;
+  const said = [];
+  const toldOf = async () => {
+    said.length = 0;
+    console.error = (...args) => said.push(args.join(" "));
+    try {
+      await jobs.runPayPalRecheck({ adapter: paypal });
+    } finally {
+      console.error = errors;
+    }
+    return said.filter((line) => line.includes(`payment ${payment.id} `) && line.includes("never answered")).length;
+  };
+  assert.equal(await toldOf(), 1);
+  assert.equal(await toldOf(), 0, "once for a call");
+  // A newer capture call on the same payment that PayPal never answered
+  // about in a day either (the host's list shows it again, #153).
+  await env.pool.query(
+    `UPDATE payments SET metadata = metadata || jsonb_build_object('capture_unanswered_at', NOW() - make_interval(hours => $2))
+      WHERE id = $1`,
+    [payment.id, jobs.UNANSWERED_CAPTURE_RECHECK_HOURS],
+  );
+  assert.equal(await toldOf(), 1, "the newer call is told of");
+  assert.equal(await toldOf(), 0, "once for it too");
+  const kept = (await paymentOf(payment.booking_id)).metadata;
+  assert.equal(kept.capture_unanswered_reported_for, kept.capture_unanswered_at);
+  assert.ok(kept.capture_unanswered_reported_at);
+
+  // A newer call that comes between the job reading the payment and noting
+  // it as told of: the note is for the call the job read, so the newer one is
+  // told of too.
+  const db = await import("../db.js");
+  const newCall = (minutes) =>
+    env.pool.query(
+      `UPDATE payments SET metadata = metadata || jsonb_build_object('capture_unanswered_at', NOW() - make_interval(hours => $2, mins => $3))
+        WHERE id = $1`,
+      [payment.id, jobs.UNANSWERED_CAPTURE_RECHECK_HOURS, minutes],
+    );
+  await newCall(30);
+  const [read] = (await db.unansweredCapturesNeverAnswered(jobs.UNANSWERED_CAPTURE_RECHECK_HOURS)).filter((item) => item.id === payment.id);
+  assert.ok(read?.unanswered_at, "read with its call");
+  await newCall(10);
+  await db.noteUnansweredCaptureReported(read.id, read.unanswered_at);
+  assert.equal(await toldOf(), 1, "the call that came between is told of");
+  assert.equal(await toldOf(), 0);
+});
+
 test("the host's list of captures PayPal never answered about is capped, newest first (#153)", async () => {
   const db = await import("../db.js");
   const first = await neverAnswered(guest, 20);
