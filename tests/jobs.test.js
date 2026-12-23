@@ -670,3 +670,30 @@ test("spent link cleanup: sign-in codes and emailed links are deleted a week aft
   const entry = jobs.JOB_SCHEDULE.find((job) => job.name === "spent-link-cleanup");
   assert.equal(entry?.everyMinutes, 24 * 60, "runs once a day");
 });
+
+test("rate limit cleanup: security records are deleted a day after they were made, even with no new requests (#132)", async () => {
+  // A record made `hoursAgo` hours ago, for a bucket no other test uses.
+  const add = async (hoursAgo) =>
+    (
+      await row(
+        `INSERT INTO rate_limit_events (bucket, subject, created_at)
+         VALUES ('cleanup-132', 'someone', NOW() - make_interval(hours => $1)) RETURNING id`,
+        [hoursAgo],
+      )
+    )[0].id;
+  const gone = [await add(25), await add(24 * 30)];
+  const kept = [await add(23), await add(0)];
+
+  const [first, second] = await Promise.all([jobs.runRateLimitCleanup(), jobs.runRateLimitCleanup()]);
+  assert.equal(first.deleted + second.deleted, gone.length, "each old record deleted once");
+  const left = async (ids) => (await row("SELECT id FROM rate_limit_events WHERE id = ANY($1::bigint[])", [ids])).map((r) => Number(r.id));
+  assert.deepEqual(await left(gone), []);
+  assert.deepEqual((await left(kept)).sort((a, b) => a - b), kept.map(Number).sort((a, b) => a - b));
+  assert.deepEqual(await jobs.runRateLimitCleanup(), { deleted: 0 });
+
+  // Hourly, so a record is gone within about a day of being made (the privacy
+  // policy's "normally about a day").
+  const entry = jobs.JOB_SCHEDULE.find((job) => job.name === "rate-limit-cleanup");
+  assert.equal(entry?.run, jobs.runRateLimitCleanup);
+  assert.equal(entry?.everyMinutes, 60);
+});

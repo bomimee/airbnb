@@ -462,6 +462,16 @@ export const takeRateLimitSlot = ({ bucket, subject, limit, windowMinutes }) =>
     return { allowed: true, id: event.rows[0].id };
   });
 
+// Deletes events older than RATE_LIMIT_KEEP_HOURS. takeRateLimitSlot does it
+// too, but only when a new event is made: with no requests, old ones would
+// stay (#132). Returns how many were deleted.
+export const deleteOldRateLimitEvents = async () => {
+  const result = await pool.query("DELETE FROM rate_limit_events WHERE created_at < NOW() - make_interval(hours => $1)", [
+    RATE_LIMIT_KEEP_HOURS,
+  ]);
+  return result.rowCount;
+};
+
 // Gives back a slot takeRateLimitSlot took, for limits that count only some
 // outcomes (a failed sign-in, PLAN P5-3): the slot is taken before the work,
 // so concurrent requests cannot all pass, and given back when the outcome
