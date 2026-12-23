@@ -1446,6 +1446,19 @@ export const claimDueEmails = async (limit, leaseMinutes) => {
   return result.rows.sort((a, b) => a.id - b.id);
 };
 
+// Hands back emails claimDueEmails took but that were not tried (the server
+// was stopping, #127): due at once, and the try they never had not counted.
+// Only while still as claimed (same try count, still pending).
+export const releaseClaimedEmails = async (rows) => {
+  if (rows.length === 0) return;
+  await pool.query(
+    `UPDATE email_outbox e SET attempts = e.attempts - 1, next_attempt_at = NOW()
+       FROM unnest($1::bigint[], $2::int[]) AS c(id, attempts)
+      WHERE e.id = c.id AND e.attempts = c.attempts AND e.status = 'pending'`,
+    [rows.map((row) => row.id), rows.map((row) => row.attempts)],
+  );
+};
+
 // Keeps what an email was first drawn up as (`rendered`, and what it told of
 // a refund), so a try after a lost answer sends the same email under the same
 // idempotency key: the provider takes it as the one it has.

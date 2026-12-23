@@ -440,3 +440,29 @@ test("moving the photos held in the database to Cloudinary", async () => {
     /bug/,
   );
 });
+
+test("photo removals stop between photos once the server is stopping, and the next run goes on (#127)", async () => {
+  const keys = ["sentilow-test/stop127a", "sentilow-test/stop127b"];
+  for (const key of keys) {
+    await env.pool.query("INSERT INTO photo_deletions (storage_key, created_at) VALUES ($1, NOW() - INTERVAL '2 hours')", [key]);
+  }
+  const stopping = new AbortController();
+  const destroyed = [];
+  const stoppingStorage = {
+    destroy: async (key) => {
+      stopping.abort();
+      destroyed.push(key);
+      return "ok";
+    },
+  };
+  assert.deepEqual(await deletions.runPhotoDeletions({ photoStorage: stoppingStorage, signal: stopping.signal }), {
+    removed: 1,
+    failed: 0,
+    stopped: true,
+  });
+  assert.equal(destroyed.length, 1);
+  const left = keys.filter((key) => !destroyed.includes(key));
+  assert.deepEqual((await queued(left[0])).length, 1, "the other stays queued");
+  assert.deepEqual(await deletions.runPhotoDeletions({ photoStorage: stoppingStorage }), { removed: 1, failed: 0 });
+  assert.deepEqual(destroyed.sort(), keys);
+});

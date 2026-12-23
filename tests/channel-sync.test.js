@@ -15,6 +15,13 @@ let sync;
 let server;
 const feeds = new Map(); // url → text, or an Error to throw
 const fetched = [];
+const fakeFetch = async (url) => {
+  fetched.push(url);
+  const feed = feeds.get(url);
+  if (feed instanceof Error) throw feed;
+  if (feed === undefined) throw new FeedError("The calendar answered HTTP 404");
+  return feed;
+};
 
 before(async () => {
   env = await startTestEnv();
@@ -23,13 +30,7 @@ before(async () => {
   // After startTestEnv: the module imports db.js, which must see the test database.
   sync = await import("../lib/channelSync.js");
   server = await import("../server.js");
-  sync.setFeedFetcher(async (url) => {
-    fetched.push(url);
-    const feed = feeds.get(url);
-    if (feed instanceof Error) throw feed;
-    if (feed === undefined) throw new FeedError("The calendar answered HTTP 404");
-    return feed;
-  });
+  sync.setFeedFetcher(fakeFetch);
 });
 after(async () => {
   sync?.setFeedFetcher(null);
@@ -788,6 +789,46 @@ test("the scheduled sync imports every calendar and survives one failing", async
   feeds.set(url, ics(vevent("scheduled", daysFromNow(160), daysFromNow(161))));
   await sync.syncAllExternalCalendars();
   assert.deepEqual((await blockRows(good.villaId)).map((r) => r.external_uid), ["scheduled"]);
+});
+
+test("a sync told to stop fetches no more calendars, and a fetch it cut off is not shown to the host as an error (#127)", async () => {
+  await villaWithFeed(ics());
+  await villaWithFeed(ics());
+  const stopping = new AbortController();
+  const signals = [];
+  sync.setFeedFetcher(async (url, { signal } = {}) => {
+    signals.push(signal);
+    stopping.abort();
+    throw new FeedError("The sync was stopped");
+  });
+  try {
+    await sync.syncAllExternalCalendars({ signal: stopping.signal });
+    assert.equal(signals.length, 1, "no calendar after the stop");
+    assert.equal(signals[0], stopping.signal, "the fetch is told too");
+    await sync.syncAllExternalCalendars({ signal: AbortSignal.abort() });
+    assert.equal(signals.length, 1, "a stopped sync fetches nothing");
+  } finally {
+    sync.setFeedFetcher(fakeFetch);
+  }
+  const shown = await env.pool.query("SELECT COUNT(*)::int AS n FROM external_calendars WHERE last_error = 'The sync was stopped'");
+  assert.equal(shown.rows[0].n, 0);
+});
+
+test("stopping the sync schedule tells the sync in progress to stop (#127)", async () => {
+  let seen = null;
+  const stop = sync.startCalendarSyncSchedule({
+    intervalMinutes: 60,
+    firstRunDelayMs: 0,
+    sync: ({ signal }) => {
+      seen = signal;
+      return new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+    },
+  });
+  const until = Date.now() + 5_000;
+  while (!seen && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(seen?.aborted, false, "running");
+  await stop();
+  assert.equal(seen.aborted, true);
 });
 
 test("stopping the sync schedule waits for the sync in progress (#122)", async () => {

@@ -373,3 +373,10 @@ test("fetching a private address never sends the request", async () => {
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test("a feed fetch told to stop fails at once, without connecting (#127)", async () => {
+  await assert.rejects(
+    fetchFeed("https://calendar.example.com/feed.ics", { signal: AbortSignal.abort() }),
+    (error) => error instanceof FeedError && /stopped/.test(error.message),
+  );
+});

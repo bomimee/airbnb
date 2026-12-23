@@ -598,3 +598,37 @@ test("with email off nothing is queued, and an email that cannot be queued never
     await env.pool.query("ALTER TABLE email_outbox DROP CONSTRAINT test_refuse_all");
   }
 });
+
+test("email delivery told to stop sends no more, and hands back the emails it took for the next run (#127)", async () => {
+  server.setMailer(downMailer());
+  const booking = await paidStay(20);
+  server.setMailer(mailer);
+  await makeDue(booking.id);
+  const before = await outboxOf(booking.id);
+  assert.ok(before.length >= 2, `${before.length} emails`);
+  assert.ok(before.every((row) => row.status === "pending"));
+
+  const stopping = new AbortController();
+  const stoppingMailer = {
+    provider: "fake",
+    send: async (mail) => {
+      stopping.abort();
+      return mailer.send(mail);
+    },
+  };
+  const counts = await outbox.deliverDueEmails({ mailer: stoppingMailer, frontendOrigin: FRONTEND, signal: stopping.signal });
+  assert.equal(counts.sent, 1, JSON.stringify(counts));
+  assert.equal(counts.stopped, true, JSON.stringify(counts));
+  const handedBack = (await outboxOf(booking.id)).filter((row) => row.status === "pending");
+  assert.ok(handedBack.length >= 1, "some are left for the next run");
+  for (const row of handedBack) {
+    assert.equal(row.attempts, before.find((was) => was.id === row.id).attempts, "a try that never happened is not counted");
+  }
+
+  // Due again at once: the next run sends them.
+  await deliver();
+  assert.deepEqual(
+    (await outboxOf(booking.id)).map((row) => row.status),
+    before.map(() => "sent"),
+  );
+});

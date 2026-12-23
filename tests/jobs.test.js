@@ -697,3 +697,123 @@ test("rate limit cleanup: security records are deleted a day after they were mad
   assert.equal(entry?.run, jobs.runRateLimitCleanup);
   assert.equal(entry?.everyMinutes, 60);
 });
+
+test("stopping the schedule tells the run in progress to stop (#127)", async () => {
+  let seen = null;
+  const run = ({ signal }) => {
+    seen = signal;
+    return new Promise((resolve) => signal.addEventListener("abort", () => resolve({ done: 0 }), { once: true }));
+  };
+  const stop = jobs.startJobSchedule({ schedule: [{ name: "stoppable", everyMinutes: 60, run }], firstRunDelayMs: 0 });
+  const until = Date.now() + 5_000;
+  while (!seen && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(seen?.aborted, false, "running");
+  await stop();
+  assert.equal(seen.aborted, true);
+});
+
+test("PayPal recheck and refund resend stop between items once told to stop, and the next run goes on (#127)", async () => {
+  // Two capture calls PayPal did not answer, due to be asked about.
+  const unanswered = async (who, inDays) => {
+    const id = await hold(who, inDays);
+    const orderId = await order(who, id);
+    paypal.nextCapture({ error: { kind: "unknown" } });
+    assert.equal((await capture(who, id, orderId)).status, 502);
+    await age("payments", (await paymentOf(id)).id, 11);
+  };
+  await unanswered(await env.createUser(), 20);
+  await unanswered(await env.createUser(), 40);
+  const stopping = new AbortController();
+  paypal.nextGetOrderCapture({ onStart: () => stopping.abort() });
+  assert.deepEqual(await jobs.runPayPalRecheck({ adapter: paypal, signal: stopping.signal }), { captures: 1, refunds: 0, stopped: true });
+  assert.equal(callsOf("getOrderCapture").length, 1, "the second is left for the next run");
+  assert.deepEqual(await jobs.runPayPalRecheck({ adapter: paypal }), { captures: 2, refunds: 0 });
+  assert.deepEqual(await jobs.runPayPalRecheck({ adapter: paypal, signal: AbortSignal.abort() }), { captures: 0, refunds: 0, stopped: true });
+  assert.equal(callsOf("getOrderCapture").length, 3);
+
+  // Two refunds PayPal never answered, due to be sent again.
+  const stays = [];
+  for (const inDays of [60, 80]) {
+    const who = await env.createUser();
+    const id = await hold(who, inDays);
+    const paid = await capture(who, id, await order(who, id));
+    assert.equal(paid.json.outcome, "confirmed", paid.text);
+    paypal.nextRefund({ error: { kind: "unknown" } });
+    assert.equal((await cancel(who, id)).json.refund.status, "pending");
+    await age("refunds", (await refundsOf(id))[0].id, 6);
+    stays.push(id);
+  }
+  const refundCalls = () => callsOf("refundCapture").length;
+  assert.equal(refundCalls(), 2);
+  assert.deepEqual(await jobs.runRefundResend({ adapter: paypal, signal: AbortSignal.abort() }), { sent: 0, stopped: true });
+  assert.equal(refundCalls(), 2, "nothing sent once stopped");
+  const stopRefunds = new AbortController();
+  const stoppingAdapter = {
+    ...paypal,
+    refundCapture: async (input) => {
+      stopRefunds.abort();
+      return paypal.refundCapture(input);
+    },
+  };
+  assert.deepEqual(await jobs.runRefundResend({ adapter: stoppingAdapter, signal: stopRefunds.signal }), { sent: 1, stopped: true });
+  const statuses = async () => Promise.all(stays.map(async (id) => (await refundsOf(id))[0].status));
+  assert.deepEqual((await statuses()).sort(), ["pending", "succeeded"]);
+  assert.deepEqual(await jobs.runRefundResend({ adapter: paypal }), { sent: 1 });
+  assert.deepEqual(await statuses(), ["succeeded", "succeeded"]);
+  assert.equal(refundCalls(), 4, "each refund sent once more");
+});
+
+test("PayPal recheck stops in its first and last lists too, and email delivery gets the stop (#127)", async () => {
+  // Captures PayPal called PENDING (the first list).
+  for (const inDays of [20, 40]) {
+    const who = await env.createUser();
+    const id = await hold(who, inDays);
+    const orderId = await order(who, id);
+    paypal.nextCapture({ status: "PENDING" });
+    assert.equal((await capture(who, id, orderId)).status, 202);
+    await age("payments", (await paymentOf(id)).id, 11);
+  }
+  const stopCaptures = new AbortController();
+  paypal.nextGetOrderCapture({ onStart: () => stopCaptures.abort() });
+  assert.deepEqual(await jobs.runPayPalRecheck({ adapter: paypal, signal: stopCaptures.signal }), { captures: 1, refunds: 0, stopped: true });
+  assert.equal(callsOf("getOrderCapture").length, 1);
+
+  // Refunds PayPal called PENDING (the last list).
+  for (const inDays of [60, 80]) {
+    const who = await env.createUser();
+    const id = await hold(who, inDays);
+    const paid = await capture(who, id, await order(who, id));
+    assert.equal(paid.json.outcome, "confirmed", paid.text);
+    paypal.nextRefund({ status: "PENDING" });
+    assert.equal((await cancel(who, id)).json.refund.status, "pending");
+    await age("refunds", (await refundsOf(id))[0].id, 11);
+  }
+  const stopRefunds = new AbortController();
+  const stoppingAdapter = {
+    ...paypal,
+    getRefund: async (id) => {
+      stopRefunds.abort();
+      return paypal.getRefund(id);
+    },
+  };
+  // Refunds left PENDING by earlier tests may come first: only the number of
+  // lookups is certain.
+  const result = await jobs.runPayPalRecheck({ adapter: stoppingAdapter, signal: stopRefunds.signal });
+  assert.equal(result.stopped, true, JSON.stringify(result));
+  assert.equal(callsOf("getRefund").length, 1, "one lookup, then stopped");
+
+  // The email job passes the stop on: nothing is taken from the outbox.
+  const mailer = {
+    provider: "fake",
+    send: async () => {
+      throw new Error("test: nothing is sent once stopped");
+    },
+  };
+  assert.deepEqual(await jobs.runEmailDelivery({ mailer, frontendOrigin: "http://localhost:5173", signal: AbortSignal.abort() }), {
+    sent: 0,
+    retrying: 0,
+    failed: 0,
+    notNeeded: 0,
+    stopped: true,
+  });
+});
