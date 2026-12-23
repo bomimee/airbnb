@@ -7,6 +7,7 @@ import { cancellationPolicyLines, discountLabel, taxPercent } from "../utils/vil
 import { MIN_MINUTES_LEFT_TO_PAY } from "../../lib/holds.js";
 import { CheckCircle, ChevronLeft, Clock, CreditCard, Info, Pencil } from "lucide-react";
 import { GuestDetailsForm, GuestDetailsSummary } from "../components/GuestDetails";
+import { ApproxTotal } from "../components/ApproxPrice";
 import { formValuesOf, saveGuestDetails } from "../utils/guestDetailsForm";
 
 // Checkout with PayPal (PLAN P3-3), at /checkout/:bookingId (P4-1).
@@ -836,6 +837,8 @@ export default function PaymentGateway() {
               <span>Total (USD)</span>
               <span>{money(booking.total_amount)}</span>
             </div>
+            {/* Roughly in the guest's currency, until it is paid (P7-3). */}
+            {phase !== "confirmed" && <ApproxTotal usd={booking.total_amount} />}
 
             {/* The policy this hold keeps: the one the booking is cancelled under. */}
             {booking.cancellation_policy && (

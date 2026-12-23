@@ -97,6 +97,8 @@ export const startTestEnv = async ({ env: settings = {} } = {}) => {
   for (const key of [...PAYMENT_KEY_NAMES, ...PRICE_ADVISOR_KEY_NAMES, ...MAIL_KEY_NAMES, ...PHOTO_STORAGE_KEY_NAMES]) {
     process.env[key] = "";
   }
+  // No exchange rates are fetched (PLAN P7-3): tests give the job a stand-in.
+  process.env.FX_RATES = "off";
   Object.assign(process.env, settings);
 
   const db = await import("../../db.js");

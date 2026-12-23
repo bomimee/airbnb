@@ -28,6 +28,7 @@ import {
   selectionProblem,
 } from "../../lib/stayPicker.js";
 import { cancellationPolicyLines, discountLabel, formatUsd, rateGroupsOf, taxPercent } from "../utils/villaHelpers";
+import { ApproxTotal } from "../components/ApproxPrice";
 
 const MONTH_NAMES = [
   "January",
@@ -801,6 +802,7 @@ export default function BookingEngine({ onOpenAuth }) {
                   <span>Total (USD)</span>
                   <span>{formatUsd(quote.totalAmount)}</span>
                 </div>
+                <ApproxTotal usd={quote.totalAmount} />
 
                 {quote.cancellationPolicy && (
                   <div

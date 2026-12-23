@@ -15,8 +15,12 @@
 //                   (lib/photoStorage/config.js), otherwise none: new photos
 //                   cannot be added, and the photos the site has still show
 //                   (P5-4).
+//   exchangeRates   Frankfurter (no key) unless FX_RATES=off
+//                   (lib/exchangeRates/frankfurter.js); with none, no rates
+//                   are fetched and guests see USD prices only (P7-3).
 import "./config.js";
 import { setEmailQueueOn } from "../db.js";
+import { exchangeRatesFromEnv } from "../lib/exchangeRates/frankfurter.js";
 import { mailerFromEnv } from "../lib/mailer/resend.js";
 import { paypalAdapterFromEnv } from "../lib/payments/paypal.js";
 import { photoStorageFromEnv } from "../lib/photoStorage/cloudinary.js";
@@ -27,14 +31,16 @@ export const providers = {
   priceAdvisor: claudePriceAdvisorFromEnv(process.env),
   mailer: mailerFromEnv(process.env),
   photoStorage: photoStorageFromEnv(process.env),
+  exchangeRates: exchangeRatesFromEnv(process.env),
 };
 
 // Booking events queue emails only while there is a mailer (PLAN P4-3).
 setEmailQueueOn(Boolean(providers.mailer));
 
 // Tests swap in fakes (lib/payments/fake.js, lib/priceAdvisor/fake.js,
-// lib/mailer/fake.js, lib/photoStorage/fakeCloudinary.js) or null; nothing
-// else calls these.
+// lib/mailer/fake.js, lib/photoStorage/fakeCloudinary.js,
+// lib/exchangeRates/fake.js) or null; nothing else calls these, apart from
+// `npm run e2e` (scripts/harness/dev-local.mjs).
 export const setPaymentAdapter = (adapter) => {
   providers.paymentAdapter = adapter;
 };
@@ -47,4 +53,7 @@ export const setMailer = (next) => {
 };
 export const setPhotoStorage = (next) => {
   providers.photoStorage = next;
+};
+export const setExchangeRates = (next) => {
+  providers.exchangeRates = next;
 };

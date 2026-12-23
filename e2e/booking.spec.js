@@ -6,6 +6,8 @@
 import { readFileSync } from "node:fs";
 import { expect, test } from "@playwright/test";
 import { addDays, todayInVillaTz } from "../lib/dates.js";
+import { approxText } from "../lib/currency.js";
+import { FAKE_RATES } from "../lib/exchangeRates/fake.js";
 
 // The guest scripts/harness/dev-local.mjs seeds.
 const GUEST = { name: "Local Guest", email: "guest@local.test", password: "localdev123" };
@@ -306,4 +308,81 @@ test("the host reads the revenue report and downloads it as a CSV", async ({ pag
   expect(csv.startsWith("\uFEFF빌라,월,판매 가능 숙박일,")).toBe(true);
   expect(csv).toContain(`\r\n${VILLA},${year - 1}-01,31,`);
   expect(csv).toContain(`\r\n전체 빌라,${year - 1} 합계,`);
+});
+
+test("a guest sees prices roughly in a currency they pick, and is charged in USD", async ({ page }) => {
+  // dev-local --e2e gives the rates job fixed rates (lib/exchangeRates/fake.js);
+  // its first run is a few seconds after the server starts.
+  await expect
+    .poll(async () => (await (await page.request.get("http://localhost:4100/api/exchange-rates")).json()).rates.IDR?.perUsd ?? null)
+    .toBe(FAKE_RATES.IDR);
+  const rates = { IDR: { perUsd: FAKE_RATES.IDR } };
+  // The PayPal script is asked for in the currency it will charge.
+  const paypalScripts = [];
+  page.on("request", (request) => {
+    if (request.url().startsWith("https://www.paypal.com/sdk/js")) paypalScripts.push(request.url());
+  });
+  const checkIn = addDays(todayInVillaTz(), 70);
+  const checkOut = addDays(checkIn, 3);
+
+  await test.step("pick rupiah on the home page: the nightly rate shows roughly in it", async () => {
+    await page.goto("/");
+    const picker = page.getByRole("combobox", { name: "Show approximate prices in" });
+    await expect(picker).toHaveValue("USD");
+    await expect(villaCard(page).locator(".approx-price")).toHaveCount(0);
+    await picker.selectOption("IDR");
+    const nightly = dollars(await villaCard(page).getByText("/ night").locator("..").innerText());
+    await expect(villaCard(page).locator(".approx-price")).toHaveText(approxText(nightly, "IDR", rates));
+  });
+
+  let total = null;
+  await test.step("the stay's total in USD, with the rough rupiah amount and how it is charged", async () => {
+    await searchFor(page, checkIn, checkOut);
+    await expect(villaCard(page).getByText("Available for your dates")).toBeVisible();
+    await villaCard(page).getByRole("button", { name: "Book Now" }).click();
+    await expect(page.getByText("Total (USD)", { exact: true })).toBeVisible();
+    total = await summaryTotal(page);
+    const note = page.locator(".approx-total");
+    await expect(note).toContainText(approxText(total, "IDR", rates));
+    await expect(note).toContainText("You are charged in US dollars");
+  });
+
+  await test.step("the checkout charges the same USD total, with the same rough amount beside it", async () => {
+    await page.getByRole("button", { name: "Sign In to Book" }).click();
+    const signIn = page.locator("form").filter({ has: page.getByLabel("Password", { exact: true }) });
+    await signIn.getByLabel("Email", { exact: true }).fill(GUEST.email);
+    await signIn.getByLabel("Password", { exact: true }).fill(GUEST.password);
+    await signIn.getByRole("button", { name: "Sign In", exact: true }).click();
+    await expect(signIn).toBeHidden();
+    await page.getByRole("button", { name: "Proceed to Payment" }).click();
+    await expect(page).toHaveURL(/\/checkout\/\d+$/);
+    expect(await summaryTotal(page)).toBe(total);
+    const note = page.locator(".approx-total");
+    await expect(note).toContainText(approxText(total, "IDR", rates));
+    await expect(note).toContainText("You are charged in US dollars");
+  });
+
+  await test.step("the choice stays after a reload, and paying charges the USD total in USD", async () => {
+    await page.reload();
+    await expect(page.locator(".approx-total")).toContainText(approxText(total, "IDR", rates));
+    await page.getByLabel("Lead guest's full name").fill("E2E Currency Guest");
+    await page.getByLabel("Phone / WhatsApp").fill("+62 812 3456 7890");
+    await page.getByLabel("Nationality").selectOption("ID");
+    await page.getByRole("button", { name: "Continue to payment" }).click();
+    await page.getByRole("button", { name: "Pay with the PayPal stand-in" }).click();
+    await expect(page.getByRole("heading", { name: "Booking confirmed" })).toBeVisible();
+    expect(dollars(await page.getByText(/Paid \$[\d,.]+ with PayPal/).innerText())).toBe(total);
+    expect(paypalScripts.length).toBeGreaterThan(0);
+    for (const url of paypalScripts) expect(new URL(url).searchParams.get("currency")).toBe("USD");
+    // Once paid, no rough amount is shown beside what was charged.
+    await expect(page.locator(".approx-total")).toHaveCount(0);
+  });
+
+  await test.step("back to USD: the rough amounts go away", async () => {
+    await page.goto("/");
+    await page.getByRole("combobox", { name: "Show approximate prices in" }).selectOption("USD");
+    await expect(villaCard(page).locator(".approx-price")).toHaveCount(0);
+    await page.reload();
+    await expect(page.getByRole("combobox", { name: "Show approximate prices in" })).toHaveValue("USD");
+  });
 });

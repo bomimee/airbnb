@@ -1526,6 +1526,37 @@ export const updateSiteSettings = async ({ contactEmail, houseRules, contactPhon
   return siteSettingsOf(result.rows[0]);
 };
 
+// ───────────── Exchange rates (PLAN P7-3) ─────────────
+
+// Keeps a provider's answer ({ rateDate, rates: { CODE: per dollar } }), one
+// row per currency. A rate for an earlier day than the one kept is left out
+// (two servers, or a late answer); the same day again counts as a fetch.
+// Returns how many rows were written.
+export const saveExchangeRates = async ({ rateDate, rates }) => {
+  const codes = Object.keys(rates);
+  const result = await pool.query(
+    `INSERT INTO exchange_rates (currency, per_usd, rate_date)
+     SELECT code, rate, $3::date FROM UNNEST($1::text[], $2::numeric[]) AS answer(code, rate)
+     ON CONFLICT (currency) DO UPDATE
+       SET per_usd = EXCLUDED.per_usd, rate_date = EXCLUDED.rate_date, fetched_at = NOW()
+       WHERE exchange_rates.rate_date <= EXCLUDED.rate_date`,
+    [codes, codes.map((code) => rates[code]), rateDate],
+  );
+  return result.rowCount;
+};
+
+// When the rates job last kept an answer (a Date), or null before the first.
+export const lastExchangeRateFetch = async () => {
+  const result = await pool.query("SELECT MAX(fetched_at) AS last FROM exchange_rates");
+  return result.rows[0].last;
+};
+
+// Every kept rate: [{ currency, perUsd, rateDate }].
+export const getExchangeRates = async () => {
+  const result = await pool.query("SELECT currency, per_usd, rate_date FROM exchange_rates ORDER BY currency");
+  return result.rows.map((row) => ({ currency: row.currency, perUsd: Number(row.per_usd), rateDate: row.rate_date }));
+};
+
 // ───────────── Booking messages (PLAN P4-4) ─────────────
 
 // Saves a message in a booking's conversation and, in the same transaction,

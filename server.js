@@ -38,8 +38,9 @@ import reviewRoutes from "./routes/reviews.js";
 import hostCheckRoutes from "./routes/hostChecks.js";
 import siteRoutes from "./routes/site.js";
 import reportRoutes from "./routes/reports.js";
+import exchangeRateRoutes from "./routes/exchangeRates.js";
 
-export { setMailer, setPaymentAdapter, setPhotoStorage, setPriceAdvisor } from "./services/providers.js";
+export { setExchangeRates, setMailer, setPaymentAdapter, setPhotoStorage, setPriceAdvisor } from "./services/providers.js";
 export { mailSettled } from "./services/afterAnswering.js";
 
 const app = express();
@@ -128,6 +129,7 @@ for (const routes of [
   hostCheckRoutes,
   siteRoutes,
   reportRoutes,
+  exchangeRateRoutes,
 ]) {
   app.use(routes);
 }
@@ -161,7 +163,7 @@ app.use((err, req, res, _next) => {
 // server against a local embedded database.
 let stopSchedules = async () => {};
 export const startServer = async (port = PORT) => {
-  const { paymentAdapter, priceAdvisor, mailer, photoStorage } = providers;
+  const { paymentAdapter, priceAdvisor, mailer, photoStorage, exchangeRates } = providers;
   let schemaProblems;
   try {
     schemaProblems = describeSchemaProblems(await getSchemaStatus());
@@ -191,16 +193,21 @@ export const startServer = async (port = PORT) => {
   console.log(
     `[photos] ${photoStorage ? `Cloudinary, folder ${photoStorage.folder}` : `uploads off: ${photoStorageSettings(process.env).problem}`}`,
   );
+  console.log(
+    `[exchange-rates] ${exchangeRates ? `${exchangeRates.provider} (approximate prices next to USD)` : "off: FX_RATES=off; guests see USD prices only"}`,
+  );
   const server = app.listen(port, () => {
     console.log(`Server listening on http://localhost:${server.address().port}`);
   });
   // Other channels' calendars, every SYNC_INTERVAL_MINUTES (PLAN P1-7).
   const stopSync = startCalendarSyncSchedule();
-  // Hold expiry, stay completion, refund resends and PayPal checks (PLAN P3-4).
+  // Hold expiry, stay completion, refund resends and PayPal checks (PLAN
+  // P3-4), and the rest of lib/jobs.js JOB_SCHEDULE.
   const stopJobs = startJobSchedule({
     getAdapter: () => providers.paymentAdapter,
     getMailer: () => providers.mailer,
     getPhotoStorage: () => providers.photoStorage,
+    getExchangeRates: () => providers.exchangeRates,
     frontendOrigin: FRONTEND_ORIGIN,
   });
   stopSchedules = () => Promise.all([stopSync(), stopJobs()]);

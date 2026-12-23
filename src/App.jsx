@@ -3,6 +3,7 @@ import { Link, Route, Routes, useLocation, useNavigationType, useParams } from "
 import { AuthProvider } from "./context/AuthProvider";
 import { VillasProvider } from "./context/VillasProvider";
 import { BookingsProvider } from "./context/BookingsProvider";
+import { CurrencyProvider } from "./context/CurrencyProvider";
 import { useAuth, useVillas } from "./context/contexts";
 import Navbar from "./components/Navbar";
 import Footer from "./components/Footer";
@@ -217,7 +218,9 @@ export default function App() {
     <AuthProvider>
       <VillasProvider>
         <BookingsProvider>
-          <Layout />
+          <CurrencyProvider>
+            <Layout />
+          </CurrencyProvider>
         </BookingsProvider>
       </VillasProvider>
     </AuthProvider>

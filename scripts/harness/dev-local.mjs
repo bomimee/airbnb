@@ -16,12 +16,16 @@
 // Photo uploads are off (P5-4): Cloudinary keys in .env are blanked.
 // `npm run dev:local -- --cloudinary` keeps them and uploads to the folder
 // "<CLOUDINARY_FOLDER>-dev", apart from the site's photos.
+// Exchange rates for approximate prices (P7-3) come from Frankfurter, which
+// needs no key (FX_RATES=off in .env turns them off).
 //
 // `npm run e2e` starts this with --e2e (PLAN P6-5): a database made afresh in
 // .test-tools/e2e-db on every run (PostgreSQL on port 54339 unless
 // DEV_PG_PORT says otherwise), seeded as above, and payments taken by the
 // in-memory stand-in for PayPal the API tests use (lib/payments/fake.js: no
-// keys, no network). It never uses PayPal, Claude or Cloudinary.
+// keys, no network), and exchange rates by a stand-in with fixed rates
+// (lib/exchangeRates/fake.js). It never uses PayPal, Claude, Cloudinary or
+// Frankfurter.
 import { existsSync, rmSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -56,7 +60,7 @@ try {
   // Blank, not deleted: db.js and server.js call dotenv.config() again.
   Object.assign(process.env, payment.overrides, advisor.overrides, mail.overrides, photos.overrides);
   if (e2e) {
-    console.log("[dev-local] e2e: payments by the in-memory PayPal stand-in; price advice and photo uploads off");
+    console.log("[dev-local] e2e: payments by the in-memory PayPal stand-in, fixed exchange rates; price advice and photo uploads off");
   } else {
     console.log(`[dev-local] ${payment.notice}`);
     console.log(`[dev-local] ${advisor.notice}`);
@@ -119,11 +123,13 @@ await pool.query(
 );
 await pool.end();
 
-const { setPaymentAdapter, startServer } = await import("../../server.js");
+const { setExchangeRates, setPaymentAdapter, startServer } = await import("../../server.js");
 if (e2e) {
   const { createFakePayPal } = await import("../../lib/payments/fake.js");
+  const { createFakeExchangeRates } = await import("../../lib/exchangeRates/fake.js");
   // `mode` is only printed: it says that no PayPal is involved.
   setPaymentAdapter({ ...createFakePayPal({ webhooks: false }), mode: "stand-in for e2e tests (no keys, no network)" });
+  setExchangeRates(createFakeExchangeRates());
 }
 startServer();
 

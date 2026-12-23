@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router";
 import { useBookings, useVillas } from "../context/contexts";
 import { PHOTO_WIDTH, fallbackHueOf, formatUsd, getCoverFromPhotos } from "../utils/villaHelpers";
+import ApproxPrice from "../components/ApproxPrice";
 import { bookingCalendarPath, villaPath } from "../utils/paths";
 import { isDateString, todayInVillaTz } from "../../lib/dates.js";
 import {
@@ -692,6 +693,9 @@ export default function Home() {
                         {" "}
                         / night
                       </span>
+                      {villaProperties[villaId] && (
+                        <ApproxPrice usd={villaProperties[villaId].pricePerNight} style={{ display: "block" }} />
+                      )}
                     </div>
                     <div className="flex gap-2">
                       <button
