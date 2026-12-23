@@ -5,6 +5,7 @@ import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { startTestEnv, daysFromNow } from "./helpers/testEnv.js";
 import { todayInVillaTz, addDays, addMonths } from "../lib/dates.js";
+import { CAPTURE_ANSWER_WAIT_MINUTES } from "../lib/payments/timing.js";
 
 let env;
 let guest;
@@ -474,6 +475,51 @@ test("a guest's own hold whose PayPal payment is being processed stays taken, ev
   );
   const res = await env.api(`/api/properties/${villaId}/calendar?from=${from}&to=${to}`, { token: me.token });
   assert.deepEqual(res.json.days.map((d) => d.available), [false, false]);
+});
+
+test("a guest's own hold whose capture call just got no answer stays taken for them while PayPal may finish it (#154)", async () => {
+  const villaId = await env.seedVilla();
+  const me = await env.createUser();
+  const other = await env.createUser();
+  const from = daysFromNow(195);
+  const to = daysFromNow(197);
+  const held = await book(me.token, villaId, from, to);
+  assert.equal(held.status, 201);
+  const id = held.json.booking.id;
+  await env.pool.query(
+    `INSERT INTO payments (booking_id, provider, provider_reference, amount, amount_minor, currency, status, metadata)
+     VALUES ($1, 'paypal', $2, 100, 10000, 'USD', 'pending', jsonb_build_object('capture_unanswered_at', clock_timestamp()))`,
+    [id, `ORDER-154-${id}`],
+  );
+  const nights = async (token) =>
+    (await env.api(`/api/properties/${villaId}/calendar?from=${from}&to=${to}`, { token })).json.days.map((d) => d.available);
+  const availability = async (token) =>
+    (await env.api(`/api/properties/${villaId}/availability?checkInDate=${daysFromNow(196)}&checkOutDate=${daysFromNow(198)}`, { token }))
+      .json.available;
+  assert.deepEqual(await nights(me.token), [false, false]);
+  assert.equal(await availability(me.token), false);
+  assert.deepEqual(await nights(other.token), [false, false]);
+  assert.deepEqual(await nights(undefined), [false, false]);
+  // A new stay over them is refused for that payment, as the calendar shows (#152).
+  const overlapping = await book(me.token, villaId, daysFromNow(196), daysFromNow(198));
+  assert.equal(overlapping.status, 409, overlapping.text);
+  assert.equal(overlapping.json.code, "OTHER_PAYMENT_IN_PROGRESS");
+
+  // A definite no from PayPal (the payment failed) ends the wait at once.
+  await env.pool.query("UPDATE payments SET status = 'failed' WHERE booking_id = $1", [id]);
+  assert.deepEqual(await nights(me.token), [true, true]);
+  await env.pool.query("UPDATE payments SET status = 'pending' WHERE booking_id = $1", [id]);
+  assert.deepEqual(await nights(me.token), [false, false]);
+
+  // Once PayPal has had its time to answer, the hold is open to them again,
+  // like any hold of theirs, and still taken for everyone else.
+  await env.pool.query(
+    "UPDATE payments SET metadata = jsonb_build_object('capture_unanswered_at', NOW() - make_interval(mins => $2 + 1)) WHERE booking_id = $1",
+    [id, CAPTURE_ANSWER_WAIT_MINUTES],
+  );
+  assert.deepEqual(await nights(me.token), [true, true]);
+  assert.equal(await availability(me.token), true);
+  assert.deepEqual(await nights(other.token), [false, false]);
 });
 
 test("a booking request and a host block for the same night at once: exactly one succeeds", async () => {
