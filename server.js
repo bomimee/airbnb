@@ -23,6 +23,7 @@ import { startCalendarSyncSchedule } from "./lib/channelSync.js";
 import { startJobSchedule } from "./lib/jobs.js";
 import { makeShutdown } from "./lib/shutdown.js";
 import { allFinished } from "./services/inFlight.js";
+import { beginStopping } from "./services/stopping.js";
 import paymentWebhookRoutes from "./routes/paymentWebhook.js";
 import authRoutes from "./routes/auth.js";
 import villaRoutes from "./routes/villas.js";
@@ -222,6 +223,7 @@ export const runServer = async (port = PORT) => {
   const server = await startServer(port);
   const shutdown = makeShutdown({
     server,
+    beginStopping,
     stopSchedules: () => stopSchedules(),
     afterRequests: allFinished,
     closePool,

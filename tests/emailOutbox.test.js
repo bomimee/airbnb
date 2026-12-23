@@ -632,3 +632,44 @@ test("email delivery told to stop sends no more, and hands back the emails it to
     before.map(() => "sent"),
   );
 });
+
+test("emails sent after an answer stop between emails once the server is stopping, and hand back the rest (#156)", async () => {
+  server.setMailer(downMailer());
+  const booking = await paidStay(24);
+  await makeDue(booking.id);
+  const before = await outboxOf(booking.id);
+  assert.ok(before.length >= 2, `${before.length} emails`);
+
+  const stopping = await import("../services/stopping.js");
+  const { deliverEmailsSoon } = await import("../services/afterAnswering.js");
+  server.setMailer({
+    provider: "fake",
+    send: async (mail) => {
+      stopping.beginStopping();
+      return mailer.send(mail);
+    },
+  });
+  try {
+    deliverEmailsSoon();
+    await server.mailSettled();
+    const after = await outboxOf(booking.id);
+    assert.equal(after.filter((row) => row.status === "sent").length, 1, "no email after the stop signal");
+    const handedBack = after.filter((row) => row.status === "pending");
+    assert.equal(handedBack.length, before.length - 1);
+    for (const row of handedBack) {
+      assert.equal(row.attempts, before.find((was) => was.id === row.id).attempts, "a try that never happened is not counted");
+    }
+    // While stopping, a call starts no delivery at all.
+    deliverEmailsSoon();
+    await server.mailSettled();
+    assert.equal((await outboxOf(booking.id)).filter((row) => row.status === "sent").length, 1);
+  } finally {
+    stopping.resetStoppingForTests();
+    server.setMailer(mailer);
+  }
+  await deliver();
+  assert.deepEqual(
+    (await outboxOf(booking.id)).map((row) => row.status),
+    before.map(() => "sent"),
+  );
+});

@@ -492,3 +492,32 @@ test("a photo removal waiting on Cloudinary is cut off once the server is stoppi
   assert.deepEqual(await deletions.runPhotoDeletions({ photoStorage: storage }), { removed: 1, failed: 0 });
   assert.deepEqual(await queued(key), []);
 });
+
+test("a photo removal sent after the answer is cut off once the server is stopping, and is no failed try (#156)", async () => {
+  const added = (await addPhoto({ upload: await uploaded() })).json;
+  let calls = 0;
+  const silent = createCloudinaryStorage(cloud.settings, {
+    fetch: (url, { signal }) => {
+      calls += 1;
+      return new Promise((resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    },
+    now: cloud.now,
+  });
+  const stopping = await import("../services/stopping.js");
+  server.setPhotoStorage(silent);
+  try {
+    assert.equal((await asHost(`/api/properties/${villaId}/photos/${added.id}`, { method: "DELETE" })).status, 200);
+    while (calls === 0) await new Promise((resolve) => setTimeout(resolve, 10));
+    const started = Date.now();
+    stopping.beginStopping();
+    await server.mailSettled();
+    assert.ok(Date.now() - started < 5000, "not held for the call's own time limit");
+    assert.deepEqual(await queued(added.storage_key), [{ attempts: 0, last_error: null }], "not counted as a failed try");
+  } finally {
+    stopping.resetStoppingForTests();
+    server.setPhotoStorage(storage);
+  }
+  await sinceLastTry(added.storage_key, 120);
+  assert.deepEqual(await deletions.runPhotoDeletions({ photoStorage: storage }), { removed: 1, failed: 0 });
+  assert.ok(cloud.destroyed.includes(added.storage_key));
+});
