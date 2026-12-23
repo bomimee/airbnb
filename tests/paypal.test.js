@@ -1198,6 +1198,32 @@ test("no other PayPal order of a booking starts or is captured while a capture c
   assert.equal(blocked.json.orderId, retriedOrder);
 });
 
+test("after the hold ends, another tab's order is not told 'not charged' while a capture call of the booking may still be finishing (#165)", async () => {
+  // Two tabs, each with an order; a capture call of the first gets no answer,
+  // then the hold ends.
+  const booking = await hold();
+  const firstOrder = (await order(booking)).json.orderId;
+  const secondOrder = (await order(booking)).json.orderId;
+  paypal.nextCapture({ error: { kind: "unknown" } });
+  assert.equal((await capture(booking, firstOrder)).status, 502);
+  await expireHold(booking.id);
+
+  // The other tab's order: the page is sent to check the first, as when paying again.
+  const other = await capture(booking, secondOrder);
+  assert.equal(other.status, 409, other.text);
+  assert.equal(other.json.code, "PAYMENT_BEING_CHECKED");
+  assert.equal(other.json.orderId, firstOrder);
+  assert.doesNotMatch(other.json.error, /not been charged/);
+  // Checking the first: it may still land, and is refunded in full if it does.
+  const checked = await capture(booking, firstOrder);
+  assert.equal(checked.json.code, "CAPTURE_UNCONFIRMED", checked.text);
+
+  // Once PayPal has had its time to answer, the other order's hold has ended.
+  await pastAnswerWait(booking.id);
+  const ended = await capture(booking, secondOrder);
+  assert.equal(ended.json.code, "HOLD_EXPIRED", ended.text);
+});
+
 test("checks sent all at once about a capture PayPal is processing share one PayPal lookup (#150)", async () => {
   const booking = await hold();
   const orderId = (await order(booking)).json.orderId;
