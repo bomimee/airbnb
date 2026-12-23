@@ -76,6 +76,14 @@ const reply = (route, status, body) =>
   });
 // The server's answer when PayPal did not answer (the capture is not sent).
 const NO_ANSWER = { error: "We could not get an answer from PayPal.", code: "PAYMENT_PROVIDER_ERROR" };
+// The server's answer while PayPal is still processing a capture, with the
+// hold as the server shows it.
+const STILL_PROCESSING = "PayPal is still processing this payment. Your booking is confirmed as soon as it completes.";
+const answerProcessing = async (page, route) => {
+  const bookingUrl = route.request().url().replace(/\/paypal-capture$/, "");
+  const held = await page.request.get(bookingUrl, { headers: { authorization: route.request().headers().authorization } });
+  return reply(route, 202, { message: STILL_PROCESSING, booking: (await held.json()).booking });
+};
 
 // The "Total (USD)" line of the booking calendar's and the checkout's summary.
 const summaryTotal = async (page) => {
@@ -523,7 +531,6 @@ test("while PayPal finishes a payment, the page asks again only after each answe
   const checkIn = addDays(todayInVillaTz(), 110);
   const checkOut = addDays(checkIn, 2);
   const payButton = page.getByRole("button", { name: "Pay with the PayPal stand-in" });
-  const stillProcessing = "PayPal is still processing this payment. Your booking is confirmed as soon as it completes.";
 
   await test.step("hold a stay and give who is coming", () => holdWithDetails(page, checkIn, checkOut, "E2E Patient Guest"));
 
@@ -531,13 +538,7 @@ test("while PayPal finishes a payment, the page asks again only after each answe
     let calls = 0;
     let inFlight = 0;
     let most = 0;
-    // The server's answer while PayPal is still processing, with the hold as
-    // the server shows it.
-    const processing = async (route) => {
-      const bookingUrl = route.request().url().replace(/\/paypal-capture$/, "");
-      const held = await page.request.get(bookingUrl, { headers: { authorization: route.request().headers().authorization } });
-      return reply(route, 202, { message: stillProcessing, booking: (await held.json()).booking });
-    };
+    const processing = (route) => answerProcessing(page, route);
     await answerCapture(page, async (route) => {
       calls += 1;
       // The capture itself.
@@ -557,7 +558,7 @@ test("while PayPal finishes a payment, the page asks again only after each answe
       }
     });
     await payButton.click();
-    await expect(page.getByText(stillProcessing)).toBeVisible();
+    await expect(page.getByText(STILL_PROCESSING)).toBeVisible();
     await expect(page.getByRole("heading", { name: "Booking confirmed" })).toBeVisible({ timeout: 30_000 });
     expect(calls).toBeGreaterThanOrEqual(3);
     expect(most).toBe(1);
@@ -641,5 +642,63 @@ test("a stay another channel took meanwhile is not sent to PayPal (#147)", async
     await expect(payButton).toBeHidden();
     await expect(page.getByText(/PayPal ran into a problem/)).toHaveCount(0);
     expect(captures).toBe(0);
+  });
+});
+
+// A check whose answer never comes is given up, and the guest is asked to
+// check the payment (#149). The page waits a minute; here, 3 seconds, until
+// the test turns that off for the server's own answers.
+test("a check that never gets its answer is given up, and checking is offered (#149)", async ({ page }) => {
+  await page.addInitScript(() => {
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    window.shortAnswerWait = true;
+    AbortSignal.timeout = (ms) => realTimeout(window.shortAnswerWait ? Math.min(ms, 3000) : ms);
+  });
+  const checkIn = addDays(todayInVillaTz(), 140);
+  const checkOut = addDays(checkIn, 2);
+  const payButton = page.getByRole("button", { name: "Pay with the PayPal stand-in" });
+
+  // Capture calls the test answers; the ones after the first wait for release().
+  let calls = 0;
+  let release;
+  const released = new Promise((resolve) => {
+    release = resolve;
+  });
+
+  await test.step("hold a stay and give who is coming", () => holdWithDetails(page, checkIn, checkOut, "E2E Waiting Guest"));
+
+  await test.step("PayPal is processing, and the next check never gets an answer: the page stops waiting", async () => {
+    await answerCapture(page, async (route) => {
+      calls += 1;
+      if (calls === 1) return answerProcessing(page, route);
+      // The connection is lost without a reset: no answer, no error.
+      await released;
+      return route.abort().catch(() => {});
+    });
+    await payButton.click();
+    await expect(page.getByText(STILL_PROCESSING)).toBeVisible();
+    await expect(page.getByText("The server took too long to answer. Please do not pay again: check the payment instead.")).toBeVisible({
+      timeout: 20_000,
+    });
+    await expect(payButton).toBeHidden();
+    expect(calls).toBe(2);
+  });
+
+  await test.step("after a reload the payment is still to be checked, not paid again", async () => {
+    await page.reload();
+    await expect(page.getByText("We have not had an answer about your last payment for this booking yet.")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Check the payment" })).toBeVisible();
+    await expect(payButton).toBeHidden();
+    expect(calls).toBe(2);
+    release();
+    await page.unroute(CAPTURE);
+  });
+
+  await test.step("checking again reaches the server, which confirms the booking", async () => {
+    await page.evaluate(() => {
+      window.shortAnswerWait = false;
+    });
+    await page.getByRole("button", { name: "Check the payment" }).click();
+    await expect(page.getByRole("heading", { name: "Booking confirmed" })).toBeVisible();
   });
 });

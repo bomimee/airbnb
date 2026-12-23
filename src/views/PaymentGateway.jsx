@@ -28,6 +28,16 @@ import { formValuesOf, saveGuestDetails } from "../utils/guestDetailsForm";
 
 const SDK_SCRIPT_ID = "paypal-js-sdk";
 
+// How long a capture, or a check of one, waits for the server's answer (#149).
+// Without a limit, a connection lost without a reset would keep the page
+// waiting for good. The server's longest usual answer is under a minute (a few
+// PayPal calls of at most 10 seconds each, a fresh access token, lock waits of
+// up to 8); one that takes longer is no worse off for being given up: giving
+// up is no answer (status 0), so the guest is asked to check the payment,
+// never to pay again, and the check finds what the server did.
+const ANSWER_WAIT_MS = 60_000;
+const answerWait = () => (typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(ANSWER_WAIT_MS) : undefined);
+
 // A hold's stored cancellation terms (P4-2), as compared when the stay is
 // held again: the first night's charge counts only under a policy that keeps it.
 const termsKey = (terms) =>
@@ -382,6 +392,7 @@ export default function PaymentGateway() {
       apiRequest(`/api/bookings/${bookingRef.current.id}/paypal-capture`, {
         method: "POST",
         body: { orderId },
+        signal: answerWait(),
       }),
     [apiRequest],
   );
@@ -569,7 +580,7 @@ export default function PaymentGateway() {
         }
         return;
       }
-      const res = await apiRequest(`/api/bookings/${bookingId}`);
+      const res = await apiRequest(`/api/bookings/${bookingId}`, { signal: answerWait() });
       if (stopped) return;
       if (res.ok && res.data.booking.booking_status === "confirmed") {
         setBooking(res.data.booking);
