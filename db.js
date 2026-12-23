@@ -2079,6 +2079,25 @@ export const unansweredCaptureOf = async (bookingId, minutes, { exceptPaymentId 
   return row ? { paymentId: row.id, orderId: row.order_id } : null;
 };
 
+// Other payments of the booking (than `exceptPaymentId`) that took money
+// refunded in full for confirming nothing (an unconfirmed_payment refund,
+// #167): { state, payments }, state "refunding" while any is not refunded yet
+// (its refund pending, or failed and owed), "refunded" once all are (the
+// refund succeeded, or the payment was refunded otherwise, as in PayPal's
+// dashboard); or null when there are none.
+export const unconfirmedRefundOf = async (bookingId, exceptPaymentId, db = pool) => {
+  const result = await db.query(
+    `SELECT COUNT(DISTINCT p.id)::int AS payments,
+            BOOL_OR(r.status <> 'succeeded' AND p.status <> 'refunded') AS unfinished
+       FROM refunds r
+       JOIN payments p ON p.id = r.payment_id
+      WHERE p.booking_id = $1 AND p.id <> $2 AND r.kind = 'unconfirmed_payment'`,
+    [bookingId, exceptPaymentId],
+  );
+  const { payments, unfinished } = result.rows[0];
+  return payments === 0 ? null : { state: unfinished ? "refunding" : "refunded", payments };
+};
+
 // Whether another payment of the booking has a capture PayPal is still processing.
 export const hasCaptureInProgress = async (bookingId, exceptPaymentId = null, db = pool) => {
   const result = await db.query(

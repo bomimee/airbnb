@@ -152,6 +152,20 @@ const CAPTURE_UNCONFIRMED_LIVE = [
   },
 ];
 
+// "Not charged" for an order that was never captured, while another order of
+// the booking is refunded in full (#167): both are said.
+const OTHER_REFUND_NOTES = {
+  refunding: (several) =>
+    several ? "Earlier payments for this booking are being refunded in full." : "An earlier payment for this booking is being refunded in full.",
+  refunded: (several) =>
+    several ? "Earlier payments for this booking were refunded in full." : "An earlier payment for this booking was refunded in full.",
+};
+const withOtherRefund = (body, otherRefund) => {
+  const note = otherRefund && OTHER_REFUND_NOTES[otherRefund.state]?.(otherRefund.payments > 1);
+  if (!note || !body.error) return body;
+  return { ...body, error: `${body.error.replace("You have not been charged.", "You have not been charged for this payment.")} ${note}` };
+};
+
 router.post("/api/bookings/:id/paypal-capture", authenticate, finishBeforeExit(async (req, res) => {
   if (!providers.paymentAdapter) return res.status(503).json(PAYMENTS_OFF);
   const input = validInput(res, paypalCaptureSchema, req.body);
@@ -163,7 +177,8 @@ router.post("/api/bookings/:id/paypal-capture", authenticate, finishBeforeExit(a
       guestId: booking.guest_id,
       signal: stopping(),
     });
-    const [status, body] = result.outcome === "capture_unconfirmed" && result.confirmable ? CAPTURE_UNCONFIRMED_LIVE : CAPTURE_ANSWERS[result.outcome];
+    const [status, answer] = result.outcome === "capture_unconfirmed" && result.confirmable ? CAPTURE_UNCONFIRMED_LIVE : CAPTURE_ANSWERS[result.outcome];
+    const body = withOtherRefund(answer, result.otherRefund);
     const current = bookingForGuest(await getBookingForPayment(booking.id));
     const orderToCheck = result.unansweredOrderId ? { orderId: result.unansweredOrderId } : {};
     res.status(status).json({ outcome: result.outcome, booking: current, ...body, ...orderToCheck });

@@ -1289,6 +1289,67 @@ test("after the hold ends, another tab's order is not told 'not charged' while a
   assert.equal(ended.json.code, "HOLD_EXPIRED", ended.text);
 });
 
+test("an order whose hold ended says, beside 'not charged', that an earlier payment of the booking is refunded in full (#167)", async () => {
+  // Two tabs: PayPal took the first order's money after the hold ended, so it
+  // is refunded in full; the other tab's order was never captured.
+  const booking = await hold();
+  const firstOrder = (await order(booking)).json.orderId;
+  const secondOrder = (await order(booking)).json.orderId;
+  paypal.captureBehindTheScenes(firstOrder);
+  await expireHold(booking.id);
+  assert.equal((await webhook(paypal.captureEvent(firstOrder))).json.outcome, "booking_not_live");
+  // As while PayPal has not finished the refund.
+  await env.pool.query("UPDATE refunds SET status = 'pending' WHERE booking_id = $1", [booking.id]);
+  await env.pool.query("UPDATE payments SET status = 'succeeded' WHERE booking_id = $1 AND provider_capture_id IS NOT NULL", [booking.id]);
+
+  const refunding = await capture(booking, secondOrder);
+  assert.equal(refunding.status, 409, refunding.text);
+  assert.equal(refunding.json.code, "HOLD_EXPIRED");
+  assert.match(refunding.json.error, /You have not been charged for this payment\. An earlier payment for this booking is being refunded in full\./);
+  // A refund that failed is still owed.
+  await env.pool.query("UPDATE refunds SET status = 'failed' WHERE booking_id = $1", [booking.id]);
+  assert.match((await capture(booking, secondOrder)).json.error, /An earlier payment for this booking is being refunded in full\./);
+  // Refunded otherwise (the host, in PayPal's dashboard), or by PayPal.
+  await env.pool.query("UPDATE payments SET status = 'refunded' WHERE booking_id = $1 AND provider_capture_id IS NOT NULL", [booking.id]);
+  assert.match((await capture(booking, secondOrder)).json.error, /An earlier payment for this booking was refunded in full\./);
+  await env.pool.query("UPDATE refunds SET status = 'succeeded' WHERE booking_id = $1", [booking.id]);
+  const refunded = await capture(booking, secondOrder);
+  assert.equal(refunded.json.code, "HOLD_EXPIRED", refunded.text);
+  assert.match(refunded.json.error, /An earlier payment for this booking was refunded in full\./);
+  // Two such payments.
+  const third = await env.pool.query(
+    `INSERT INTO payments (booking_id, provider, provider_reference, provider_capture_id, amount, amount_minor, currency, status, metadata)
+     VALUES ($1, 'paypal', $2, $3, 274, 27400, 'USD', 'refunded', '{}'::jsonb) RETURNING id`,
+    [booking.id, `ORDER-167-${booking.id}`, `CAPTURE-167-${booking.id}`],
+  );
+  await env.pool.query(
+    `INSERT INTO refunds (booking_id, payment_id, provider, kind, amount_minor, currency, status)
+     VALUES ($1, $2, 'paypal', 'unconfirmed_payment', 27400, 'USD', 'pending')`,
+    [booking.id, third.rows[0].id],
+  );
+  assert.match((await capture(booking, secondOrder)).json.error, /Earlier payments for this booking were refunded in full\./);
+
+  // A booking with no such payment: as before. A refund of a cancelled stay
+  // (part of it, by the policy) is not one.
+  const plain = await hold();
+  const plainOrder = (await order(plain)).json.orderId;
+  await expireHold(plain.id);
+  const ended = await capture(plain, plainOrder);
+  assert.equal(ended.json.code, "HOLD_EXPIRED");
+  assert.equal(ended.json.error, "Your hold on these dates ended before the payment went through. You have not been charged.");
+  const paid = await env.pool.query(
+    `INSERT INTO payments (booking_id, provider, provider_reference, provider_capture_id, amount, amount_minor, currency, status, metadata)
+     VALUES ($1, 'paypal', $2, $3, 274, 27400, 'USD', 'succeeded', '{}'::jsonb) RETURNING id`,
+    [plain.id, `ORDER-167C-${plain.id}`, `CAPTURE-167C-${plain.id}`],
+  );
+  await env.pool.query(
+    `INSERT INTO refunds (booking_id, payment_id, provider, kind, amount_minor, currency, status)
+     VALUES ($1, $2, 'paypal', 'cancellation', 13700, 'USD', 'succeeded')`,
+    [plain.id, paid.rows[0].id],
+  );
+  assert.equal((await capture(plain, plainOrder)).json.error, ended.json.error);
+});
+
 test("checks sent all at once about a capture PayPal is processing share one PayPal lookup (#150)", async () => {
   const booking = await hold();
   const orderId = (await order(booking)).json.orderId;
