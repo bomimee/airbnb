@@ -2547,6 +2547,20 @@ export const pendingCapturesOlderThan = async (minutes) => {
   );
   return result.rows;
 };
+// Payments whose capture call got no answer (#140) and that have no capture
+// recorded, last changed `minutes` ago or more and no more than `withinHours`
+// after that call: the recheck job asks PayPal about them (#144).
+export const unansweredCapturesOlderThan = async (minutes, withinHours) => {
+  const result = await pool.query(
+    `SELECT id, booking_id, provider_reference AS order_id FROM payments
+      WHERE provider = 'paypal' AND provider_capture_id IS NULL AND status = 'pending'
+        AND (metadata->>'capture_unanswered_at')::timestamptz > NOW() - make_interval(hours => $2)
+        AND updated_at <= NOW() - make_interval(mins => $1)
+      ORDER BY id`,
+    [minutes, withinHours],
+  );
+  return result.rows;
+};
 export const pendingRefundIdsOlderThan = async (minutes) => {
   const result = await pool.query(
     `SELECT id FROM refunds

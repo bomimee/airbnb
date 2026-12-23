@@ -234,6 +234,131 @@ test("PayPal recheck: a capture recorded for the host to check is not asked abou
   assert.equal(callsOf("getOrderCapture").length, 0);
 });
 
+// A capture call PayPal did not answer (#144): `took` says whether PayPal
+// captured the order all the same. The capture route answers 502.
+const unansweredCapture = async (took) => {
+  const id = await hold(guest, 20);
+  const orderId = await order(guest, id);
+  paypal.nextCapture({ error: { kind: "unknown" }, afterEffect: took });
+  assert.equal((await capture(guest, id, orderId)).status, 502);
+  const payment = await paymentOf(id);
+  assert.ok(payment.metadata.capture_unanswered_at, "the unanswered call is kept");
+  assert.equal(payment.provider_capture_id, null);
+  return { id, orderId, payment };
+};
+
+test("PayPal recheck: a capture call PayPal took without answering confirms the live hold; PayPal is only asked (#144)", async () => {
+  const { id, payment } = await unansweredCapture(true);
+  // Left alone at first: the guest's own check or the webhook may still come.
+  assert.deepEqual(await jobs.runPayPalRecheck({ adapter: paypal }), { captures: 0, refunds: 0 });
+  assert.equal(callsOf("getOrderCapture").length, 0);
+
+  await age("payments", payment.id, 11);
+  await Promise.all([jobs.runPayPalRecheck({ adapter: paypal }), jobs.runPayPalRecheck({ adapter: paypal })]);
+  const booking = await bookingRow(id);
+  assert.deepEqual([booking.booking_status, booking.payment_status], ["confirmed", "paid"]);
+  const settled = await paymentOf(id);
+  assert.equal(settled.status, "succeeded");
+  assert.ok(settled.provider_capture_id);
+  assert.deepEqual((await eventsOf(id)).at(-1), ["pending", "confirmed", "paypal", "payment_captured"]);
+  assert.equal(callsOf("captureOrder").length, 1, "never captured by the job");
+  assert.equal((await refundsOf(id)).length, 0);
+  assert.deepEqual(await jobs.runPayPalRecheck({ adapter: paypal }), { captures: 0, refunds: 0 });
+});
+
+test("PayPal recheck: a capture call PayPal took without answering, found after the hold ran out, is refunded in full once (#144)", async () => {
+  const { id, payment } = await unansweredCapture(true);
+  await lapse(id);
+  await jobs.runHoldExpiry();
+  assert.equal((await bookingRow(id)).booking_status, "cancelled");
+
+  await age("payments", payment.id, 20);
+  await Promise.all([jobs.runPayPalRecheck({ adapter: paypal }), jobs.runPayPalRecheck({ adapter: paypal })]);
+  const booking = await bookingRow(id);
+  assert.deepEqual([booking.booking_status, booking.payment_status], ["cancelled", "refunded"]);
+  const refunds = await refundsOf(id);
+  assert.deepEqual(
+    refunds.map((refund) => [refund.kind, refund.status, Number(refund.amount_minor)]),
+    [["unconfirmed_payment", "succeeded", 27400]],
+  );
+  assert.equal(refundedAtPayPal((await paymentOf(id)).provider_capture_id), 27400, "refunded once");
+  assert.ok(!(await eventsOf(id)).some(([, to]) => to === "confirmed"));
+  assert.equal(callsOf("captureOrder").length, 1, "never captured by the job");
+  assert.deepEqual(await jobs.runPayPalRecheck({ adapter: paypal }), { captures: 0, refunds: 0 });
+});
+
+test("PayPal recheck: a capture call PayPal took without answering, found once the hold ran out but before it was cancelled, is refunded (#144)", async () => {
+  const { id, payment } = await unansweredCapture(true);
+  await lapse(id);
+  await age("payments", payment.id, 20);
+  await jobs.runPayPalRecheck({ adapter: paypal });
+  const booking = await bookingRow(id);
+  assert.notEqual(booking.booking_status, "confirmed");
+  const refunds = await refundsOf(id);
+  assert.deepEqual(
+    refunds.map((refund) => [refund.kind, refund.status, Number(refund.amount_minor)]),
+    [["unconfirmed_payment", "succeeded", 27400]],
+  );
+  assert.ok(!(await eventsOf(id)).some(([, to]) => to === "confirmed"));
+});
+
+test("PayPal recheck: a capture call PayPal took without answering, after another payment confirmed the booking, is the one refunded (#144)", async () => {
+  const { id, orderId, payment } = await unansweredCapture(true);
+  // The guest paid again with a new order, which confirmed the booking.
+  const second = await order(guest, id);
+  assert.notEqual(second, orderId);
+  const paid = await capture(guest, id, second);
+  assert.equal(paid.json.outcome, "confirmed", paid.text);
+
+  await age("payments", payment.id, 11);
+  await jobs.runPayPalRecheck({ adapter: paypal });
+  const booking = await bookingRow(id);
+  assert.deepEqual([booking.booking_status, booking.payment_status], ["confirmed", "paid"]);
+  const payments = await row("SELECT * FROM payments WHERE booking_id = $1 ORDER BY id", [id]);
+  assert.deepEqual(payments.map((p) => p.status), ["refunded", "succeeded"], "the late capture is refunded in full");
+  const [refund, ...others] = await refundsOf(id);
+  assert.deepEqual(others, []);
+  assert.deepEqual(
+    [refund.kind, refund.status, Number(refund.payment_id), Number(refund.amount_minor)],
+    ["unconfirmed_payment", "succeeded", Number(payment.id), 27400],
+  );
+  assert.equal(refundedAtPayPal(payments[0].provider_capture_id), 27400, "the late capture goes back");
+  assert.equal(refundedAtPayPal(payments[1].provider_capture_id), 0, "the payment that confirmed the booking stays");
+});
+
+test("PayPal recheck: a capture call PayPal did not take is asked about for a day, changing nothing (#144)", async () => {
+  const { id, payment } = await unansweredCapture(false);
+  await age("payments", payment.id, 11);
+  assert.deepEqual(await jobs.runPayPalRecheck({ adapter: paypal }), { captures: 1, refunds: 0 });
+  assert.equal(callsOf("getOrderCapture").length, 1);
+  assert.equal(callsOf("captureOrder").length, 1, "never captured by the job");
+  const booking = await bookingRow(id);
+  assert.deepEqual([booking.booking_status, booking.payment_status], ["pending", "pending"]);
+  const after = await paymentOf(id);
+  assert.deepEqual([after.status, after.provider_capture_id], ["pending", null]);
+  assert.equal((await refundsOf(id)).length, 0);
+
+  // PayPal cannot be asked: the job notes it and goes on.
+  paypal.nextGetOrderCapture({ error: { kind: "unknown" } });
+  const errors = console.error;
+  console.error = () => {};
+  try {
+    assert.deepEqual(await jobs.runPayPalRecheck({ adapter: paypal }), { captures: 0, refunds: 0 });
+  } finally {
+    console.error = errors;
+  }
+
+  // A day after the call, it is no longer asked about.
+  await env.pool.query(
+    `UPDATE payments SET metadata = metadata || jsonb_build_object('capture_unanswered_at', NOW() - make_interval(hours => $2))
+      WHERE id = $1`,
+    [payment.id, jobs.UNANSWERED_CAPTURE_RECHECK_HOURS],
+  );
+  await age("payments", payment.id, 11);
+  assert.deepEqual(await jobs.runPayPalRecheck({ adapter: paypal }), { captures: 0, refunds: 0 });
+  assert.equal(callsOf("getOrderCapture").length, 2);
+});
+
 test("PayPal recheck: when PayPal cannot be asked, the refund stays pending and the job goes on to the next", async () => {
   const first = await paidStay(20);
   paypal.nextRefund({ status: "PENDING" });
