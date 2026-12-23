@@ -1835,13 +1835,37 @@ export const lockBookingRow = async (client, bookingId) => {
 // a definite no (a declined card), so the buyer's next choice is not answered
 // with the stored refusal. A capture that got no answer keeps its id.
 export const noteCaptureRefused = async (client, paymentId) => {
+  // A definite no also answers an earlier capture call that got none (#140).
   await client.query(
     `UPDATE payments
-        SET metadata = metadata || jsonb_build_object('capture_attempt', COALESCE((metadata->>'capture_attempt')::int, 0) + 1),
+        SET metadata = (metadata - 'capture_unanswered_at')
+                       || jsonb_build_object('capture_attempt', COALESCE((metadata->>'capture_attempt')::int, 0) + 1),
             updated_at = NOW()
       WHERE id = $1`,
     [paymentId],
   );
+};
+
+// A capture call of the payment that got no answer: PayPal may still finish
+// it (PLAN #140). Kept in its metadata, by the database clock.
+export const noteCaptureUnanswered = async (client, paymentId) => {
+  await client.query(
+    `UPDATE payments
+        SET metadata = metadata || jsonb_build_object('capture_unanswered_at', clock_timestamp()),
+            updated_at = NOW()
+      WHERE id = $1`,
+    [paymentId],
+  );
+};
+
+// Whether a capture call of the payment got no answer in the last `minutes`.
+export const captureUnansweredWithin = async (client, paymentId, minutes) => {
+  const result = await client.query(
+    `SELECT (metadata->>'capture_unanswered_at')::timestamptz > clock_timestamp() - make_interval(mins => $2) AS recent
+       FROM payments WHERE id = $1`,
+    [paymentId, minutes],
+  );
+  return result.rows[0]?.recent === true;
 };
 
 // A payment row for an order about to be created. `amount` (dollars) is kept

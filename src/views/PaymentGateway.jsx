@@ -511,7 +511,23 @@ export default function PaymentGateway() {
           return;
         }
         if (tries >= 24) {
-          setMessage("PayPal is still processing the payment. We will confirm the booking as soon as it completes; check My Bookings later.");
+          // What the booking is now says what the payment can still do: a
+          // hold that ended is never promised a confirmation (#140).
+          const current = checked.data.booking;
+          if (current?.booking_status === "confirmed") {
+            setBooking(current);
+            setPhase("confirmed");
+            refreshMyBookings();
+            return;
+          }
+          const holdOn = current?.booking_status === "pending" && current.hold_seconds_left > 0;
+          if (checked.data.code === "UNDER_REVIEW") setMessage(checked.data.message);
+          else
+            setMessage(
+              holdOn
+                ? "PayPal is still processing the payment. If it completes while your dates are held, your booking is confirmed; anything taken after that is refunded in full. Check My Bookings later."
+                : "PayPal has not finished with this payment yet. It can no longer confirm this booking: if PayPal took the money, it is refunded in full. Check My Bookings later.",
+            );
           setPhase("failed");
         }
         return;

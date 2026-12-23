@@ -93,7 +93,17 @@ const CAPTURE_ANSWERS = {
   capture_pending: [202, { message: "PayPal is still processing this payment. Your booking is confirmed as soon as it completes." }],
   refunding: [409, { error: "We could not confirm the booking with this payment, so it is being refunded in full.", code: "NOT_CONFIRMED" }],
   payment_not_found: [404, { error: "Payment not found" }],
-  already_paid: [409, { error: "This booking is already paid. This payment was not taken.", code: "ALREADY_PAID" }],
+  already_paid: [409, { error: "This booking is already paid. If PayPal took this payment as well, it is refunded in full.", code: "ALREADY_PAID" }],
+  // 202: the payment page keeps asking (#140). A live hold gets
+  // CAPTURE_UNCONFIRMED_LIVE instead (see below).
+  capture_unconfirmed: [
+    202,
+    {
+      message:
+        "We are still waiting for PayPal's answer about this payment. It can no longer confirm this booking, so if PayPal took the money, it is refunded in full.",
+      code: "CAPTURE_UNCONFIRMED",
+    },
+  ],
   hold_expired: [409, { error: "Your hold on these dates ended before the payment went through. You have not been charged.", code: "HOLD_EXPIRED" }],
   dates_taken: [409, { error: "These dates were just booked on another channel. You have not been charged.", code: "DATES_TAKEN" }],
   restart: [422, { error: "PayPal could not use that payment method. Please choose another one.", code: "PAYMENT_METHOD_DECLINED" }],
@@ -104,6 +114,17 @@ const CAPTURE_ANSWERS = {
   review: [202, { message: "We are checking this payment with PayPal. The host will contact you about this booking.", code: "UNDER_REVIEW" }],
 };
 
+// capture_unconfirmed while the hold is live: the payment, if it lands, still
+// confirms the booking (#140).
+const CAPTURE_UNCONFIRMED_LIVE = [
+  202,
+  {
+    message:
+      "We are still waiting for PayPal's answer about this payment. If PayPal took the money while your dates are held, your booking is confirmed; anything taken after that is refunded in full.",
+    code: "CAPTURE_UNCONFIRMED",
+  },
+];
+
 router.post("/api/bookings/:id/paypal-capture", authenticate, finishBeforeExit(async (req, res) => {
   if (!providers.paymentAdapter) return res.status(503).json(PAYMENTS_OFF);
   const input = validInput(res, paypalCaptureSchema, req.body);
@@ -112,7 +133,7 @@ router.post("/api/bookings/:id/paypal-capture", authenticate, finishBeforeExit(a
     const booking = await bookingFor(req, res, { hostToo: false });
     if (!booking) return;
     const result = await captureOrderForBooking(providers.paymentAdapter, booking.id, input.orderId);
-    const [status, body] = CAPTURE_ANSWERS[result.outcome];
+    const [status, body] = result.outcome === "capture_unconfirmed" && result.confirmable ? CAPTURE_UNCONFIRMED_LIVE : CAPTURE_ANSWERS[result.outcome];
     const current = bookingForGuest(await getBookingForPayment(booking.id));
     res.status(status).json({ outcome: result.outcome, booking: current, ...body });
     deliverEmailsSoon();
