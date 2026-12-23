@@ -1,0 +1,167 @@
+// A guest's whole way through the site (PLAN P6-5): search for dates, book a
+// villa, pay (PayPal's window stood in for), look the booking up, cancel it
+// for a full refund, and find the dates free again. playwright.config.js runs
+// it against `dev-local --e2e`: a fresh database with the seeded guest and
+// villas, payments taken by the in-memory PayPal stand-in.
+import { readFileSync } from "node:fs";
+import { expect, test } from "@playwright/test";
+import { addDays, todayInVillaTz } from "../lib/dates.js";
+
+// The guest scripts/harness/dev-local.mjs seeds.
+const GUEST = { name: "Local Guest", email: "guest@local.test", password: "localdev123" };
+const VILLA = "Sunrise Villa";
+const PAYPAL_SDK = readFileSync(new URL("./support/paypal-sdk-stand-in.js", import.meta.url), "utf8");
+
+// "$1,234.50" → 1234.5. The pages word amounts their own way ($410, $410.00),
+// so amounts are compared as numbers.
+const dollars = (text) => {
+  const match = /\$([\d,]+(?:\.\d+)?)/.exec(text);
+  if (!match) throw new Error(`no dollar amount in "${text}"`);
+  return Number(match[1].replace(/,/g, ""));
+};
+
+const villaCard = (page) => page.locator(".card").filter({ has: page.getByRole("heading", { name: VILLA, exact: true }) });
+
+const searchFor = async (page, checkIn, checkOut) => {
+  // As a person would, once the villas are on the page: a search sent before
+  // the villa list arrives is answered "Our villas sleep up to 0 guests"
+  // (PLAN #133).
+  await expect(villaCard(page)).toBeVisible();
+  const form = page.locator("form").filter({ has: page.getByRole("button", { name: "Check", exact: true }) });
+  await form.locator('input[type="date"]').nth(0).fill(checkIn);
+  await form.locator('input[type="date"]').nth(1).fill(checkOut);
+  await form.getByRole("button", { name: "Check", exact: true }).click();
+};
+
+// The "Total (USD)" line of the booking calendar's and the checkout's summary.
+const summaryTotal = async (page) => {
+  const row = page.locator(".justify-between").filter({ has: page.getByText("Total (USD)", { exact: true }) });
+  return dollars(await row.locator("span").last().innerText());
+};
+
+test.beforeEach(async ({ page }) => {
+  // Nothing leaves this computer: PayPal's script is the stand-in, and other
+  // sites (Google Fonts) are not reached.
+  await page.route(
+    (url) => !["localhost", "127.0.0.1"].includes(url.hostname),
+    (route) => {
+      const url = new URL(route.request().url());
+      return url.origin === "https://www.paypal.com" && url.pathname === "/sdk/js"
+        ? route.fulfill({ contentType: "text/javascript", body: PAYPAL_SDK })
+        : route.abort();
+    },
+  );
+});
+
+test("a guest finds a stay, pays, looks the booking up and cancels it for a full refund", async ({ page }) => {
+  // Far enough ahead for a full refund under the default policy (14 days).
+  const checkIn = addDays(todayInVillaTz(), 45);
+  const checkOut = addDays(checkIn, 2);
+  let total = null;
+  let bookingNumber = null;
+
+  await test.step("search the dates and choose the villa", async () => {
+    await page.goto("/");
+    await searchFor(page, checkIn, checkOut);
+    await expect(villaCard(page).getByText("Available for your dates")).toBeVisible();
+    await villaCard(page).getByRole("button", { name: "Book Now" }).click();
+    await expect(page).toHaveURL(/\/villas\/sunrise\/book\?/);
+  });
+
+  await test.step("sign in and hold the dates", async () => {
+    await expect(page.getByText("Total (USD)", { exact: true })).toBeVisible();
+    total = await summaryTotal(page);
+    expect(total).toBeGreaterThan(0);
+
+    await page.getByRole("button", { name: "Sign In to Book" }).click();
+    const signIn = page.locator("form").filter({ has: page.getByLabel("Password", { exact: true }) });
+    await signIn.getByLabel("Email", { exact: true }).fill(GUEST.email);
+    await signIn.getByLabel("Password", { exact: true }).fill(GUEST.password);
+    await signIn.getByRole("button", { name: "Sign In", exact: true }).click();
+    await expect(signIn).toBeHidden();
+
+    await page.getByRole("button", { name: "Proceed to Payment" }).click();
+    await expect(page).toHaveURL(/\/checkout\/\d+$/);
+    await expect(page.getByText(`${checkIn} to ${checkOut}`)).toBeVisible();
+    // The hold charges what the calendar quoted.
+    expect(await summaryTotal(page)).toBe(total);
+  });
+
+  await test.step("say who is coming and pay", async () => {
+    await page.getByLabel("Lead guest's full name").fill("E2E Test Guest");
+    await page.getByLabel("Phone / WhatsApp").fill("+62 812 3456 7890");
+    await page.getByLabel("Nationality").selectOption("ID");
+    await page.getByRole("button", { name: "Continue to payment" }).click();
+
+    await page.getByRole("button", { name: "Pay with the PayPal stand-in" }).click();
+    await expect(page.getByRole("heading", { name: "Booking confirmed" })).toBeVisible();
+    const receipt = page.locator("p").filter({ hasText: "Booking number" });
+    bookingNumber = await receipt.locator("strong").innerText();
+    expect(bookingNumber).toBeTruthy();
+    expect(dollars(await page.getByText(/Paid \$[\d,.]+ with PayPal/).innerText())).toBe(total);
+  });
+
+  await test.step("the booked nights are taken", async () => {
+    await page.goto("/");
+    await searchFor(page, checkIn, checkOut);
+    await expect(villaCard(page).getByText("Not available")).toBeVisible();
+    await expect(villaCard(page).getByRole("button", { name: "Dates Unavailable" })).toBeDisabled();
+  });
+
+  await test.step("look the booking up", async () => {
+    await page.getByRole("button", { name: GUEST.name }).click();
+    await page.getByRole("button", { name: "My Reservations" }).click();
+    await expect(page).toHaveURL(/\/account$/);
+    await page.getByRole("link", { name: bookingNumber }).click();
+
+    await expect(page).toHaveURL(new RegExp(`/bookings/${bookingNumber}$`));
+    await expect(page.getByText(`Booking ${bookingNumber}`, { exact: true })).toBeVisible();
+    await expect(page.getByText("Confirmed", { exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: VILLA, exact: true })).toBeVisible();
+    const nights = page.locator("div").filter({ has: page.getByText("Nights", { exact: true }) }).last();
+    await expect(nights.locator("strong")).toHaveText("2");
+    // What PayPal took, as the server recorded the capture.
+    const payment = page.locator("div").filter({ has: page.getByText("PayPal payment") }).last();
+    await expect(payment.getByText("Paid", { exact: true })).toBeVisible();
+    expect(dollars(await payment.innerText())).toBe(total);
+    const ifCancelled = page.getByText(/If you cancelled today: .* back/);
+    expect(dollars(await ifCancelled.innerText())).toBe(total);
+  });
+
+  await test.step("cancel it from My bookings for a full refund", async () => {
+    await page.getByRole("link", { name: "My bookings", exact: true }).click();
+    await expect(page).toHaveURL(/\/account$/);
+    const card = page
+      .locator("div")
+      .filter({ has: page.getByRole("link", { name: bookingNumber }) })
+      .filter({ has: page.getByRole("button", { name: "Cancel Reservation" }) })
+      .last();
+    await expect(card.getByText("Confirmed", { exact: true })).toBeVisible();
+    await card.getByRole("button", { name: "Cancel Reservation" }).click();
+
+    await expect(page.getByRole("heading", { name: "Cancel Reservation?" })).toBeVisible();
+    // "Cancelled 45 days before check-in: full refund. Refund: $453"
+    const refund = page.getByText(/Refund: \$/);
+    expect(dollars(await refund.innerText())).toBe(total);
+    await page.getByRole("button", { name: "Yes, Cancel Booking" }).click();
+
+    const done = page.getByText(/Your reservation has been cancelled\./);
+    await expect(done).toContainText("has been sent to the account you paid with");
+    expect(dollars(await done.innerText())).toBe(total);
+  });
+
+  await test.step("the booking shows the refund as sent", async () => {
+    await page.getByRole("link", { name: bookingNumber }).click();
+    await expect(page.getByText("Cancelled", { exact: true })).toBeVisible();
+    const refundRow = page.locator("div").filter({ has: page.getByText("Refund for the cancellation") }).last();
+    await expect(refundRow.getByText("Sent", { exact: true })).toBeVisible();
+    expect(dollars(await refundRow.innerText())).toBe(total);
+    await expect(page.getByText("Paid, then refunded", { exact: true })).toBeVisible();
+  });
+
+  await test.step("the dates are free again", async () => {
+    await page.goto("/");
+    await searchFor(page, checkIn, checkOut);
+    await expect(villaCard(page).getByText("Available for your dates")).toBeVisible();
+  });
+});

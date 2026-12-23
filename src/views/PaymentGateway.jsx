@@ -757,6 +757,24 @@ export default function PaymentGateway() {
               }}
             />
           )}
+          {showButtons && (
+            <p style={{ ...noteStyle, fontSize: "13px", marginTop: "12px" }}>
+              By paying, you agree to our{" "}
+              <Link to="/terms" target="_blank" rel="noopener">
+                Terms of Service
+              </Link>
+              , the{" "}
+              <Link to="/house-rules" target="_blank" rel="noopener">
+                House rules
+              </Link>{" "}
+              {booking?.cancellation_policy ? "and the cancellation policy in the summary" : "and this booking's cancellation policy"}
+              . Read how we handle your details in our{" "}
+              <Link to="/privacy" target="_blank" rel="noopener">
+                Privacy Policy
+              </Link>
+              .
+            </p>
+          )}
         </div>
 
         <div className="card">

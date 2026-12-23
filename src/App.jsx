@@ -19,6 +19,7 @@ import BookingAccess from "./views/BookingAccess";
 import VerifyEmail from "./views/VerifyEmail";
 import ResetPassword from "./views/ResetPassword";
 import GoogleSignIn from "./views/GoogleSignIn";
+import { CancellationPolicyPage, HouseRulesPage, PrivacyPage, TermsPage } from "./views/Policies";
 import EmailConfirmBanner from "./components/EmailConfirmBanner";
 
 // The site's pages (PLAN P4-1). Each has its own address, so a reload, the
@@ -33,6 +34,7 @@ import EmailConfirmBanner from "./components/EmailConfirmBanner";
 //   /verify-email#<token>    confirming an email address (P4-7)
 //   /account                 the guest's bookings
 //   /host, /host/content     the host's dashboard and content editor
+//   /cancellation-policy, /house-rules, /terms, /privacy   the policies (P6-4)
 // The hosting must answer every path with index.html (Vite's dev server and
 // preview do).
 
@@ -196,6 +198,10 @@ function Layout() {
           <Route path="/signin/google" element={<GoogleSignIn onOpenAuth={openAuth} />} />
           <Route path="/account" element={signedIn(<GuestDashboard />)} />
           <Route path="/host/*" element={signedIn(<HostDashboard />, { host: true })} />
+          <Route path="/cancellation-policy" element={<CancellationPolicyPage />} />
+          <Route path="/house-rules" element={<HouseRulesPage />} />
+          <Route path="/terms" element={<TermsPage />} />
+          <Route path="/privacy" element={<PrivacyPage />} />
           <Route path="*" element={<NotFound />} />
         </Routes>
       </main>

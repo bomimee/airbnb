@@ -34,11 +34,14 @@ npm run dev         # 화면 (http://localhost:5173)
 npm run verify   # ESLint → 빌드 → API 테스트. 이게 통과해야 작업이 끝난 것
 npm test         # 테스트만. 일부만: npm test -- --test-name-pattern="refund"
 npm run lint     # ESLint만
+npm run e2e      # 브라우저로 검색 → 예약 → 결제 → 조회 → 취소 한 줄기(아래)
 ```
 
 테스트는 파일마다 임시 PostgreSQL을 띄우고 실제 Express 앱에 요청한다. 결제사·메일·Cloudinary는 가짜 구현을 쓰고, 시간대는 발리(`Asia/Makassar`)로 고정된다.
 
-GitHub Actions([.github/workflows/ci.yml](.github/workflows/ci.yml))가 pull request와 `main` 푸시마다 Linux, Node 24에서 `npm ci` → `npm run verify`를 돌린다. 비밀값은 쓰지 않는다. 테스트가 실패하면 TAP 출력(`last-test-run.tap`)을 실행 기록의 artifact로 남긴다.
+`npm run e2e`(Playwright)는 [e2e/booking.spec.js](e2e/booking.spec.js)를 돌린다. API는 매번 새로 만드는 로컬 DB(`.test-tools/e2e-db`)로 띄우고(`dev-local --e2e`, 포트 4100), 사이트는 빌드해 `vite preview`로 띄운다(5174). 켜 둔 `dev:local`·`dev`와 겹치지 않는다. 결제는 메모리 안의 가짜 PayPal이 받고, 브라우저가 받는 PayPal 스크립트도 가짜로 바꿔 아무것도 밖으로 나가지 않는다. 이 컴퓨터의 Chrome을 쓴다(없으면 `npx playwright install chromium` 뒤 `PLAYWRIGHT_CHANNEL=chromium`). 실패하면 스크린샷과 trace가 `.test-tools/e2e-results`에 남는다(`npx playwright show-trace <trace.zip 경로>`). `npm run verify`에는 들어 있지 않다. Windows에서 드물게 API가 "Postgres init script failed … CreateFileMapping"으로 뜨지 않으면 다시 실행한다([PLAN #135](docs/PLAN.md)).
+
+GitHub Actions([.github/workflows/ci.yml](.github/workflows/ci.yml))가 pull request와 `main` 푸시마다 Linux, Node 24에서 `npm ci` → `npm run verify`를 돌리고, 따로 `e2e` 작업이 Chromium을 받아 `npm run e2e`를 돌린다. 비밀값은 쓰지 않는다. 테스트가 실패하면 TAP 출력(`last-test-run.tap`)과 E2E 리포트를 실행 기록의 artifact로 남긴다.
 
 ## 설정(환경변수)
 

@@ -24,6 +24,7 @@
 |---|---|
 | `npm run verify` | **완료 판정.** ESLint(오류 0) → 빌드 → API 테스트. 이게 통과해야 작업이 끝난 것 |
 | `npm test` | 테스트만. 일부만: `npm test -- --test-name-pattern="refund"` |
+| `npm run e2e` | 브라우저 E2E(Playwright, [e2e/](e2e/)): 검색 → 예약 → 가짜 결제 → 조회 → 취소. 매번 새로 만드는 로컬 DB와 메모리 안의 가짜 PayPal로 API를 띄우고(`dev-local --e2e`, 4100), 빌드한 사이트를 띄운다(5174). 이 컴퓨터의 Chrome을 쓴다. `verify`에는 없고 CI의 `e2e` 작업이 돌린다. 예약·결제·취소 화면을 바꿨으면 돌린다 |
 | `npm run dev:local` | 로컬 임베디드 DB로 API 서버 실행(4000). 계정 `host@local.test` / `guest@local.test`, 비밀번호 `localdev123` |
 | `npm run dev:local:paypal` | 위와 같지만 `.env`의 PayPal **sandbox** 키를 싣는다(수동 결제 확인용). 기본 `dev:local`은 결제 키를 모두 비운다. `PAYPAL_ENV`가 sandbox가 아니면 시작하지 않는다 |
 | `npm run dev:local -- --cloudinary` | `dev:local`에서 사진 업로드를 켠다. `.env`의 Cloudinary 키를 폴더 `<CLOUDINARY_FOLDER>-dev`로 쓴다(기본 `dev:local`은 업로드가 꺼져 있다, PLAN P5-4) |

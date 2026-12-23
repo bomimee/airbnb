@@ -255,6 +255,68 @@ test("declines, a capture PayPal is still processing, and a lost answer", async 
   assert.equal(lostCalls[0].requestId, lostCalls[1].requestId);
 });
 
+// PLAN #115: a capture PayPal declined or refused leaves a failed payment and
+// a pending hold. The same order can still be paid: captured again (with a new
+// request id), or completed at PayPal and reported by its webhook. Either way
+// the failed payment becomes the booking's payment, once, and nothing is refunded.
+test("a declined or refused capture, then a capture or COMPLETED webhook for the same order, confirms the booking (#115)", async () => {
+  const noes = [
+    { error: { issue: "PAYMENT_DENIED", status: 422, kind: "declined" }, code: "PAYMENT_DECLINED" },
+    { error: { issue: "UNPROCESSABLE_ENTITY", status: 422, kind: "rejected" }, code: "PAYMENT_NOT_COMPLETED" },
+  ];
+  // Captures the hold's order and gets a definite no; returns the failed payment.
+  const turnedDown = async (booking, orderId, no) => {
+    paypal.nextCapture({ error: no.error });
+    const answer = await capture(booking, orderId);
+    assert.equal(answer.status, 422, JSON.stringify(answer.json));
+    assert.equal(answer.json.code, no.code);
+    const payments = await paymentsOf(booking.id);
+    assert.equal(payments.length, 1);
+    assert.equal(payments[0].status, "failed");
+    assert.equal(payments[0].provider_capture_id, null);
+    assert.equal((await bookingRow(booking.id)).booking_status, "pending");
+    return payments[0];
+  };
+  const paidBy = async (booking, failed) => {
+    const [payment, ...others] = await paymentsOf(booking.id);
+    assert.equal(others.length, 0, "no second payment row");
+    assert.equal(payment.id, failed.id, "the failed payment is the one that pays");
+    assert.equal(payment.status, "succeeded");
+    assert.equal(Number(payment.amount_minor), 27400);
+    assert.ok(payment.provider_capture_id);
+    const current = await bookingRow(booking.id);
+    assert.equal(current.booking_status, "confirmed");
+    assert.equal(current.payment_status, "paid");
+    assert.equal((await refundsOf(booking.id)).length, 0);
+  };
+
+  for (const no of noes) {
+    // The guest presses PayPal's button again for the same order.
+    const again = await hold();
+    const againOrder = (await order(again)).json.orderId;
+    const failed = await turnedDown(again, againOrder, no);
+    const paid = await capture(again, againOrder);
+    assert.equal(paid.status, 200, `${no.code}: ${JSON.stringify(paid.json)}`);
+    assert.equal(paid.json.outcome, "confirmed");
+    const [refusedTry, nextTry] = callsOf("captureOrder").filter((call) => call.orderId === againOrder);
+    assert.notEqual(refusedTry.requestId, nextTry.requestId, "PayPal would answer the refused request id with the same no");
+    await paidBy(again, failed);
+
+    // PayPal completes the capture after all, and says so by webhook.
+    const later = await hold();
+    const laterOrder = (await order(later)).json.orderId;
+    const laterFailed = await turnedDown(later, laterOrder, no);
+    paypal.captureBehindTheScenes(laterOrder);
+    const event = paypal.captureEvent(laterOrder);
+    assert.equal((await webhook(event)).json.outcome, "confirmed", no.code);
+    await paidBy(later, laterFailed);
+    // Its redelivery, and the guest's page asking about the order, change nothing.
+    assert.equal((await webhook(event)).json.outcome, "duplicate");
+    assert.equal((await capture(later, laterOrder)).json.outcome, "confirmed");
+    await paidBy(later, laterFailed);
+  }
+});
+
 test("a refund PayPal does not answer stays pending, and is sent once when retried", async () => {
   const { issueRefund } = await import("../lib/payments/checkout.js");
   const booking = await hold();

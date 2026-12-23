@@ -21,7 +21,7 @@ export default defineConfig([
     },
   },
   {
-    files: ['server.js', 'db.js', 'routes/**/*.js', 'services/**/*.js', 'tests/**/*.js', 'scripts/**/*.{js,mjs}'],
+    files: ['server.js', 'db.js', 'routes/**/*.js', 'services/**/*.js', 'tests/**/*.js', 'scripts/**/*.{js,mjs}', 'e2e/**/*.js', 'playwright.config.js'],
     languageOptions: {
       globals: globals.node,
     },

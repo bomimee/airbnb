@@ -40,3 +40,33 @@ jobs:
           path: .test-tools/last-test-run.tap
           if-no-files-found: ignore
           retention-days: 14
+
+  e2e:
+    # PLAN P6-5 (`npm run e2e`): in Chromium, a guest searches, books, pays
+    # (PayPal's window stood in for), looks the booking up and cancels it for a
+    # refund, against the built site and a local API on an embedded PostgreSQL
+    # with an in-memory PayPal stand-in. No secrets here either.
+    name: e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run e2e
+      - name: Keep the e2e report
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-report
+          path: |
+            .test-tools/e2e-report
+            .test-tools/e2e-results
+          # .test-tools starts with a dot: left out unless asked for.
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 14
