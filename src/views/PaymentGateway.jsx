@@ -116,7 +116,7 @@ const readUnsettled = (bookingId) => {
 // Answers that end the page's payment for good with nothing taken, though the
 // page shows them as a failure: the payment is let go of, so a reload offers
 // to pay again instead of asking about it (#146).
-const NOTHING_TAKEN = ["PAYMENT_NOT_COMPLETED", "HOLD_EXPIRED", "DATES_TAKEN"];
+const NOTHING_TAKEN = ["PAYMENT_NOT_COMPLETED", "HOLD_EXPIRED", "BOOKING_CANCELLED", "DATES_TAKEN"];
 
 export default function PaymentGateway() {
   const { bookingId: routeBookingId } = useParams();
@@ -392,7 +392,7 @@ export default function PaymentGateway() {
         setPhase("ready");
         return undefined;
       }
-      // HOLD_EXPIRED, NOT_CONFIRMED (refunded), anything else.
+      // HOLD_EXPIRED, BOOKING_CANCELLED, NOT_CONFIRMED (refunded), anything else.
       if (NOTHING_TAKEN.includes(data.code)) sessionStorage.removeItem(unsettledKey(bookingRef.current.id));
       setMessage(data.error || "The payment could not be completed.");
       setPhase("failed");

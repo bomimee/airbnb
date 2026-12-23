@@ -1350,6 +1350,80 @@ test("an order whose hold ended says, beside 'not charged', that an earlier paym
   assert.equal((await capture(plain, plainOrder)).json.error, ended.json.error);
 });
 
+test("'not charged' for another tab's order: a decline says an earlier payment is refunded too, and a cancelled booking says it was cancelled (#171)", async () => {
+  // (1) The other tab's capture call got no answer while the hold was live,
+  // and PayPal declined it; PayPal took the first order's money after the
+  // hold ended, so that is refunded in full.
+  const booking = await hold();
+  const firstOrder = (await order(booking)).json.orderId;
+  const secondOrder = (await order(booking)).json.orderId;
+  paypal.nextCapture({ status: "DECLINED", error: { kind: "unknown" }, afterEffect: true });
+  assert.equal((await capture(booking, secondOrder)).status, 502);
+  paypal.captureBehindTheScenes(firstOrder);
+  await expireHold(booking.id);
+  assert.equal((await webhook(paypal.captureEvent(firstOrder))).json.outcome, "booking_not_live");
+  // As while PayPal has not finished the refund.
+  await env.pool.query("UPDATE refunds SET status = 'pending' WHERE booking_id = $1", [booking.id]);
+  await env.pool.query("UPDATE payments SET status = 'succeeded' WHERE booking_id = $1 AND provider_capture_id IS NOT NULL", [booking.id]);
+  const declined = await capture(booking, secondOrder);
+  assert.equal(declined.status, 422, declined.text);
+  assert.equal(declined.json.code, "PAYMENT_DECLINED");
+  assert.equal(
+    declined.json.error,
+    "PayPal declined this payment. You have not been charged for this payment. An earlier payment for this booking is being refunded in full.",
+  );
+
+  // (2) A booking paid and then cancelled: the other tab's order is told the
+  // booking was cancelled, not that a hold ended.
+  const stay = await hold();
+  const paidOrder = (await order(stay)).json.orderId;
+  const otherTab = (await order(stay)).json.orderId;
+  assert.equal((await capture(stay, paidOrder)).json.outcome, "confirmed");
+  const cancelled = await env.api(`/api/bookings/${stay.id}/cancel`, { token: guest.token, body: {} });
+  assert.equal(cancelled.status, 200, cancelled.text);
+  const told = await capture(stay, otherTab);
+  assert.equal(told.status, 409, told.text);
+  assert.equal(told.json.code, "BOOKING_CANCELLED");
+  assert.equal(told.json.error, "This booking was cancelled before this payment went through. You have not been charged for this payment.");
+
+  // A hold let go (released by the guest, or lapsed): a hold that ended, as before.
+  const released = await hold();
+  const releasedOrder = (await order(released)).json.orderId;
+  assert.equal((await env.api(`/api/bookings/${released.id}/cancel`, { token: guest.token, body: {} })).status, 200);
+  assert.equal((await capture(released, releasedOrder)).json.code, "HOLD_EXPIRED");
+  const lapsed = await hold();
+  const lapsedOrder = (await order(lapsed)).json.orderId;
+  await expireHold(lapsed.id);
+  assert.equal((await capture(lapsed, lapsedOrder)).json.code, "HOLD_EXPIRED");
+
+  // A decline with no other payment refunded: as before.
+  const plain = await hold();
+  const plainOrder = (await order(plain)).json.orderId;
+  paypal.nextCapture({ status: "DECLINED" });
+  assert.equal((await capture(plain, plainOrder)).json.error, "PayPal declined this payment. You have not been charged.");
+
+  // A booking another payment confirmed: a decline does not tell of a refund
+  // of a second payment (taken as well, so refunded in full), which would read
+  // as if the booking's payment were refunded.
+  const paid = await hold();
+  const [paying, twice, declining] = [(await order(paid)).json.orderId, (await order(paid)).json.orderId, (await order(paid)).json.orderId];
+  paypal.nextCapture({ status: "DECLINED", error: { kind: "unknown" }, afterEffect: true });
+  assert.equal((await capture(paid, declining)).status, 502);
+  // That call is older than the wait for its answer, so the booking can be paid.
+  await env.pool.query(
+    `UPDATE payments SET metadata = metadata || jsonb_build_object('capture_unanswered_at', NOW() - make_interval(mins => $2 + 1))
+      WHERE provider_reference = $1`,
+    [declining, CAPTURE_ANSWER_WAIT_MINUTES],
+  );
+  assert.equal((await capture(paid, paying)).json.outcome, "confirmed");
+  paypal.captureBehindTheScenes(twice);
+  assert.equal((await webhook(paypal.captureEvent(twice))).json.outcome, "booking_already_paid");
+  assert.equal((await refundsOf(paid.id)).filter((refund) => refund.kind === "unconfirmed_payment").length, 1);
+  const declinedPaid = await capture(paid, declining);
+  assert.equal(declinedPaid.json.code, "PAYMENT_DECLINED", declinedPaid.text);
+  assert.equal(declinedPaid.json.error, "PayPal declined this payment. You have not been charged.");
+});
+
 test("checks sent all at once about a capture PayPal is processing share one PayPal lookup (#150)", async () => {
   const booking = await hold();
   const orderId = (await order(booking)).json.orderId;

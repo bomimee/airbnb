@@ -131,6 +131,10 @@ const CAPTURE_ANSWERS = {
     },
   ],
   hold_expired: [409, { error: "Your hold on these dates ended before the payment went through. You have not been charged.", code: "HOLD_EXPIRED" }],
+  booking_cancelled: [
+    409,
+    { error: "This booking was cancelled before this payment went through. You have not been charged for this payment.", code: "BOOKING_CANCELLED" },
+  ],
   dates_taken: [409, DATES_TAKEN],
   restart: [422, { error: "PayPal could not use that payment method. Please choose another one.", code: "PAYMENT_METHOD_DECLINED" }],
   declined: [422, { error: "PayPal declined this payment. You have not been charged.", code: "PAYMENT_DECLINED" }],

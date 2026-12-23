@@ -2103,6 +2103,17 @@ export const unconfirmedRefundOf = async (bookingId, exceptPaymentId, db = pool)
   return payments === 0 ? null : { state: unfinished ? "refunding" : "refunded", payments };
 };
 
+// Whether a booking was cancelled by a person (cancelBookingForHost: the
+// guest or the host cancelled it), not let go as a hold (lapsed, replaced,
+// released, another channel's booking): booking_events keeps why (#171).
+export const cancelledByPerson = async (bookingId, db = pool) => {
+  const result = await db.query("SELECT 1 FROM booking_events WHERE booking_id = $1 AND to_status = 'cancelled' AND reason = $2 LIMIT 1", [
+    bookingId,
+    STATUS_REASONS.cancelled,
+  ]);
+  return result.rowCount > 0;
+};
+
 // Whether another payment of the booking has a capture PayPal is still processing.
 export const hasCaptureInProgress = async (bookingId, exceptPaymentId = null, db = pool) => {
   const result = await db.query(
