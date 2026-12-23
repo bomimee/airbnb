@@ -297,6 +297,31 @@ const runScript = (...args) =>
     timeout: 60_000,
   });
 
+test("a cancelled booking marked paid with no payment record (from before online payment) is told of, not a reason to refuse (#158)", async () => {
+  const guest = await env.createUser({ name: "Old Paid Guest" });
+  await env.seedBooking({
+    villaId,
+    guestId: guest.id,
+    checkIn: daysFromNow(-300),
+    checkOut: daysFromNow(-298),
+    bookingStatus: "cancelled",
+    paymentStatus: "paid",
+  });
+  const report = await close.accountCloseReport({ email: guest.email });
+  assert.equal(report.paidWithoutRecord, 1);
+  assert.equal(report.problem, null);
+  const preview = runScript("--email", guest.email);
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.match(preview.stdout, /1 cancelled booking\(s\) marked paid have no payment record/);
+
+  // One paid online (with its payment) is not such a booking.
+  const other = await env.createUser();
+  const id = await env.seedBooking({ villaId, guestId: other.id, checkIn: daysFromNow(-280), checkOut: daysFromNow(-278), bookingStatus: "cancelled" });
+  await env.pool.query("INSERT INTO payments (booking_id, provider, amount, amount_minor, currency, status) VALUES ($1, 'paypal', 274, 27400, 'USD', 'refunded')", [id]);
+  assert.equal((await close.accountCloseReport({ email: other.email })).paidWithoutRecord, 0);
+  assert.doesNotMatch(runScript("--email", other.email).stdout, /no payment record/);
+});
+
 test("the script: shows the account and changes nothing; --apply wants a person at a terminal; bad options are refused", async () => {
   const guest = await env.createUser({ name: "Script Guest" });
   await env.seedBooking({ villaId, guestId: guest.id, checkIn: daysFromNow(-200), checkOut: daysFromNow(-198), bookingStatus: "completed" });

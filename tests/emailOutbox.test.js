@@ -599,6 +599,95 @@ test("with email off nothing is queued, and an email that cannot be queued never
   }
 });
 
+test("a guest email is not sent once the guest's account is closed, also one taken for sending before the close or queued as it closed; the old address is not kept (#158)", async () => {
+  server.setMailer(downMailer());
+  const booking = await paidStay(20);
+  server.setMailer(mailer);
+  const closedEmail = `closed-${guest.id}@closed.invalid`;
+  // The account is closed during the delivery, after the first guest email
+  // went: the rest were taken with the old address, and the close's own
+  // update of waiting emails did not see them (as for one committed at the
+  // same moment).
+  let closed = false;
+  const closing = {
+    provider: "fake",
+    send: async (mail) => {
+      await mailer.send(mail);
+      if (!closed && mail.to === guest.email) {
+        closed = true;
+        await env.pool.query("UPDATE users SET email = $2 WHERE id = $1", [guest.id, closedEmail]);
+      }
+    },
+  };
+  await makeDue(booking.id);
+  await deliver(closing);
+  assert.ok(closed);
+  const guestRows = (await outboxOf(booking.id)).filter((row) => ["booking_confirmed", "payment_receipt"].includes(row.kind));
+  assert.equal(guestRows.length, 2);
+  const aboutIt = (address) => mailer.sent.filter((mail) => mail.to === address && mail.subject.includes(booking.booking_number));
+  assert.equal(aboutIt(guest.email).length, 1, "only the one sent before the close");
+  assert.equal(aboutIt(closedEmail).length, 0);
+  const [sent, skipped] = [guestRows.find((row) => row.status === "sent"), guestRows.find((row) => row.status !== "sent")];
+  assert.ok(sent);
+  assert.deepEqual([skipped.status, skipped.last_error, skipped.recipient], ["skipped", "account closed", closedEmail]);
+  // The hosts' emails are not the guest's: sent.
+  const hostRows = (await outboxOf(booking.id)).filter((row) => row.kind === "host_new_booking");
+  assert.ok(hostRows.length > 0);
+  assert.deepEqual([...new Set(hostRows.map((row) => row.status))], ["sent"]);
+});
+
+test("a guest email that would be skipped for another reason after the account closed does not keep the old address either (#158)", async () => {
+  server.setMailer(downMailer());
+  const booking = await paidStay(20);
+  assert.equal((await cancel(guest, booking.id)).status, 200);
+  await server.mailSettled();
+  server.setMailer(mailer);
+  const closedEmail = `closed-${guest.id}@closed.invalid`;
+  // Closed as these emails were queued: the close's own update did not see
+  // them. The confirmation would be skipped anyway (the stay was cancelled).
+  await env.pool.query("UPDATE users SET email = $2 WHERE id = $1", [guest.id, closedEmail]);
+  await makeDue(booking.id);
+  await deliver();
+  const guestRows = (await outboxOf(booking.id)).filter((row) => !row.kind.startsWith("host_"));
+  assert.ok(guestRows.some((row) => row.kind === "booking_confirmed"));
+  assert.deepEqual(
+    guestRows.map((row) => [row.kind, row.status, row.last_error, row.recipient]),
+    guestRows.map((row) => [row.kind, "skipped", "account closed", closedEmail]),
+  );
+  assert.equal(mailer.sent.filter((mail) => mail.subject.includes(booking.booking_number) && !mail.to.startsWith("host-")).length, 0);
+});
+
+test("an account closed during a delivery (the real close) gets none of the guest emails taken before it, and no row keeps the old address (#158)", async () => {
+  const close = await import("../lib/accountClose.js");
+  server.setMailer(downMailer());
+  const booking = await paidStay(20);
+  assert.equal((await cancel(guest, booking.id)).status, 200);
+  await server.mailSettled();
+  server.setMailer(mailer);
+  const oldEmail = guest.email;
+  // The guest asks for the account to be closed (the stay is cancelled and
+  // refunded, so nothing stops it) while the waiting emails go out: the owner
+  // closes it after the first guest email went.
+  let closedAs = null;
+  const closing = {
+    provider: "fake",
+    send: async (mail) => {
+      await mailer.send(mail);
+      if (!closedAs && mail.to === oldEmail) closedAs = (await close.closeGuestAccount({ email: oldEmail, userId: guest.id })).closedEmail;
+    },
+  };
+  await makeDue(booking.id);
+  await deliver(closing);
+  assert.ok(closedAs, "the close went through");
+  const aboutIt = (address) => mailer.sent.filter((mail) => mail.to === address && mail.subject.includes(booking.booking_number));
+  assert.equal(aboutIt(oldEmail).length, 1, "only the one sent before the close");
+  const all = await outboxOf(booking.id);
+  assert.deepEqual(all.filter((row) => row.recipient.toLowerCase() === oldEmail.toLowerCase()), [], "no row keeps the old address");
+  const guestRows = all.filter((row) => row.recipient === closedAs);
+  assert.ok(guestRows.filter((row) => row.status === "skipped").length >= 2, JSON.stringify(guestRows.map((row) => [row.kind, row.status])));
+  assert.deepEqual(guestRows.filter((row) => row.status === "pending"), []);
+});
+
 test("email delivery told to stop sends no more, and hands back the emails it took for the next run (#127)", async () => {
   server.setMailer(downMailer());
   const booking = await paidStay(20);

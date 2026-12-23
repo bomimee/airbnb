@@ -57,6 +57,12 @@ try {
   say(`account ${user.id}: ${user.name} <${user.email}>, ${user.role}; signs in with ${signIn}`);
   say(`bookings kept: ${report.bookings} (with their payments, refunds, messages and the guest details given for them)`);
   say('the name becomes "Former guest" (on its reviews too); the address, password, Google link and sign-in links are removed');
+  if (report.paidWithoutRecord > 0) {
+    say(
+      `note: ${report.paidWithoutRecord} cancelled booking(s) marked paid have no payment record (from before online payment). ` +
+        "Make sure the guest got back what they were owed before closing: you cannot email them afterwards.",
+    );
+  }
   if (report.problem) throw new AccountCloseError(`${report.problem.message} Nothing was changed.`, report.problem.code);
 
   if (!options.apply) {

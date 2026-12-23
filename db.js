@@ -443,7 +443,9 @@ export const deleteSpentAccountLinks = async ({ keepDays }) => {
 // Bali); captures PayPal has not finished (PENDING; a call it did not answer,
 // while PayPal may still finish it or the server still asks about it and has
 // had no answer, #140, #144); refunds not settled (pending, or failed with
-// money still owed, as the host's list counts them).
+// money still owed, as the host's list counts them). Also told of, not
+// counted against closing (#158): cancelled bookings marked paid with no
+// payment row, from before online payment (the host refunded them by hand).
 const closingCounts = async (client, userId, today) => {
   const result = await client.query(
     `SELECT
@@ -463,7 +465,10 @@ const closingCounts = async (client, userId, today) => {
          WHERE b.guest_id = $1
            AND (r.status = 'pending'
              OR (r.status = 'failed' AND r.kind <> 'external'
-               AND r.amount_minor - (${EXTERNAL_SINCE("succeeded")} - r.deducted_external_minor) > 0))) AS open_refunds`,
+               AND r.amount_minor - (${EXTERNAL_SINCE("succeeded")} - r.deducted_external_minor) > 0))) AS open_refunds,
+       (SELECT COUNT(*)::int FROM bookings b
+         WHERE b.guest_id = $1 AND b.booking_status = 'cancelled' AND b.payment_status = 'paid'
+           AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.booking_id = b.id)) AS paid_without_record`,
     [userId, today, CAPTURE_ANSWER_WAIT_MINUTES, UNANSWERED_CAPTURE_RECHECK_HOURS],
   );
   const counts = result.rows[0];
@@ -472,6 +477,7 @@ const closingCounts = async (client, userId, today) => {
     upcoming: counts.upcoming,
     paymentsInProgress: counts.payments_in_progress,
     openRefunds: counts.open_refunds,
+    paidWithoutRecord: counts.paid_without_record,
   };
 };
 
@@ -1482,6 +1488,18 @@ const guestEmailOf = async (client, bookingId) => {
   return typeof email === "string" && email.indexOf("@") > 0 ? email : null;
 };
 
+// The booking guest's address now, read before a guest email is drawn up and
+// again just before it is sent (#158), or null. FOR SHARE waits for an
+// account close still under way (it holds the user's row) and reads what it
+// left.
+export const currentGuestEmail = async (bookingId) => {
+  const result = await pool.query(
+    "SELECT u.email FROM bookings b JOIN users u ON u.id = b.guest_id WHERE b.id = $1 FOR SHARE OF u",
+    [bookingId],
+  );
+  return result.rows[0]?.email ?? null;
+};
+
 // The same email to every host account (role host; not admin: the owner's
 // call, 2026-12-21), one row each.
 // `keyPart`: what the dedupe key names besides the kind (the booking, or a
@@ -1639,6 +1657,15 @@ export const markEmailAttemptFailed = async (id, { error, retryInMinutes }) => {
 // An email that no longer applies when its time came.
 export const markEmailSkipped = async (id, reason) => {
   await pool.query("UPDATE email_outbox SET status = 'skipped', last_error = $2 WHERE id = $1 AND status = 'pending'", [id, reason]);
+};
+// A guest email whose account was closed after it was queued or taken
+// (#158): not sent, and it keeps the closed account's address, not the old
+// one (as the close does for the emails it sees).
+export const skipEmailOfClosedAccount = async (id, closedEmail) => {
+  await pool.query(
+    "UPDATE email_outbox SET status = 'skipped', last_error = 'account closed', recipient = $2 WHERE id = $1 AND status = 'pending'",
+    [id, closedEmail],
+  );
 };
 
 // What the host is shown (#88): emails that failed for good, and ones that
