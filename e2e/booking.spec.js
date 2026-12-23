@@ -128,16 +128,10 @@ test("a guest finds a stay, pays, looks the booking up and cancels it for a full
     expect(dollars(await ifCancelled.innerText())).toBe(total);
   });
 
-  await test.step("cancel it from My bookings for a full refund", async () => {
-    await page.getByRole("link", { name: "My bookings", exact: true }).click();
-    await expect(page).toHaveURL(/\/account$/);
-    const card = page
-      .locator("div")
-      .filter({ has: page.getByRole("link", { name: bookingNumber }) })
-      .filter({ has: page.getByRole("button", { name: "Cancel Reservation" }) })
-      .last();
-    await expect(card.getByText("Confirmed", { exact: true })).toBeVisible();
-    await card.getByRole("button", { name: "Cancel Reservation" }).click();
+  // On the booking's page, where the confirmation email sends the guest to
+  // cancel (#130). My bookings cancels through the same dialog.
+  await test.step("cancel it from its page for a full refund", async () => {
+    await page.getByRole("button", { name: "Cancel Reservation" }).click();
 
     await expect(page.getByRole("heading", { name: "Cancel Reservation?" })).toBeVisible();
     // "Cancelled 45 days before check-in: full refund. Refund: $453"
@@ -150,13 +144,26 @@ test("a guest finds a stay, pays, looks the booking up and cancels it for a full
     expect(dollars(await done.innerText())).toBe(total);
   });
 
-  await test.step("the booking shows the refund as sent", async () => {
-    await page.getByRole("link", { name: bookingNumber }).click();
+  await test.step("the page shows the refund as sent", async () => {
+    await expect(page).toHaveURL(new RegExp(`/bookings/${bookingNumber}$`));
     await expect(page.getByText("Cancelled", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Cancel Reservation" })).toHaveCount(0);
     const refundRow = page.locator("div").filter({ has: page.getByText("Refund for the cancellation") }).last();
     await expect(refundRow.getByText("Sent", { exact: true })).toBeVisible();
     expect(dollars(await refundRow.innerText())).toBe(total);
     await expect(page.getByText("Paid, then refunded", { exact: true })).toBeVisible();
+  });
+
+  await test.step("My bookings shows it cancelled", async () => {
+    await page.getByRole("link", { name: "← My bookings", exact: true }).click();
+    await expect(page).toHaveURL(/\/account$/);
+    const card = page
+      .locator("div")
+      .filter({ has: page.getByRole("link", { name: bookingNumber }) })
+      .filter({ has: page.getByText("Cancelled", { exact: true }) })
+      .last();
+    await expect(card).toBeVisible();
+    await expect(card.getByRole("button", { name: "Cancel Reservation" })).toHaveCount(0);
   });
 
   await test.step("the dates are free again", async () => {

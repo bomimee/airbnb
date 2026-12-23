@@ -1,20 +1,23 @@
 import { useState } from "react";
-import { createPortal } from "react-dom";
 import { Link, useNavigate } from "react-router";
 import { useAuth, useBookings, useVillas } from "../context/contexts";
-import { formatUsd } from "../utils/villaHelpers";
 import { bookingPath, checkoutPath, villaPath } from "../utils/paths";
+import useGuestCancel from "../hooks/useGuestCancel";
+import CancelBookingDialog from "../components/CancelBookingDialog";
 import { User, Mail, Ban, Star, CreditCard } from "lucide-react";
 
 export default function GuestDashboard() {
-  const { currentUser, apiRequest } = useAuth();
-  const { bookings, bookingsStatus, cancelBooking } = useBookings();
+  const { currentUser } = useAuth();
+  const { bookings, bookingsStatus } = useBookings();
   const { villaConfigs } = useVillas();
   const navigate = useNavigate();
-  // The booking being cancelled: { id, bookingNumber, preview }, preview being
-  // the server's answer to "what would cancelling do" (P3-1), null meanwhile.
-  const [cancelling, setCancelling] = useState(null);
   const [successMsg, setSuccessMsg] = useState("");
+  // Cancelling, with the refund it would give (P3-1), and what the server
+  // answered, with what happened to the refund (P3-2).
+  const guestCancel = useGuestCancel((message, result) => {
+    setSuccessMsg(message);
+    setTimeout(() => setSuccessMsg(""), result?.ok ? 10000 : 8000);
+  });
 
   if (!currentUser) {
     return (
@@ -54,35 +57,6 @@ export default function GuestDashboard() {
 
   const goToVilla = (villaId) => {
     navigate(villaPath(villaId));
-  };
-
-  const handleCancelClick = async (booking) => {
-    setCancelling({ id: booking.id, bookingNumber: booking.bookingNumber, preview: null });
-    const result = await apiRequest(`/api/bookings/${booking.id}/cancellation-preview`);
-    const preview = result.ok
-      ? result.data
-      : { canCancel: false, reason: result.data.error || "We could not check this booking. Please try again." };
-    setCancelling((current) => (current?.id === booking.id ? { ...current, preview } : current));
-  };
-
-  // Cancels for the refund shown. If it has changed meanwhile (the day turned
-  // over in Bali), the new one is shown to confirm again (P3-1). Otherwise
-  // shows what the server answered, with what happened to the refund (P3-2).
-  const confirmCancel = async () => {
-    const current = cancelling;
-    setCancelling(null);
-    const result = await cancelBooking(current.id, current.preview.refundAmount);
-    if (result?.code === "REFUND_CHANGED" && result.preview) {
-      setCancelling({ ...current, preview: result.preview, changed: true });
-      return;
-    }
-    const message = !result?.ok
-      ? result?.error || "The booking could not be cancelled."
-      : result.refundMessage
-        ? `Your reservation has been cancelled. ${result.refundMessage}`
-        : "Your reservation has been successfully cancelled.";
-    setSuccessMsg(message);
-    setTimeout(() => setSuccessMsg(""), result?.ok ? 10000 : 8000);
   };
 
   return (
@@ -416,7 +390,8 @@ export default function GuestDashboard() {
                         >
                           <button
                             className="btn btn-danger"
-                            onClick={() => handleCancelClick(booking)}
+                            onClick={() => guestCancel.start(booking)}
+                            disabled={guestCancel.busy}
                             style={{
                               padding: "8px 16px",
                               fontSize: "12px",
@@ -486,99 +461,11 @@ export default function GuestDashboard() {
         </div>
       </div>
 
-      {/* Confirmation Modal for Cancel. On document.body: the page's fade-in
-          animation would otherwise hold position: fixed inside the page. */}
-      {cancelling && createPortal(
-        <div
-          style={{
-            position: "fixed",
-            top: 0,
-            left: 0,
-            width: "100%",
-            height: "100%",
-            backgroundColor: "rgba(19, 46, 39, 0.4)",
-            backdropFilter: "blur(4px)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            zIndex: 1100,
-            padding: "20px",
-          }}
-        >
-          <div
-            className="card"
-            style={{
-              width: "100%",
-              maxWidth: "400px",
-              textAlign: "center",
-              padding: "30px",
-            }}
-          >
-            <h4
-              style={{
-                fontSize: "20px",
-                color: "var(--primary)",
-                marginBottom: "12px",
-              }}
-            >
-              Cancel Reservation?
-            </h4>
-            <div
-              style={{
-                color: "var(--gray-500)",
-                fontSize: "14.5px",
-                marginBottom: "24px",
-                lineHeight: 1.6,
-              }}
-            >
-              {!cancelling.preview ? (
-                <p>Checking your refund…</p>
-              ) : cancelling.preview.canCancel ? (
-                <>
-                  {cancelling.changed && (
-                    <p style={{ marginBottom: "8px", color: "var(--accent)", fontWeight: 600 }}>
-                      The refund has changed since you opened this. Please check it again.
-                    </p>
-                  )}
-                  <p>
-                    Cancel booking <strong>{cancelling.bookingNumber}</strong>? This cannot be undone.
-                  </p>
-                  <p style={{ marginTop: "8px", color: "var(--primary)" }}>
-                    {cancelling.preview.reason}
-                    {cancelling.preview.refundAmount > 0 && (
-                      <>
-                        {" "}
-                        Refund: <strong>{formatUsd(cancelling.preview.refundAmount)}</strong>
-                      </>
-                    )}
-                  </p>
-                </>
-              ) : (
-                <p>{cancelling.preview.reason}</p>
-              )}
-            </div>
-            <div className="flex gap-2" style={{ width: "100%" }}>
-              <button
-                className="btn btn-secondary"
-                onClick={() => setCancelling(null)}
-                style={{ flex: 1 }}
-              >
-                {cancelling.preview && !cancelling.preview.canCancel ? "Close" : "No, Keep It"}
-              </button>
-              {cancelling.preview?.canCancel && (
-                <button
-                  className="btn btn-danger"
-                  onClick={confirmCancel}
-                  style={{ flex: 1 }}
-                >
-                  Yes, Cancel Booking
-                </button>
-              )}
-            </div>
-          </div>
-        </div>,
-        document.body,
-      )}
+      <CancelBookingDialog
+        cancelling={guestCancel.cancelling}
+        onKeep={guestCancel.keep}
+        onConfirm={guestCancel.confirm}
+      />
     </div>
   );
 }
