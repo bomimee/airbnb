@@ -458,7 +458,7 @@ export default function HostDashboard() {
                     marginTop: "4px",
                   }}
                 >
-                  {thisMonth && !thisMonth.channelComplete ? "This month · other channels from yesterday" : "This month, all villas"} ·{" "}
+                  {thisMonth && !thisMonth.channelComplete ? "This month · some other-channel nights missing" : "This month, all villas"} ·{" "}
                   <Link to="/host/revenue" style={{ color: "var(--secondary)" }}>
                     매출 리포트
                   </Link>

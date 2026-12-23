@@ -2,7 +2,7 @@ import pkg from "pg";
 import dotenv from "dotenv";
 import { parseBigintAsNumber, parseDateAsString } from "./lib/pgTypes.js";
 import { getMigrationStatus, runMigrations } from "./lib/migrations.js";
-import { eachNight } from "./lib/dates.js";
+import { addDays, eachNight, todayInVillaTz } from "./lib/dates.js";
 import { seasonDatesText, seasonsLongerThan, seasonsShareANight } from "./lib/seasons.js";
 import {
   MAX_HOLDS_PER_GUEST,
@@ -860,13 +860,16 @@ export const createExternalCalendar = ({ villaId, name, url }) =>
 
 // Removes the calendar and the nights imported from it (they open again,
 // unless something else holds them). Null when the villa has no such calendar.
-export const deleteExternalCalendar = (villaId, calendarId) =>
+// The nights its blocks showed sold until then stay recorded (PLAN #138).
+export const deleteExternalCalendar = (villaId, calendarId, today) =>
   withLocks([villaLock(villaId)], async (client) => {
     const removed = await client.query(
-      "DELETE FROM external_calendars WHERE villa_id = $1 AND id = $2 RETURNING id",
+      "DELETE FROM external_calendars WHERE villa_id = $1 AND id = $2 RETURNING id, last_synced_at",
       [villaId, calendarId],
     );
     if (removed.rowCount === 0) return null;
+    const confirmedEnd = confirmedNightsEnd(removed.rows[0].last_synced_at, today);
+    if (confirmedEnd) await recordPassedChannelNights(client, villaId, sourceOfCalendar(calendarId), confirmedEnd);
     const blocks = await client.query(
       "DELETE FROM availability_blocks WHERE villa_id = $1 AND source = $2",
       [villaId, sourceOfCalendar(calendarId)],
@@ -886,6 +889,32 @@ export const recordCalendarSyncError = (calendarId, message, fetchedAt) =>
     [calendarId, message, fetchedAt],
   );
 
+// Records in channel_nights each night before `before` that the calendar's
+// blocks (`source`) hold, once a night: other channels' nights for the
+// revenue report, kept after the sync lets them go (PLAN #138). Never fails
+// on a night two blocks share (DO NOTHING): a sync that failed here would
+// leave nights another channel sold open for booking.
+const recordPassedChannelNights = (client, villaId, source, before) =>
+  client.query(
+    `INSERT INTO channel_nights (villa_id, night, source, external_uid)
+     SELECT b.villa_id, b.start_date + g, b.source, b.external_uid
+       FROM availability_blocks b,
+            generate_series(0, LEAST(b.end_date, $3::date) - b.start_date - 1) AS g
+      WHERE b.villa_id = $1 AND b.source = $2 AND b.start_date < $3::date
+     ON CONFLICT (villa_id, night, source) DO NOTHING`,
+    [villaId, source, before],
+  );
+
+// The end of the nights the calendar's blocks, as they are, show sold: up to
+// and including the day of its last applied sync, and before `today`. A night
+// after that day was last seen still to come, and the channel may have let
+// it go since. Null before its first sync (it has no blocks).
+const confirmedNightsEnd = (lastSyncedAt, today) => {
+  if (!lastSyncedAt) return null;
+  const end = addDays(todayInVillaTz(lastSyncedAt), 1);
+  return end < today ? end : today;
+};
+
 // Makes the calendar's imported blocks exactly `stays` ([{ uid, start, end }]),
 // under the villa lock that booking creation and host blocks take:
 //   - its blocks no longer in the feed are deleted (only this calendar's);
@@ -895,7 +924,14 @@ export const recordCalendarSyncError = (calendarId, message, fetchedAt) =>
 //     now would be double booked. A hold whose capture is in progress and a
 //     confirmed booking are never cancelled here: they show up for the host as
 //     conflicts (getImportConflicts);
-//   - last_synced_at becomes fetchedAt and last_error is cleared.
+//   - last_synced_at becomes fetchedAt and last_error is cleared;
+//   - passed nights are recorded in channel_nights (PLAN #138): the next
+//     day's sync keeps only the nights from yesterday on, and a channel may
+//     stop listing a stay once it has passed. Before the change, those of its
+//     blocks up to the day of the last sync (confirmedNightsEnd); after it,
+//     those before `today`, which this feed just showed. nights_recorded_from
+//     is set to yesterday at the first such sync: every night from then on is
+//     recorded while syncs run.
 // Returns null and changes nothing when the calendar is gone or a sync that
 // fetched later was applied first. A feed with no stays at all, while this
 // calendar still blocks nights after `today`, changes nothing either unless
@@ -904,7 +940,7 @@ export const recordCalendarSyncError = (calendarId, message, fetchedAt) =>
 export const applyCalendarImport = ({ villaId, calendarId, stays, fetchedAt, today, releaseAll = false }) =>
   withLocks([villaLock(villaId)], async (client) => {
     const calendar = await client.query(
-      `SELECT id FROM external_calendars
+      `SELECT id, last_synced_at FROM external_calendars
         WHERE id = $1 AND villa_id = $2 AND (last_synced_at IS NULL OR last_synced_at <= $3)
         FOR UPDATE`,
       [calendarId, villaId, fetchedAt],
@@ -919,6 +955,8 @@ export const applyCalendarImport = ({ villaId, calendarId, stays, fetchedAt, tod
       if (current.rows[0].n > 0) return { held: current.rows[0].n };
     }
     await cancelHoldsThatLapsed(client, villaId);
+    const confirmedEnd = confirmedNightsEnd(calendar.rows[0].last_synced_at, today);
+    if (confirmedEnd) await recordPassedChannelNights(client, villaId, source, confirmedEnd);
 
     const feed = [villaId, source, stays.map((s) => s.uid), stays.map((s) => s.start), stays.map((s) => s.end)];
     const removed = await client.query(
@@ -949,9 +987,12 @@ export const applyCalendarImport = ({ villaId, calendarId, stays, fetchedAt, tod
                AND b.start_date < bookings.check_out_date AND b.end_date > bookings.check_in_date)`,
       [villaId, source],
     );
+    await recordPassedChannelNights(client, villaId, source, today);
     await client.query(
-      "UPDATE external_calendars SET last_synced_at = $2, last_error = NULL WHERE id = $1",
-      [calendarId, fetchedAt],
+      `UPDATE external_calendars
+          SET last_synced_at = $2, last_error = NULL, nights_recorded_from = COALESCE(nights_recorded_from, $3)
+        WHERE id = $1`,
+      [calendarId, fetchedAt, addDays(today, -1)],
     );
     return { stays: stays.length, added: added.rowCount, removed: removed.rowCount, holdsCancelled: holds.rowCount };
   });
@@ -2155,8 +2196,11 @@ export const getRefundHistory = async (days, limit) => {
 
 // The rows of the revenue report (PLAN P7-2, lib/revenueReport.js) for the
 // nights [from, to): every villa, the confirmed, completed and cancelled
-// bookings with a night in it, and the blocks on it. For each villa, whether
-// it has a calendar from another channel. For each booking, what PayPal
+// bookings with a night in it, the blocks on it, and the other channels'
+// nights in it that syncs recorded (channel_nights, PLAN #138). For each
+// villa, whether it has a calendar from another channel and the night from
+// which all its calendars' nights are recorded (the latest of their
+// nights_recorded_from; null while one of them has none). For each booking, what PayPal
 // finished refunding of the payment that paid for it, what of it is still
 // being refunded or failed, and whether such a payment exists: one that took
 // money and was not refunded for not confirming the booking (kind
@@ -2164,10 +2208,12 @@ export const getRefundHistory = async (days, limit) => {
 // IDR comes with Xendit, P3-5). Payments from before PayPal (amount_minor
 // NULL) do not count.
 export const getRevenueReportRows = async (from, to) => {
-  const [villas, bookings, blocks] = await Promise.all([
+  const [villas, bookings, blocks, channelNights] = await Promise.all([
     pool.query(
       `SELECT v.villa_id, v.name,
-              EXISTS (SELECT 1 FROM external_calendars e WHERE e.villa_id = v.villa_id) AS has_channel_calendar
+              EXISTS (SELECT 1 FROM external_calendars e WHERE e.villa_id = v.villa_id) AS has_channel_calendar,
+              (SELECT CASE WHEN bool_or(e.nights_recorded_from IS NULL) THEN NULL ELSE MAX(e.nights_recorded_from) END
+                 FROM external_calendars e WHERE e.villa_id = v.villa_id) AS channel_recorded_from
          FROM (SELECT COALESCE(p.villa_id, c.villa_id) AS villa_id,
                       COALESCE(NULLIF(c.config->>'name', ''), p.title, p.villa_id, c.villa_id) AS name
                  FROM properties p
@@ -2206,9 +2252,21 @@ export const getRevenueReportRows = async (from, to) => {
         ORDER BY id`,
       [from, to],
     ),
+    pool.query(
+      `SELECT DISTINCT villa_id, night
+         FROM channel_nights
+        WHERE night >= $1::date AND night < $2::date
+        ORDER BY villa_id, night`,
+      [from, to],
+    ),
   ]);
   return {
-    villas: villas.rows.map((row) => ({ villaId: row.villa_id, name: row.name, hasChannelCalendar: row.has_channel_calendar })),
+    villas: villas.rows.map((row) => ({
+      villaId: row.villa_id,
+      name: row.name,
+      hasChannelCalendar: row.has_channel_calendar,
+      channelRecordedFrom: row.channel_recorded_from,
+    })),
     bookings: bookings.rows.map((row) => ({
       villaId: row.villa_id,
       checkIn: row.check_in_date,
@@ -2223,6 +2281,7 @@ export const getRevenueReportRows = async (from, to) => {
       hasPayment: row.has_payment,
     })),
     blocks: blocks.rows.map((row) => ({ villaId: row.villa_id, startDate: row.start_date, endDate: row.end_date, source: row.source })),
+    channelNights: channelNights.rows.map((row) => ({ villaId: row.villa_id, night: row.night })),
   };
 };
 

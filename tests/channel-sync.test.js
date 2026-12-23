@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { startTestEnv, daysFromNow } from "./helpers/testEnv.js";
 import { FeedError } from "../lib/icalFetch.js";
 import { createFakePayPal, fakeWebhookHeaders } from "../lib/payments/fake.js";
-import { parseCalendar, eventNights } from "../lib/ical.js";
+import { parseCalendar, eventNights, importedStays } from "../lib/ical.js";
 
 let env;
 let host;
@@ -253,6 +253,95 @@ test("past events are not imported; yesterday's night is kept", async () => {
   );
 });
 
+const channelNights = async (villaId) =>
+  (await env.pool.query("SELECT night, source, external_uid FROM channel_nights WHERE villa_id = $1 ORDER BY night, source", [villaId])).rows;
+const nightsRecordedFrom = async (calendarId) =>
+  (await env.pool.query("SELECT nights_recorded_from FROM external_calendars WHERE id = $1", [calendarId])).rows[0].nights_recorded_from;
+const DAY_MS = 24 * 60 * 60_000;
+// The sync of `text` as it runs `days` from now: that day at the villa, and
+// fetched then (syncExternalCalendar takes both from the clock).
+const syncOn = async ({ villaId, calendarId }, text, days, { releaseAll = false } = {}) => {
+  const db = await import("../db.js");
+  const today = daysFromNow(days);
+  const stays = importedStays(parseCalendar(text), today);
+  return db.applyCalendarImport({ villaId, calendarId, stays, fetchedAt: new Date(Date.now() + days * DAY_MS), today, releaseAll });
+};
+
+test("each sync records the passed nights its calendar blocked; they stay after the sync lets them go (#138)", async () => {
+  const stay = vevent("stay", daysFromNow(-3), daysFromNow(1));
+  const later = vevent("later", daysFromNow(2), daysFromNow(4));
+  const unseen = vevent("unseen", daysFromNow(10), daysFromNow(12));
+  const soon = vevent("soon", daysFromNow(30), daysFromNow(32));
+  const calendar = await villaWithFeed(ics(stay, later, soon));
+  const { villaId, calendarId } = calendar;
+  const source = `ical:${calendarId}`;
+  const night = (days, uid) => ({ night: daysFromNow(days), source, external_uid: uid });
+
+  // The first sync records yesterday's night, the first it keeps; nights
+  // before it never had. From then on every night is recorded.
+  assert.deepEqual(await channelNights(villaId), [night(-1, "stay")]);
+  assert.equal(await nightsRecordedFrom(calendarId), daysFromNow(-1));
+
+  // Tomorrow's sync no longer keeps the night before: it stays recorded, and
+  // tonight's, now passed, is added.
+  assert.deepEqual(await syncOn(calendar, ics(stay, later, soon), 1), { stays: 3, added: 1, removed: 1, holdsCancelled: 0 });
+  assert.deepEqual((await blockRows(villaId)).map((r) => [r.external_uid, r.start_date]), [
+    ["stay", daysFromNow(0)],
+    ["later", daysFromNow(2)],
+    ["soon", daysFromNow(30)],
+  ]);
+  assert.deepEqual(await channelNights(villaId), [night(-1, "stay"), night(0, "stay")]);
+
+  await syncOn(calendar, ics(stay, later, soon), 3);
+  assert.deepEqual(await channelNights(villaId), [night(-1, "stay"), night(0, "stay"), night(2, "later")]);
+  // The day after "later" checks out the channel no longer lists it: its
+  // last night, which the sync before showed, is recorded before it goes.
+  await syncOn(calendar, ics(unseen, soon), 4);
+  assert.deepEqual((await blockRows(villaId)).map((r) => r.external_uid), ["unseen", "soon"]);
+  assert.deepEqual(await channelNights(villaId), [night(-1, "stay"), night(0, "stay"), night(2, "later"), night(3, "later")]);
+
+  // After days without a sync, a stay last seen still to come and gone from
+  // the feed is not recorded: the channel may have let it go before its nights.
+  await syncOn(calendar, ics(soon), 15);
+  assert.deepEqual((await blockRows(villaId)).map((r) => r.external_uid), ["soon"]);
+  assert.equal((await channelNights(villaId)).length, 4);
+  assert.equal(await nightsRecordedFrom(calendarId), daysFromNow(-1), "kept from the first sync");
+});
+
+test("a sync held back for an empty feed records nothing; released, it records the nights the last sync showed (#138)", async () => {
+  // Two events of one calendar on the same nights: one row a night, and the
+  // sync does not fail.
+  const calendar = await villaWithFeed(ics(vevent("a", daysFromNow(-3), daysFromNow(2)), vevent("b", daysFromNow(-2), daysFromNow(1))));
+  const { villaId, calendarId } = calendar;
+  const source = `ical:${calendarId}`;
+  // Which event's UID a shared night keeps is not fixed.
+  assert.deepEqual((await channelNights(villaId)).map((r) => [r.night, r.source]), [[daysFromNow(-1), source]]);
+
+  assert.deepEqual(await syncOn(calendar, ics(), 1), { held: 1 });
+  assert.equal((await channelNights(villaId)).length, 1);
+  assert.equal((await blockRows(villaId)).length, 2, "held: nothing changed");
+
+  // Released two days on: tonight's night, which today's sync showed sold,
+  // is recorded; tomorrow's, last seen still to come, is not.
+  const released = await syncOn(calendar, ics(), 2, { releaseAll: true });
+  assert.equal(released.removed, 2);
+  assert.deepEqual((await channelNights(villaId)).map((r) => r.night), [daysFromNow(-1), daysFromNow(0)]);
+});
+
+test("removing a channel calendar keeps the nights it recorded, and records those its blocks showed sold (#138)", async () => {
+  const calendar = await villaWithFeed(ics(vevent("stay", daysFromNow(-3), daysFromNow(3))));
+  const { villaId, calendarId } = calendar;
+  const { deleteExternalCalendar } = await import("../db.js");
+  // Removed tomorrow, before its first sync of the day: tonight's night,
+  // which today's sync showed, is recorded too.
+  assert.deepEqual(await deleteExternalCalendar(villaId, calendarId, daysFromNow(1)), { removedStays: 1 });
+  assert.deepEqual(await blockRows(villaId), []);
+  assert.deepEqual((await channelNights(villaId)).map((r) => [r.night, r.source]), [
+    [daysFromNow(-1), `ical:${calendarId}`],
+    [daysFromNow(0), `ical:${calendarId}`],
+  ]);
+});
+
 test("a sync that fetched earlier than one already applied changes nothing, its error included", async () => {
   const { villaId, url, calendarId } = await villaWithFeed(ics(vevent("new", daysFromNow(70), daysFromNow(72))));
   const { applyCalendarImport, recordCalendarSyncError } = await import("../db.js");
@@ -265,6 +354,7 @@ test("a sync that fetched earlier than one already applied changes nothing, its 
   });
   assert.equal(stale, null);
   assert.deepEqual((await blockRows(villaId)).map((r) => r.external_uid), ["new"]);
+  assert.deepEqual(await channelNights(villaId), [], "records nothing");
   assert.ok(feeds.has(url));
 
   // A failure fetched before the success does not mark the calendar failing.

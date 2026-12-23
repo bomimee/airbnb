@@ -172,6 +172,40 @@ test("other channels' nights count from yesterday on; months before say theirs a
   assert.ok(yesterdayVilla.months[Number(yesterday.slice(5, 7)) - 1].channelNights >= 1);
 });
 
+test("other channels' recorded nights count after the sync lets them go; a villa is whole from the night its calendars were first recorded (#138)", async () => {
+  const villaId = await env.seedVilla({ price: 100 });
+  const recordedFrom = daysFromNow(-60);
+  const calendar = await env.pool.query(
+    "INSERT INTO external_calendars (villa_id, name, url, nights_recorded_from) VALUES ($1, 'Airbnb', 'https://example.test/r.ics', $2) RETURNING id",
+    [villaId, recordedFrom],
+  );
+  const night = daysFromNow(-30);
+  // The same night from two calendars, one of them removed since: once.
+  await env.pool.query(
+    `INSERT INTO channel_nights (villa_id, night, source, external_uid) VALUES ($1, $2, $3, 'a'), ($1, $2, 'ical:999999', 'b')`,
+    [villaId, night, `ical:${calendar.rows[0].id}`],
+  );
+  const villaIn = async (date) => {
+    const res = await report(`?year=${date.slice(0, 4)}`);
+    assert.equal(res.status, 200, res.text);
+    const villa = res.json.villas.find((v) => v.villaId === villaId);
+    return { villa, row: villa.months[Number(date.slice(5, 7)) - 1] };
+  };
+
+  const { villa, row } = await villaIn(night);
+  assert.equal(villa.channelKnownFrom, recordedFrom);
+  assert.equal(row.channelNights, 1);
+  assert.equal(row.channelComplete, true);
+  assert.equal((await villaIn(addDays(recordedFrom, -31))).row.channelComplete, false);
+
+  // A calendar not recorded yet: the villa is whole only from yesterday.
+  await env.pool.query("INSERT INTO external_calendars (villa_id, name, url) VALUES ($1, 'Booking.com', 'https://example.test/s.ics')", [villaId]);
+  const unrecorded = await villaIn(night);
+  assert.equal(unrecorded.villa.channelKnownFrom, daysFromNow(-1));
+  assert.equal(unrecorded.row.channelNights, 1);
+  assert.equal(unrecorded.row.channelComplete, false);
+});
+
 test("without a year it is this year at the villa", async () => {
   const res = await report();
   assert.equal(res.status, 200, res.text);

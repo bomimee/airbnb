@@ -267,7 +267,7 @@ router.delete("/api/properties/:villaId/ical/calendars/:calendarId", authenticat
   const input = validInput(res, calendarParamSchema, { calendarId: req.params.calendarId });
   if (!input) return;
   try {
-    const removed = await deleteExternalCalendar(villaId, input.calendarId);
+    const removed = await deleteExternalCalendar(villaId, input.calendarId, todayInVillaTz());
     if (!removed) return res.status(404).json({ error: "Channel calendar not found" });
     res.json({ success: true, removedStays: removed.removedStays });
   } catch (error) {

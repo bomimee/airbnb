@@ -115,6 +115,7 @@ const APP_TABLES = [
   "booking_guest_details",
   "booking_messages",
   "bookings",
+  "channel_nights",
   "competitor_listings",
   "date_pricing",
   "email_outbox",
@@ -1832,6 +1833,45 @@ test("033: an empty exchange_rates table, one row per currency other than USD; n
   });
 });
 
+test("034: an empty channel_nights table, one row per villa, night and calendar; calendars' nights_recorded_from NULL; no existing value changes (#138)", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("033"), ...quiet });
+    const calendar = await pool.query(
+      `INSERT INTO external_calendars (villa_id, name, url, last_synced_at) VALUES ('sunrise', 'Airbnb', 'https://example.test/a.ics', NOW()) RETURNING id`,
+    );
+    const source = `ical:${calendar.rows[0].id}`;
+    await pool.query(
+      `INSERT INTO availability_blocks (villa_id, start_date, end_date, source, external_uid) VALUES ('sunrise', '2026-12-22', '2026-12-25', $1, 'uid-1')`,
+      [source],
+    );
+    const before = await snapshot(pool);
+
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("034"), ...quiet })).applied, ["034_channel_nights.sql"]);
+    const after = await snapshot(pool);
+    for (const table of Object.keys(before)) {
+      assert.deepEqual(sameColumnsAs(after[table], before[table]), before[table], `${table}: no earlier value changes`);
+    }
+    assert.deepEqual((await pool.query("SELECT * FROM channel_nights")).rows, []);
+    assert.deepEqual((await pool.query("SELECT nights_recorded_from FROM external_calendars")).rows, [{ nights_recorded_from: null }]);
+
+    const insert = (night, src = source, uid = "uid-1") =>
+      pool.query("INSERT INTO channel_nights (villa_id, night, source, external_uid) VALUES ('sunrise', $1, $2, $3)", [night, src, uid]);
+    const refused = (error) => error.code === "23514";
+    await assert.rejects(insert("2026-12-22", "manual"), refused, "a calendar's nights only");
+    await assert.rejects(insert("2026-12-22", "ical:0"), refused, "a calendar id");
+    await assert.rejects(insert("2026-12-22", source, ""), refused, "a UID, when there is one");
+    await assert.rejects(insert("2026-12-22", source, "u".repeat(256)), refused, "UID length");
+    await insert("2026-12-22");
+    await insert("2026-12-22", "ical:999", null);
+    await assert.rejects(insert("2026-12-22", source, "uid-2"), (error) => error.code === "23505", "one row per villa, night and calendar");
+    const rows = (await pool.query("SELECT villa_id, night, source, recorded_at IS NOT NULL AS recorded FROM channel_nights ORDER BY source")).rows;
+    assert.deepEqual(rows, [
+      { villa_id: "sunrise", night: "2026-12-22", source, recorded: true },
+      { villa_id: "sunrise", night: "2026-12-22", source: "ical:999", recorded: true },
+    ]);
+  });
+});
+
 test("028 stops, changing nothing, when two accounts differ only in letter case (#90)", async () => {
   await withDatabase(async (pool) => {
     await runMigrations(pool, { dir: await migrationsUpTo("027"), ...quiet });
@@ -1882,6 +1922,7 @@ const PINNED_CHECKSUMS = {
   "031_site_settings.sql": "dba52ea2e06b146b12ba2daa2dcd4554322a84adca788edb29ab693a81270bfa",
   "032_site_contact_links.sql": "49d54c0ede942a60a1c2045efba0f2a099656719add0685022a4e7a00c39b1ac",
   "033_exchange_rates.sql": "a3ae9ba0b5f3e44bc8aa04ac43d48dbae50a02c1734491319c40accce5f283bf",
+  "034_channel_nights.sql": "e632450250bf57b39dbc6fcc378b3b7f7a5cfb0ef5946f4fa1874027ac8842ae",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {
