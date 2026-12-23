@@ -1956,6 +1956,25 @@ export const getBookingForPayment = async (bookingId) => {
   return result.rows[0] || null;
 };
 
+// A payment of the booking (other than `exceptPaymentId`), with no capture
+// recorded, whose capture call PayPal did not answer in the last `minutes`
+// (#140): PayPal may still be finishing it, so no other payment of the
+// booking starts or is captured meanwhile (#162). Its id and PayPal order id,
+// or null.
+export const unansweredCaptureOf = async (bookingId, minutes, { exceptPaymentId = null, db = pool } = {}) => {
+  const result = await db.query(
+    `SELECT id, provider_reference AS order_id FROM payments
+      WHERE booking_id = $1 AND ($3::bigint IS NULL OR id <> $3::bigint)
+        AND provider_capture_id IS NULL AND status = 'pending'
+        AND (metadata->>'capture_unanswered_at')::timestamptz > clock_timestamp() - make_interval(mins => $2)
+      ORDER BY (metadata->>'capture_unanswered_at')::timestamptz DESC
+      LIMIT 1`,
+    [bookingId, minutes, exceptPaymentId],
+  );
+  const row = result.rows[0];
+  return row ? { paymentId: row.id, orderId: row.order_id } : null;
+};
+
 // Whether another payment of the booking has a capture PayPal is still processing.
 export const hasCaptureInProgress = async (bookingId, exceptPaymentId = null, db = pool) => {
   const result = await db.query(

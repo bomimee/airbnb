@@ -36,6 +36,13 @@ const PAYMENT_IN_PROGRESS = {
   error: "PayPal is still processing an earlier payment for this booking. Please wait a few minutes instead of paying again.",
   code: "PAYMENT_IN_PROGRESS",
 };
+// A capture call of another order of the booking PayPal has not answered yet
+// (#162): sent with that order (`orderId`), which the payment page checks
+// instead of paying again.
+const PAYMENT_BEING_CHECKED = {
+  error: "We are still waiting for PayPal's answer about an earlier payment for this booking. Please check that payment instead of paying again.",
+  code: "PAYMENT_BEING_CHECKED",
+};
 const PROVIDER_UNREACHABLE = {
   error: "We could not get an answer from PayPal. Please try again in a moment; you will not be charged twice.",
   code: "PAYMENT_PROVIDER_ERROR",
@@ -69,6 +76,9 @@ router.post("/api/bookings/:id/paypal-order", authenticate, finishBeforeExit(asy
       return res.status(409).json({ error: "This booking is not waiting for payment.", code: "NOT_PAYABLE" });
     }
     if (result.outcome === "payment_in_progress") return res.status(409).json(PAYMENT_IN_PROGRESS);
+    if (result.outcome === "payment_unanswered") {
+      return res.status(409).json({ ...PAYMENT_BEING_CHECKED, orderId: result.unansweredOrderId });
+    }
     if (result.outcome === "dates_taken") return res.status(409).json(DATES_TAKEN);
     if (result.outcome === "hold_ending") {
       return res.status(409).json({
@@ -115,6 +125,7 @@ const CAPTURE_ANSWERS = {
   refused: [422, CAPTURE_REFUSED],
   not_approved: [409, { error: "The payment has not been approved in PayPal yet.", code: "ORDER_NOT_APPROVED" }],
   payment_in_progress: [409, PAYMENT_IN_PROGRESS],
+  payment_unanswered: [409, PAYMENT_BEING_CHECKED],
   review: [202, { message: "We are checking this payment with PayPal. The host will contact you about this booking.", code: "UNDER_REVIEW" }],
 };
 
@@ -139,7 +150,8 @@ router.post("/api/bookings/:id/paypal-capture", authenticate, finishBeforeExit(a
     const result = await captureOrderForBooking(providers.paymentAdapter, booking.id, input.orderId);
     const [status, body] = result.outcome === "capture_unconfirmed" && result.confirmable ? CAPTURE_UNCONFIRMED_LIVE : CAPTURE_ANSWERS[result.outcome];
     const current = bookingForGuest(await getBookingForPayment(booking.id));
-    res.status(status).json({ outcome: result.outcome, booking: current, ...body });
+    const orderToCheck = result.unansweredOrderId ? { orderId: result.unansweredOrderId } : {};
+    res.status(status).json({ outcome: result.outcome, booking: current, ...body, ...orderToCheck });
     deliverEmailsSoon();
   } catch (error) {
     // 503 when the villa's locks were busy: nothing was captured, try again.

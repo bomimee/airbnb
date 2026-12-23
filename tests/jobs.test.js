@@ -6,6 +6,7 @@ import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { startTestEnv, daysFromNow } from "./helpers/testEnv.js";
 import { createFakePayPal, fakeWebhookHeaders } from "../lib/payments/fake.js";
+import { CAPTURE_ANSWER_WAIT_MINUTES } from "../lib/payments/timing.js";
 
 let env;
 let server;
@@ -407,10 +408,23 @@ test("PayPal recheck: a capture call PayPal took without answering, found once t
 });
 
 test("PayPal recheck: a capture call PayPal took without answering, after another payment confirmed the booking, is the one refunded (#144)", async () => {
-  const { id, orderId, payment } = await unansweredCapture(true);
-  // The guest paid again with a new order, which confirmed the booking.
+  // Two tabs, each with an order made before either was paid. PayPal takes
+  // the first without answering; the second, captured once PayPal has had its
+  // time to answer about the first (#162), confirms the booking.
+  const id = await hold(guest, 20);
+  const orderId = await order(guest, id);
   const second = await order(guest, id);
   assert.notEqual(second, orderId);
+  paypal.nextCapture({ error: { kind: "unknown" }, afterEffect: true });
+  assert.equal((await capture(guest, id, orderId)).status, 502);
+  const payment = await paymentOf(id);
+  assert.ok(payment.metadata.capture_unanswered_at);
+  const early = await capture(guest, id, second);
+  assert.deepEqual([early.status, early.json.code, early.json.orderId], [409, "PAYMENT_BEING_CHECKED", orderId], early.text);
+  await env.pool.query(
+    "UPDATE payments SET metadata = metadata || jsonb_build_object('capture_unanswered_at', NOW() - make_interval(mins => $2 + 1)) WHERE id = $1",
+    [payment.id, CAPTURE_ANSWER_WAIT_MINUTES],
+  );
   const paid = await capture(guest, id, second);
   assert.equal(paid.json.outcome, "confirmed", paid.text);
 

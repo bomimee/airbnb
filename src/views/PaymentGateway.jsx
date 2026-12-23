@@ -328,6 +328,16 @@ export default function PaymentGateway() {
     }
   }, [phase, shownBookingId]);
 
+  // A capture call of an earlier order of the booking (another tab's) has had
+  // no answer yet, and PayPal may still take that money (#162): the page
+  // checks that order (Check the payment) instead of letting the guest pay
+  // again. Without one, it watches the booking.
+  const checkEarlierPayment = useCallback((orderId) => {
+    lastOrderRef.current = orderId ?? null;
+    setMessage("We have not had an answer about an earlier payment for this booking yet.");
+    setPhase(orderId ? "uncertain" : "processing");
+  }, []);
+
   // What the server answered to a capture of `orderId`. An answer about an
   // order the page has moved on from (a new order since) is not about this
   // payment, and changes nothing (#145).
@@ -368,6 +378,10 @@ export default function PaymentGateway() {
         setPhase("uncertain");
         return undefined;
       }
+      if (data.code === "PAYMENT_BEING_CHECKED") {
+        checkEarlierPayment(data.orderId);
+        return undefined;
+      }
       if (data.code === "PAYMENT_IN_PROGRESS") {
         setMessage(data.error);
         setPhase("processing");
@@ -384,7 +398,7 @@ export default function PaymentGateway() {
       setPhase("failed");
       return undefined;
     },
-    [refreshMyBookings],
+    [refreshMyBookings, checkEarlierPayment],
   );
 
   const capture = useCallback(
@@ -486,7 +500,14 @@ export default function PaymentGateway() {
               setPhase("unavailable");
               throw stop(res.data.code);
             }
+            if (res.data.code === "PAYMENT_BEING_CHECKED") {
+              checkEarlierPayment(res.data.orderId);
+              throw stop(res.data.code);
+            }
+            // The booking is watched, not an order this page made before
+            // (#162 review): that one may be approved and still uncaptured.
             if (res.data.code === "PAYMENT_IN_PROGRESS") {
+              lastOrderRef.current = null;
               setMessage(res.data.error);
               setPhase("processing");
               throw stop(res.data.code);
@@ -523,7 +544,7 @@ export default function PaymentGateway() {
       buttonsRef.current?.close?.();
       buttonsRef.current = null;
     };
-  }, [paypalConfig, hasHold, detailsGiven, requestHold, apiRequest, capture, settle]);
+  }, [paypalConfig, hasHold, detailsGiven, requestHold, apiRequest, capture, settle, checkEarlierPayment]);
 
   // Where the details form starts when the hold has none yet.
   const needsDetailsStart = phase === "ready" && hasHold && !detailsGiven && detailsStart === undefined;

@@ -751,3 +751,50 @@ test("a booking page is not shown to the next account signed in while theirs loa
     await page.unroute("**/api/bookings/by-number/**");
   });
 });
+
+// Another tab's capture call has had no answer yet (#162): the server starts
+// no order and names that tab's order, which the page checks instead of
+// letting the guest pay again. The server's refusal is given here, with an
+// order made on the server for the booking as the other tab's.
+test("a payment another tab made that has no answer yet is checked, not paid again (#162)", async ({ page }) => {
+  const checkIn = addDays(todayInVillaTz(), 160);
+  const checkOut = addDays(checkIn, 2);
+  const payButton = page.getByRole("button", { name: "Pay with the PayPal stand-in" });
+  let earlierOrder;
+  const captured = [];
+
+  await test.step("hold a stay and give who is coming", () => holdWithDetails(page, checkIn, checkOut, "E2E Other Tab Guest"));
+
+  await test.step("paying again starts no order: the earlier payment is to be checked", async () => {
+    await page.route("**/api/bookings/*/paypal-order", async (route) => {
+      if (route.request().method() === "OPTIONS") return route.continue();
+      const made = await page.request.post(route.request().url(), {
+        headers: { authorization: route.request().headers().authorization },
+        data: {},
+      });
+      earlierOrder = (await made.json()).orderId;
+      return reply(route, 409, {
+        error: "We are still waiting for PayPal's answer about an earlier payment for this booking. Please check that payment instead of paying again.",
+        code: "PAYMENT_BEING_CHECKED",
+        orderId: earlierOrder,
+      });
+    });
+    await answerCapture(page, (route) => {
+      captured.push(route.request().postDataJSON().orderId);
+      return route.continue();
+    });
+    await payButton.click();
+    await expect(
+      page.getByText("We have not had an answer about an earlier payment for this booking yet. Please do not pay again: check the payment instead."),
+    ).toBeVisible();
+    await expect(payButton).toBeHidden();
+    await expect(page.getByText(/PayPal ran into a problem/)).toHaveCount(0);
+    expect(captured).toEqual([]);
+  });
+
+  await test.step("checking asks about the earlier order, whose payment confirms the booking", async () => {
+    await page.getByRole("button", { name: "Check the payment" }).click();
+    await expect(page.getByRole("heading", { name: "Booking confirmed" })).toBeVisible();
+    expect(captured).toEqual([earlierOrder]);
+  });
+});

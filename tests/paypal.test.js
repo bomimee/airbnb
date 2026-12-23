@@ -54,6 +54,15 @@ const paymentsOf = (id) => row("SELECT * FROM payments WHERE booking_id = $1 ORD
 const refundsOf = (id) => row("SELECT * FROM refunds WHERE booking_id = $1 ORDER BY id", [id]);
 const expireHold = (id) => env.pool.query("UPDATE bookings SET hold_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1", [id]);
 const callsOf = (method) => paypal.calls.filter((call) => call.method === method);
+// The booking's capture calls with no answer, as if PayPal had had its time
+// to answer them (CAPTURE_ANSWER_WAIT_MINUTES, #140, #162).
+const pastAnswerWait = (bookingId) =>
+  env.pool.query(
+    `UPDATE payments
+        SET metadata = metadata || jsonb_build_object('capture_unanswered_at', NOW() - make_interval(mins => $2 + 1))
+      WHERE booking_id = $1 AND metadata ? 'capture_unanswered_at'`,
+    [bookingId, CAPTURE_ANSWER_WAIT_MINUTES],
+  );
 
 test("pay with PayPal: the order is for the server's total, the capture confirms the booking", async () => {
   const booking = await hold();
@@ -672,12 +681,20 @@ test("after a capture with no answer, a hold that ended is not told 'not charged
   // Its hold ends, so the guest can hold another stay (#152).
   await expireHold(taken.booking.id);
 
-  // Another payment confirmed the booking meanwhile: it is paid, and this one
-  // is refunded if it lands.
-  const twice = await unanswered();
-  const other = (await order(twice.booking)).json.orderId;
-  assert.equal((await capture(twice.booking, other)).json.outcome, "confirmed");
-  const paid = await capture(twice.booking, twice.orderId);
+  // Another payment confirmed the booking meanwhile, with an order made
+  // before the call (another tab; none is made after it, #162): it is paid,
+  // and this one is refunded if it lands.
+  const twiceBooking = await hold();
+  const twiceOrder = (await order(twiceBooking)).json.orderId;
+  const other = (await order(twiceBooking)).json.orderId;
+  paypal.nextCapture({ error: { kind: "unknown" } });
+  assert.equal((await capture(twiceBooking, twiceOrder)).status, 502);
+  // Not captured while PayPal may still be taking the first (#162), but once
+  // PayPal has had its time to answer.
+  assert.equal((await capture(twiceBooking, other)).json.code, "PAYMENT_BEING_CHECKED");
+  await pastAnswerWait(twiceBooking.id);
+  assert.equal((await capture(twiceBooking, other)).json.outcome, "confirmed");
+  const paid = await capture(twiceBooking, twiceOrder);
   assert.equal(paid.json.code, "ALREADY_PAID", paid.text);
   assert.doesNotMatch(paid.json.error, /not taken|not been charged/);
 
@@ -1038,6 +1055,70 @@ test("a guest whose payment PayPal may still be taking holds no other stay until
   await refused(nextDay, nextDay + 2);
   await expireHold(ended.id);
   assert.equal((await bookingRow((await hold()).id)).booking_status, "pending");
+});
+
+test("no other PayPal order of a booking starts or is captured while a capture call of it may still be finishing (#162)", async () => {
+  // Two tabs on one booking, each with an order. A capture call of the first
+  // gets no answer; the other tab knows nothing of it.
+  const booking = await hold();
+  const firstOrder = (await order(booking)).json.orderId;
+  const secondOrder = (await order(booking)).json.orderId;
+  paypal.nextCapture({ error: { kind: "unknown" } });
+  assert.equal((await capture(booking, firstOrder)).status, 502);
+
+  // Paying again starts no order: the page is sent to check the first.
+  const ordersBefore = callsOf("createOrder").length;
+  const again = await order(booking);
+  assert.equal(again.status, 409, again.text);
+  assert.equal(again.json.code, "PAYMENT_BEING_CHECKED");
+  assert.equal(again.json.orderId, firstOrder);
+  assert.match(again.json.error, /answer/);
+  assert.equal(callsOf("createOrder").length, ordersBefore, "PayPal was not asked for another order");
+  assert.equal((await paymentsOf(booking.id)).length, 2, "no third payment row");
+
+  // The order the other tab made before the call is not captured either.
+  const capturesBefore = callsOf("captureOrder").length;
+  const early = await capture(booking, secondOrder);
+  assert.equal(early.status, 409, early.text);
+  assert.equal(early.json.code, "PAYMENT_BEING_CHECKED");
+  assert.equal(early.json.orderId, firstOrder);
+  assert.equal(callsOf("captureOrder").length, capturesBefore, "PayPal was not asked to capture it");
+  assert.equal((await bookingRow(booking.id)).booking_status, "pending");
+
+  // Checking the first order asks PayPal about it again, and finds the payment.
+  const checked = await capture(booking, firstOrder);
+  assert.equal(checked.json.outcome, "confirmed", checked.text);
+  assert.deepEqual((await paymentsOf(booking.id)).map((p) => p.status), ["succeeded", "pending"]);
+
+  // Once PayPal has had its time to answer, the guest may pay.
+  const waited = await hold();
+  const waitedOrder = (await order(waited)).json.orderId;
+  paypal.nextCapture({ error: { kind: "unknown" } });
+  assert.equal((await capture(waited, waitedOrder)).status, 502);
+  assert.equal((await order(waited)).json.code, "PAYMENT_BEING_CHECKED");
+  await pastAnswerWait(waited.id);
+  assert.equal((await order(waited)).status, 201);
+
+  // A definite no answers the call: the guest may pay again at once.
+  const refused = await hold();
+  const refusedOrder = (await order(refused)).json.orderId;
+  paypal.nextCapture({ error: { kind: "unknown" } });
+  assert.equal((await capture(refused, refusedOrder)).status, 502);
+  paypal.nextCapture({ error: { issue: "PAYMENT_DENIED", status: 422, kind: "declined" } });
+  assert.equal((await capture(refused, refusedOrder)).json.code, "PAYMENT_DECLINED");
+  assert.equal((await order(refused)).status, 201);
+
+  // A payment PayPal refused once, captured again with no answer, waits on
+  // PayPal again (#159): no other order meanwhile.
+  const retried = await hold();
+  const retriedOrder = (await order(retried)).json.orderId;
+  paypal.nextCapture({ error: { status: 422, issue: "MAX_NUMBER_OF_PAYMENT_ATTEMPTS_EXCEEDED", kind: "rejected" } });
+  assert.equal((await capture(retried, retriedOrder)).status, 422);
+  paypal.nextCapture({ error: { kind: "unknown" } });
+  assert.equal((await capture(retried, retriedOrder)).status, 502);
+  const blocked = await order(retried);
+  assert.equal(blocked.json.code, "PAYMENT_BEING_CHECKED", blocked.text);
+  assert.equal(blocked.json.orderId, retriedOrder);
 });
 
 test("checks sent all at once about a capture PayPal is processing share one PayPal lookup (#150)", async () => {
