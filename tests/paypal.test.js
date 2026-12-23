@@ -1057,6 +1057,83 @@ test("a guest whose payment PayPal may still be taking holds no other stay until
   assert.equal((await bookingRow((await hold()).id)).booking_status, "pending");
 });
 
+test("a capture PayPal answers DECLINED answers an earlier call with none, and is paid again under a new request id (#161)", async () => {
+  const booking = await hold();
+  const orderId = (await order(booking)).json.orderId;
+  // A call with no answer, then one PayPal answers with a declined capture.
+  paypal.nextCapture({ error: { kind: "unknown" } });
+  assert.equal((await capture(booking, orderId)).status, 502);
+  paypal.nextCapture({ status: "DECLINED" });
+  const declined = await capture(booking, orderId);
+  assert.equal(declined.json.code, "PAYMENT_DECLINED", declined.text);
+  const [payment] = await paymentsOf(booking.id);
+  assert.equal(payment.status, "failed");
+  assert.equal(payment.metadata.capture_unanswered_at, undefined, "the declined answer answers the earlier call");
+
+  const [declinedCapture] = payment.metadata.declined_capture_ids;
+  assert.ok(declinedCapture);
+
+  // Paying again with the order asks PayPal under a new request id, so PayPal
+  // does not hand back the declined answer it keeps for the old one. That
+  // call gets no answer either.
+  paypal.nextCapture({ error: { kind: "unknown" } });
+  assert.equal((await capture(booking, orderId)).status, 502);
+  const waiting = (await paymentsOf(booking.id))[0];
+  assert.equal(waiting.status, "pending");
+  assert.ok(waiting.metadata.capture_unanswered_at);
+
+  // The declined capture's webhook, late or sent again, says nothing of that
+  // call: the call stays one PayPal has not answered, under its request id.
+  const late = await webhook(paypal.captureEvent(orderId, { type: "PAYMENT.CAPTURE.DENIED", captureId: declinedCapture }));
+  assert.equal(late.status, 200);
+  const after = (await paymentsOf(booking.id))[0];
+  assert.equal(after.status, "pending");
+  assert.equal(after.metadata.capture_unanswered_at, waiting.metadata.capture_unanswered_at);
+  assert.equal(after.metadata.capture_attempt, waiting.metadata.capture_attempt);
+
+  // Checking asks again under that call's request id, and finds the payment.
+  const paid = await capture(booking, orderId);
+  assert.equal(paid.json.outcome, "confirmed", paid.text);
+  const [, declinedCall, unansweredCall, paidCall] = callsOf("captureOrder").filter((call) => call.orderId === orderId);
+  assert.notEqual(unansweredCall.requestId, declinedCall.requestId);
+  assert.equal(paidCall.requestId, unansweredCall.requestId);
+});
+
+test("an order PayPal shows only a declined capture of, recorded already, is let go as not captured (#161)", async () => {
+  const booking = await hold();
+  const orderId = (await order(booking)).json.orderId;
+  paypal.nextCapture({ status: "DECLINED" });
+  assert.equal((await capture(booking, orderId)).json.code, "PAYMENT_DECLINED");
+  // Another tab checks the order, and the call gets no answer.
+  paypal.nextCapture({ error: { kind: "unknown" } });
+  assert.equal((await capture(booking, orderId)).status, 502);
+
+  // PayPal shows only the declined capture: the recheck job counts it as no
+  // capture of that call.
+  const { recheckUnansweredCapture } = await import("../lib/payments/checkout.js");
+  assert.equal((await recheckUnansweredCapture(paypal, booking.id, orderId)).outcome, "not_captured");
+  assert.equal((await paymentsOf(booking.id))[0].status, "pending");
+
+  // PayPal refuses the call: with only the declined capture to show, a definite no.
+  paypal.nextCapture({ error: { issue: "UNPROCESSABLE_ENTITY", status: 422, kind: "rejected" } });
+  const refused = await capture(booking, orderId);
+  assert.equal(refused.json.code, "PAYMENT_NOT_COMPLETED", refused.text);
+  let [payment] = await paymentsOf(booking.id);
+  assert.equal(payment.status, "failed");
+  assert.equal(payment.metadata.capture_unanswered_at, undefined);
+
+  // PayPal says the order was captured already, and shows only the declined
+  // capture: the order cannot be paid, a definite no.
+  paypal.nextCapture({ error: { issue: "ORDER_ALREADY_CAPTURED", status: 422 } });
+  const already = await capture(booking, orderId);
+  assert.equal(already.json.code, "PAYMENT_DECLINED", already.text);
+  [payment] = await paymentsOf(booking.id);
+  assert.equal(payment.status, "failed");
+  assert.equal(payment.metadata.capture_unanswered_at, undefined);
+  // Nothing holds the guest back from paying with a new order (#162).
+  assert.equal((await order(booking)).status, 201);
+});
+
 test("no other PayPal order of a booking starts or is captured while a capture call of it may still be finishing (#162)", async () => {
   // Two tabs on one booking, each with an order. A capture call of the first
   // gets no answer; the other tab knows nothing of it.

@@ -59,6 +59,13 @@ test("a capture confirms a live hold once; anything else that took money is refu
 
   assert.equal(decideCapture({ booking: live, payment, capture: { ...completed, status: "PENDING" } }).action, "record_pending");
   assert.equal(decideCapture({ booking: live, payment, capture: { ...completed, status: "DECLINED" } }).action, "record_failed");
+  // A declined capture recorded already changes nothing (#161); another one does.
+  const declinedBefore = { ...payment, metadata: { declined_capture_ids: ["CAP0"] } };
+  assert.deepEqual(decideCapture({ booking: live, payment: declinedBefore, capture: { ...completed, id: "CAP0", status: "DECLINED" } }), {
+    action: "none",
+    outcome: "capture_declined",
+  });
+  assert.equal(decideCapture({ booking: live, payment: declinedBefore, capture: { ...completed, id: "CAP2", status: "DECLINED" } }).action, "record_failed");
   assert.equal(decideCapture({ booking: live, payment, capture: { ...completed, status: "REFUNDED" } }).action, "needs_attention");
   // A capture still pending at PayPal that later completes confirms then.
   const pendingRecorded = { ...payment, provider_capture_id: "CAP1" };

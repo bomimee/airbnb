@@ -2036,6 +2036,22 @@ export const noteCaptureRefused = async (client, paymentId) => {
   );
 };
 
+// A declined capture PayPal reported for the payment (#161): a definite no,
+// as noteCaptureRefused records one, with the capture kept in
+// declined_capture_ids so a later report of it changes nothing.
+export const noteCaptureDeclined = async (client, paymentId, captureId) => {
+  await client.query(
+    `UPDATE payments
+        SET metadata = (metadata - 'capture_unanswered_at')
+                       || jsonb_build_object(
+                            'capture_attempt', COALESCE((metadata->>'capture_attempt')::int, 0) + 1,
+                            'declined_capture_ids', COALESCE(metadata->'declined_capture_ids', '[]'::jsonb) || to_jsonb($2::text)),
+            updated_at = NOW()
+      WHERE id = $1`,
+    [paymentId, captureId],
+  );
+};
+
 // A capture call of the payment that got no answer: PayPal may still finish
 // it (PLAN #140). Kept in its metadata, by the database clock.
 export const noteCaptureUnanswered = async (client, paymentId) => {
