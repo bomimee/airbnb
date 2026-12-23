@@ -27,6 +27,7 @@ import { todayInVillaTz } from "../lib/dates.js";
 import { guestDetailsEditable, readGuestDetails } from "../lib/guestDetails.js";
 import { isAnswerError } from "../lib/httpErrors.js";
 import { bookingAccessEmail } from "../lib/mailer/templates.js";
+import { CAPTURE_ANSWER_WAIT_MINUTES } from "../lib/payments/checkout.js";
 import { LIMITS } from "../lib/rateLimits.js";
 import { STAY_TIMES } from "../lib/site.js";
 import {
@@ -212,11 +213,12 @@ const cancellationTermsOf = async (booking) => {
 // What the booking page shows: the stay, what it cost (the quote the hold
 // kept; null for bookings from before #62), its cancellation terms, its
 // payments and refunds, and the check-in times. No guest contact details and
-// no payment provider ids.
+// no payment provider ids. `paymentBeingChecked`: PayPal has not answered
+// about a payment yet, for as long as the payment page says so (#143).
 const bookingPageOf = async (booking) => {
   const [config, money, terms] = await Promise.all([
     getVillaConfig(booking.villa_id),
-    getBookingMoney(booking.id),
+    getBookingMoney(booking.id, { answerWaitMinutes: CAPTURE_ANSWER_WAIT_MINUTES }),
     cancellationTermsOf(booking),
   ]);
   return {
@@ -238,6 +240,7 @@ const bookingPageOf = async (booking) => {
     ...terms,
     payments: money.payments.map(paymentView),
     refunds: money.refunds.map((refund) => ({ ...refundView(refund), kind: refund.kind, createdAt: refund.created_at })),
+    paymentBeingChecked: money.paymentBeingChecked,
     stay: STAY_TIMES,
   };
 };

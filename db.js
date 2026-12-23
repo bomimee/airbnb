@@ -2455,7 +2455,18 @@ export const findBookingByNumberAndEmail = async (bookingNumber, email) => {
 // The money of a booking, for its page: payments that took money (or are
 // taking it: a capture PayPal is still processing), and every refund, oldest
 // first. Orders the guest never paid are left out.
-export const getBookingMoney = async (bookingId) => {
+// `paymentBeingChecked`: a payment of the booking whose capture call PayPal
+// did not answer in the last `answerWaitMinutes`, and that has no capture
+// recorded: PayPal may still have taken the money (#140, #143).
+export const getBookingMoney = async (bookingId, { answerWaitMinutes = 0 } = {}) => {
+  const checking = await pool.query(
+    `SELECT EXISTS (
+       SELECT 1 FROM payments
+        WHERE booking_id = $1 AND provider_capture_id IS NULL AND status = 'pending'
+          AND (metadata->>'capture_unanswered_at')::timestamptz > clock_timestamp() - make_interval(mins => $2)
+     ) AS checking`,
+    [bookingId, answerWaitMinutes],
+  );
   const payments = await pool.query(
     `SELECT id, provider, status, amount, amount_minor, currency, created_at
        FROM payments
@@ -2470,7 +2481,7 @@ export const getBookingMoney = async (bookingId) => {
       ORDER BY id`,
     [bookingId],
   );
-  return { payments: payments.rows, refunds: refunds.rows };
+  return { payments: payments.rows, refunds: refunds.rows, paymentBeingChecked: checking.rows[0].checking === true };
 };
 
 // A link that opens the booking once (booking_access_links). Only the token's
