@@ -825,6 +825,134 @@ test("a slow PayPal capture: others wait at most a few seconds, a cancel meanwhi
   assert.equal((await bookingRow(booking.id)).booking_status, "confirmed");
 });
 
+test("asking about a capture PayPal is still processing holds no lock while PayPal answers (#145)", async () => {
+  const booking = await hold();
+  const orderId = (await order(booking)).json.orderId;
+  paypal.nextCapture({ status: "PENDING" });
+  assert.equal((await capture(booking, orderId)).status, 202);
+
+  // The payment page asks again; PayPal is slow to answer.
+  let reachedPayPal;
+  const atPayPal = new Promise((resolve) => {
+    reachedPayPal = resolve;
+  });
+  paypal.nextGetOrderCapture({ delayMs: 4000, onStart: () => reachedPayPal() });
+  let asked = false;
+  const asking = capture(booking, orderId).then((res) => {
+    asked = true;
+    return res;
+  });
+  await atPayPal;
+
+  // Another guest holds other nights of the villa meanwhile, without waiting
+  // for PayPal's answer.
+  const started = Date.now();
+  const other = await hold(await env.createUser());
+  assert.ok(other.id);
+  assert.equal(asked, false, "held before PayPal answered");
+  assert.ok(Date.now() - started < 3000, `waited ${Date.now() - started} ms`);
+
+  // PayPal finishes before it answers: the answer it gave before the locks
+  // confirms the booking, without asking PayPal again under them.
+  paypal.orders.get(orderId).capture.status = "COMPLETED";
+  const res = await asking;
+  assert.equal(res.json.outcome, "confirmed", res.text);
+  assert.equal(callsOf("getOrderCapture").length, 1);
+  assert.equal(callsOf("captureOrder").length, 1);
+  const booking2 = await bookingRow(booking.id);
+  assert.deepEqual([booking2.booking_status, booking2.payment_status], ["confirmed", "paid"]);
+  assert.equal((await paymentsOf(booking.id))[0].status, "succeeded");
+});
+
+test("asking again about a capture call with no answer, once the hold has ended, holds no lock while PayPal answers (#145)", async () => {
+  const booking = await hold();
+  const orderId = (await order(booking)).json.orderId;
+  paypal.nextCapture({ error: { kind: "unknown" } });
+  assert.equal((await capture(booking, orderId)).status, 502);
+  await expireHold(booking.id);
+  const other = await env.createUser();
+
+  let reachedPayPal;
+  const atPayPal = new Promise((resolve) => {
+    reachedPayPal = resolve;
+  });
+  paypal.nextGetOrderCapture({ delayMs: 4000, onStart: () => reachedPayPal() });
+  let asked = false;
+  const asking = capture(booking, orderId).then((res) => {
+    asked = true;
+    return res;
+  });
+  await atPayPal;
+  const started = Date.now();
+  assert.ok((await hold(other)).id);
+  assert.equal(asked, false, "held before PayPal answered");
+  assert.ok(Date.now() - started < 3000, `waited ${Date.now() - started} ms`);
+
+  // PayPal shows no capture yet, a minute after the call: still being checked.
+  const res = await asking;
+  assert.equal(res.status, 202, res.text);
+  assert.equal(res.json.code, "CAPTURE_UNCONFIRMED");
+  assert.equal(callsOf("getOrderCapture").length, 1, "asked once, before the locks");
+  assert.equal(callsOf("captureOrder").length, 1);
+});
+
+test("\"not charged\" after a hold ended rests on PayPal's answer under the locks, not the one from before them (#145)", async () => {
+  const booking = await hold();
+  const orderId = (await order(booking)).json.orderId;
+  paypal.nextCapture({ error: { kind: "unknown" } });
+  assert.equal((await capture(booking, orderId)).status, 502);
+  await expireHold(booking.id);
+  // Past the wait for the unanswered call (#140).
+  await env.pool.query(
+    "UPDATE payments SET metadata = metadata || jsonb_build_object('capture_unanswered_at', NOW() - INTERVAL '16 minutes') WHERE booking_id = $1",
+    [booking.id],
+  );
+  // PayPal shows no capture before the locks; the order is captured just
+  // after (another call of it finishing), as the answer under them shows.
+  paypal.nextGetOrderCapture({});
+  paypal.nextGetOrderCapture({ onStart: () => paypal.captureBehindTheScenes(orderId) });
+  const res = await capture(booking, orderId);
+  assert.equal(res.json.code, "NOT_CONFIRMED", res.text);
+  assert.equal(callsOf("getOrderCapture").length, 2);
+  const refunds = await refundsOf(booking.id);
+  assert.deepEqual(
+    refunds.map((refund) => [refund.kind, Number(refund.amount_minor)]),
+    [["unconfirmed_payment", 27400]],
+  );
+
+  // Never captured: not charged, after asking PayPal under the locks too.
+  const another = await hold();
+  const anotherOrder = (await order(another)).json.orderId;
+  await expireHold(another.id);
+  const before = callsOf("getOrderCapture").length;
+  const notCharged = await capture(another, anotherOrder);
+  assert.equal(notCharged.json.code, "HOLD_EXPIRED", notCharged.text);
+  assert.equal(callsOf("getOrderCapture").length - before, 2);
+});
+
+test("a capture settled by its webhook while PayPal is asked before the locks is answered from the record (#145)", async () => {
+  const booking = await hold();
+  const orderId = (await order(booking)).json.orderId;
+  paypal.nextCapture({ status: "PENDING" });
+  assert.equal((await capture(booking, orderId)).status, 202);
+
+  // The webhook says the capture completed, and is recorded, while the
+  // page's check waits on PayPal, whose answer is from before (PENDING).
+  let settledMeanwhile;
+  paypal.nextGetOrderCapture({
+    onStart: async () => {
+      settledMeanwhile = await webhook(paypal.captureEvent(orderId));
+    },
+  });
+  const res = await capture(booking, orderId);
+  assert.equal(settledMeanwhile.json.outcome, "confirmed");
+  assert.equal(res.json.outcome, "confirmed", res.text);
+  assert.equal(callsOf("getOrderCapture").length, 1, "not asked again under the locks");
+  const row2 = await bookingRow(booking.id);
+  assert.deepEqual([row2.booking_status, row2.payment_status], ["confirmed", "paid"]);
+  assert.equal((await refundsOf(booking.id)).length, 0);
+});
+
 test("a price with cents holds the same stay once, not again on every click", async () => {
   const centsVilla = await env.seedVilla({ price: 99.99 });
   const body = { villaId: centsVilla, checkInDate: daysFromNow(400), checkOutDate: daysFromNow(403), guests: 2 };

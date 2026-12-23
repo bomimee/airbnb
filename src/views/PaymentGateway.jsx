@@ -264,8 +264,9 @@ export default function PaymentGateway() {
       // A payment this browser sent for the booking and never heard back
       // about: check it before offering to pay again.
       const unsettled = readUnsettled(found.id);
+      // An order of a booking shown before is not this one's (#145 review).
+      lastOrderRef.current = unsettled;
       if (unsettled) {
-        lastOrderRef.current = unsettled;
         setMessage("We have not had an answer about your last payment for this booking yet.");
         setPhase("uncertain");
         return;
@@ -314,9 +315,12 @@ export default function PaymentGateway() {
     }
   }, [phase, shownBookingId]);
 
-  // What the server answered to a capture.
+  // What the server answered to a capture of `orderId`. An answer about an
+  // order the page has moved on from (a new order since) is not about this
+  // payment, and changes nothing (#145).
   const settle = useCallback(
-    (res, actions) => {
+    (res, actions, orderId) => {
+      if (orderId !== lastOrderRef.current) return undefined;
       const { status, data } = res;
       if (status === 200) {
         setBooking(data.booking);
@@ -471,7 +475,7 @@ export default function PaymentGateway() {
           onApprove: async (data, actions) => {
             setPhase("paying");
             lastOrderRef.current = data.orderID;
-            return settle(await capture(data.orderID), actions);
+            return settle(await capture(data.orderID), actions, data.orderID);
           },
           onCancel: () => setError("Payment cancelled. Your dates stay held until the timer runs out."),
           onError: () =>
@@ -511,12 +515,16 @@ export default function PaymentGateway() {
   useEffect(() => {
     if (phase !== "processing" || !bookingId) return undefined;
     let tries = 0;
-    const timer = setInterval(async () => {
+    let stopped = false;
+    let timer;
+    const check = async () => {
       tries += 1;
       if (lastOrderRef.current) {
-        const checked = await capture(lastOrderRef.current);
+        const orderId = lastOrderRef.current;
+        const checked = await capture(orderId);
+        if (stopped) return;
         if (checked.status !== 202 && checked.data.code !== "PAYMENT_IN_PROGRESS") {
-          settle(checked, null);
+          settle(checked, null, orderId);
           return;
         }
         if (tries >= 24) {
@@ -542,6 +550,7 @@ export default function PaymentGateway() {
         return;
       }
       const res = await apiRequest(`/api/bookings/${bookingId}`);
+      if (stopped) return;
       if (res.ok && res.data.booking.booking_status === "confirmed") {
         setBooking(res.data.booking);
         setPhase("confirmed");
@@ -553,15 +562,29 @@ export default function PaymentGateway() {
         setMessage("PayPal is still processing the payment. We will confirm the booking as soon as it completes; check My Bookings later.");
         setPhase("failed");
       }
-    }, 5000);
-    return () => clearInterval(timer);
+    };
+    // Each check goes 5 seconds after the one before has its answer, never
+    // while it waits: the server asks PayPal for each (#145).
+    const checkThenWait = async () => {
+      try {
+        await check();
+      } finally {
+        if (!stopped) timer = setTimeout(checkThenWait, 5000);
+      }
+    };
+    timer = setTimeout(checkThenWait, 5000);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
   }, [phase, bookingId, apiRequest, capture, settle, refreshMyBookings]);
 
   // Asks about the payment again. Its own phase: the PayPal buttons stay
   // hidden while the answer is awaited (#141).
   const checkAgain = async () => {
     setPhase("checking");
-    settle(await capture(lastOrderRef.current), null);
+    const orderId = lastOrderRef.current;
+    settle(await capture(orderId), null, orderId);
   };
 
   const holdAgain = async () => {

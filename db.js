@@ -1908,6 +1908,15 @@ export const lockPaymentForOrder = async (client, bookingId, orderId) => {
   return result.rows[0] || null;
 };
 
+// The same row, not locked: what a caller reads before taking the locks.
+export const findPaymentForOrder = async (bookingId, orderId) => {
+  const result = await pool.query(
+    "SELECT * FROM payments WHERE provider = 'paypal' AND provider_reference = $1 AND booking_id = $2",
+    [orderId, bookingId],
+  );
+  return result.rows[0] || null;
+};
+
 export const lockPaymentById = async (client, paymentId) => {
   const result = await client.query("SELECT * FROM payments WHERE id = $1 FOR UPDATE", [paymentId]);
   return result.rows[0] || null;

@@ -518,3 +518,49 @@ test("a payment PayPal turns down when checked can be paid again (#146)", async 
     await expect(page.getByRole("heading", { name: "Booking confirmed" })).toBeVisible();
   });
 });
+
+test("while PayPal finishes a payment, the page asks again only after each answer (#145)", async ({ page }) => {
+  const checkIn = addDays(todayInVillaTz(), 110);
+  const checkOut = addDays(checkIn, 2);
+  const payButton = page.getByRole("button", { name: "Pay with the PayPal stand-in" });
+  const stillProcessing = "PayPal is still processing this payment. Your booking is confirmed as soon as it completes.";
+
+  await test.step("hold a stay and give who is coming", () => holdWithDetails(page, checkIn, checkOut, "E2E Patient Guest"));
+
+  await test.step("PayPal is slow: one check at a time, then the booking is confirmed", async () => {
+    let calls = 0;
+    let inFlight = 0;
+    let most = 0;
+    // The server's answer while PayPal is still processing, with the hold as
+    // the server shows it.
+    const processing = async (route) => {
+      const bookingUrl = route.request().url().replace(/\/paypal-capture$/, "");
+      const held = await page.request.get(bookingUrl, { headers: { authorization: route.request().headers().authorization } });
+      return reply(route, 202, { message: stillProcessing, booking: (await held.json()).booking });
+    };
+    await answerCapture(page, async (route) => {
+      calls += 1;
+      // The capture itself.
+      if (calls === 1) return processing(route);
+      inFlight += 1;
+      most = Math.max(most, inFlight);
+      try {
+        // The first check takes longer than the time between checks; the
+        // next goes to the server, which captures the order.
+        if (calls === 2) {
+          await new Promise((resolve) => setTimeout(resolve, 7000));
+          return await processing(route);
+        }
+        return await route.continue();
+      } finally {
+        inFlight -= 1;
+      }
+    });
+    await payButton.click();
+    await expect(page.getByText(stillProcessing)).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Booking confirmed" })).toBeVisible({ timeout: 30_000 });
+    expect(calls).toBeGreaterThanOrEqual(3);
+    expect(most).toBe(1);
+    await page.unroute(CAPTURE);
+  });
+});
