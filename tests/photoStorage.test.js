@@ -466,3 +466,29 @@ test("photo removals stop between photos once the server is stopping, and the ne
   assert.deepEqual(await deletions.runPhotoDeletions({ photoStorage: stoppingStorage }), { removed: 1, failed: 0 });
   assert.deepEqual(destroyed.sort(), keys);
 });
+
+test("a photo removal waiting on Cloudinary is cut off once the server is stopping, and is no failed try (#155)", async () => {
+  const key = "sentilow-test/155155155155155155155155";
+  await env.pool.query("INSERT INTO photo_deletions (storage_key, created_at) VALUES ($1, NOW() - INTERVAL '2 hours')", [key]);
+  // Cloudinary takes the call and does not answer.
+  let calls = 0;
+  const silent = createCloudinaryStorage(cloud.settings, {
+    fetch: (url, { signal }) => {
+      calls += 1;
+      return new Promise((resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    },
+    now: cloud.now,
+  });
+  const stopping = new AbortController();
+  const started = Date.now();
+  const run = deletions.runPhotoDeletions({ photoStorage: silent, signal: stopping.signal });
+  while (calls === 0) await new Promise((resolve) => setTimeout(resolve, 10));
+  stopping.abort();
+  assert.deepEqual(await run, { removed: 0, failed: 0, stopped: true });
+  assert.ok(Date.now() - started < 5000, "not held for the call's own time limit");
+  assert.deepEqual(await queued(key), [{ attempts: 0, last_error: null }], "not counted as a failed try");
+
+  // The next run removes it.
+  assert.deepEqual(await deletions.runPhotoDeletions({ photoStorage: storage }), { removed: 1, failed: 0 });
+  assert.deepEqual(await queued(key), []);
+});
