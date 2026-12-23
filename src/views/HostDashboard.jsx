@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { Link, useLocation, useNavigate } from "react-router";
 import { useAuth, useBookings, useVillas } from "../context/contexts";
@@ -9,7 +9,9 @@ import EmailAttention from "../components/EmailAttention";
 import ProxyCheck from "../components/ProxyCheck";
 import MessageInbox from "../components/MessageInbox";
 import RefundHistory from "../components/RefundHistory";
+import RevenueReport from "../components/RevenueReport";
 import {
+  BarChart3,
   TrendingUp,
   DollarSign,
   Calendar,
@@ -21,6 +23,7 @@ import {
 import { dayOfMonth, firstOfMonth, monthGrid, monthParts, todayInVillaTz } from "../../lib/dates.js";
 import { countryName, whatsappLink } from "../../lib/guestDetails.js";
 import { previewOf } from "../../lib/messages.js";
+import { occupancyPercent } from "../../lib/revenueReport.js";
 import { bookingPath } from "../utils/paths";
 import { formatUsd } from "../utils/villaHelpers";
 
@@ -106,9 +109,30 @@ export default function HostDashboard() {
     return refund.refundRate === 1 ? kept : `${kept} 후 ${percent}`;
   };
 
-  // The tab is in the address (/host, /host/content; PLAN P4-1).
-  const activeTab = pathname.replace(/\/+$/, "") === "/host/content" ? "content" : "dashboard";
-  const setActiveTab = (tab) => navigate(tab === "content" ? "/host/content" : "/host");
+  // The tab is in the address (/host, /host/content, /host/revenue; PLAN
+  // P4-1, P7-2).
+  const TAB_PATHS = { dashboard: "/host", content: "/host/content", revenue: "/host/revenue" };
+  const hostPath = pathname.replace(/\/+$/, "");
+  const activeTab = Object.keys(TAB_PATHS).find((tab) => TAB_PATHS[tab] === hostPath) || "dashboard";
+  const setActiveTab = (tab) => navigate(TAB_PATHS[tab]);
+
+  // This month's occupancy for all villas (the revenue report, P7-2), for the
+  // dashboard card: { occupancy (null when no night is for sale), channelComplete },
+  // or null until it loads.
+  const [thisMonth, setThisMonth] = useState(null);
+  const isHostUser = ["host", "admin"].includes(currentUser?.role);
+  useEffect(() => {
+    if (!isHostUser || activeTab !== "dashboard") return undefined;
+    let current = true;
+    const today = todayInVillaTz();
+    apiRequest(`/api/host/revenue-report?year=${today.slice(0, 4)}`).then((res) => {
+      if (!current || !res.ok) return;
+      setThisMonth(res.data.all.months.find((row) => row.month === today.slice(0, 7)) ?? null);
+    });
+    return () => {
+      current = false;
+    };
+  }, [apiRequest, isHostUser, activeTab, attentionReload]);
   // The villa whose calendar is shown: the one picked, else the first.
   const [pickedVilla, setActiveVillaTab] = useState("");
   const activeVillaTab = villaIds.includes(pickedVilla) ? pickedVilla : villaIds[0] || "";
@@ -288,10 +312,34 @@ export default function HostDashboard() {
         >
           <Edit3 size={16} /> 숙소 콘텐츠 관리
         </button>
+        <button
+          onClick={() => setActiveTab("revenue")}
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: "8px",
+            padding: "12px 24px",
+            fontSize: "14px",
+            fontWeight: "600",
+            borderBottom:
+              activeTab === "revenue"
+                ? "3px solid var(--secondary)"
+                : "3px solid transparent",
+            color:
+              activeTab === "revenue" ? "var(--primary)" : "var(--gray-500)",
+            background: "none",
+            cursor: "pointer",
+            marginBottom: "-1px",
+          }}
+        >
+          <BarChart3 size={16} /> 매출 리포트
+        </button>
       </div>
 
       {activeTab === "content" ? (
         <AdminContent />
+      ) : activeTab === "revenue" ? (
+        <RevenueReport />
       ) : (
         <>
           <ChannelConflictBanner villaNames={villaNames} />
@@ -381,7 +429,7 @@ export default function HostDashboard() {
                   Occupancy Rate
                 </span>
                 <strong style={{ fontSize: "32px", color: "var(--primary)" }}>
-                  58%
+                  {thisMonth?.occupancy == null ? "—" : `${occupancyPercent(thisMonth.occupancy)}%`}
                 </strong>
                 {/* Visual Mini Progress Bar */}
                 <div
@@ -396,12 +444,25 @@ export default function HostDashboard() {
                 >
                   <div
                     style={{
-                      width: "58%",
+                      width: `${(thisMonth?.occupancy ?? 0) * 100}%`,
                       height: "100%",
                       backgroundColor: "var(--secondary)",
                     }}
                   ></div>
                 </div>
+                <span
+                  style={{
+                    display: "block",
+                    fontSize: "12px",
+                    color: "var(--gray-500)",
+                    marginTop: "4px",
+                  }}
+                >
+                  {thisMonth && !thisMonth.channelComplete ? "This month · other channels from yesterday" : "This month, all villas"} ·{" "}
+                  <Link to="/host/revenue" style={{ color: "var(--secondary)" }}>
+                    매출 리포트
+                  </Link>
+                </span>
               </div>
               <div
                 style={{

@@ -2122,6 +2122,79 @@ export const getRefundHistory = async (days, limit) => {
   return result.rows;
 };
 
+// The rows of the revenue report (PLAN P7-2, lib/revenueReport.js) for the
+// nights [from, to): every villa, the confirmed, completed and cancelled
+// bookings with a night in it, and the blocks on it. For each villa, whether
+// it has a calendar from another channel. For each booking, what PayPal
+// finished refunding of the payment that paid for it, what of it is still
+// being refunded or failed, and whether such a payment exists: one that took
+// money and was not refunded for not confirming the booking (kind
+// 'unconfirmed_payment', as getPayingPayment picks it). USD only (invariant 8;
+// IDR comes with Xendit, P3-5). Payments from before PayPal (amount_minor
+// NULL) do not count.
+export const getRevenueReportRows = async (from, to) => {
+  const [villas, bookings, blocks] = await Promise.all([
+    pool.query(
+      `SELECT v.villa_id, v.name,
+              EXISTS (SELECT 1 FROM external_calendars e WHERE e.villa_id = v.villa_id) AS has_channel_calendar
+         FROM (SELECT COALESCE(p.villa_id, c.villa_id) AS villa_id,
+                      COALESCE(NULLIF(c.config->>'name', ''), p.title, p.villa_id, c.villa_id) AS name
+                 FROM properties p
+                 FULL JOIN villa_configs c ON c.villa_id = p.villa_id) v
+        ORDER BY v.villa_id`,
+    ),
+    pool.query(
+      `WITH paying AS (
+         SELECT p.id, p.booking_id
+           FROM payments p
+          WHERE p.status IN ('succeeded', 'refunded') AND p.amount_minor IS NOT NULL AND p.currency = 'USD'
+            AND NOT EXISTS (SELECT 1 FROM refunds r WHERE r.payment_id = p.id AND r.kind = 'unconfirmed_payment')
+       )
+       SELECT b.villa_id, b.check_in_date, b.check_out_date, b.booking_status, b.payment_status,
+              b.total_amount::text AS total_amount, b.price_per_night::text AS price_per_night, b.price_breakdown,
+              (SELECT COALESCE(SUM(r.amount_minor), 0)
+                 FROM refunds r
+                 JOIN paying ON paying.id = r.payment_id
+                WHERE paying.booking_id = b.id AND r.status = 'succeeded' AND r.currency = 'USD')::bigint AS refunded_minor,
+              (SELECT COALESCE(SUM(r.amount_minor), 0)
+                 FROM refunds r
+                 JOIN paying ON paying.id = r.payment_id
+                WHERE paying.booking_id = b.id AND r.status IN ('pending', 'failed') AND r.currency = 'USD')::bigint
+                AS unfinished_refund_minor,
+              EXISTS (SELECT 1 FROM paying WHERE paying.booking_id = b.id) AS has_payment
+         FROM bookings b
+        WHERE b.booking_status IN ('confirmed', 'completed', 'cancelled')
+          AND b.check_in_date < $2::date AND b.check_out_date > $1::date
+        ORDER BY b.id`,
+      [from, to],
+    ),
+    pool.query(
+      `SELECT villa_id, start_date, end_date, source
+         FROM availability_blocks
+        WHERE start_date < $2::date AND end_date > $1::date
+        ORDER BY id`,
+      [from, to],
+    ),
+  ]);
+  return {
+    villas: villas.rows.map((row) => ({ villaId: row.villa_id, name: row.name, hasChannelCalendar: row.has_channel_calendar })),
+    bookings: bookings.rows.map((row) => ({
+      villaId: row.villa_id,
+      checkIn: row.check_in_date,
+      checkOut: row.check_out_date,
+      status: row.booking_status,
+      paymentStatus: row.payment_status,
+      totalAmount: row.total_amount,
+      pricePerNight: row.price_per_night,
+      priceBreakdown: row.price_breakdown,
+      refundedMinor: Number(row.refunded_minor),
+      unfinishedRefundMinor: Number(row.unfinished_refund_minor),
+      hasPayment: row.has_payment,
+    })),
+    blocks: blocks.rows.map((row) => ({ villaId: row.villa_id, startDate: row.start_date, endDate: row.end_date, source: row.source })),
+  };
+};
+
 // The payment of a capture.
 export const findPaymentByCapture = async (client, provider, captureId) => {
   const result = await client.query("SELECT * FROM payments WHERE provider = $1 AND provider_capture_id = $2", [provider, captureId]);

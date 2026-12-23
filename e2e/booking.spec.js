@@ -273,3 +273,37 @@ test("the host gives the footer's phone number and social pages", async ({ page 
   await expect(instagram).toHaveCount(0);
   await expect(facebook).toHaveCount(0);
 });
+
+test("the host reads the revenue report and downloads it as a CSV", async ({ page }) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Sign In", exact: true }).first().click();
+  const signIn = page.locator("form").filter({ has: page.getByLabel("Password", { exact: true }) });
+  await signIn.getByLabel("Email", { exact: true }).fill(HOST.email);
+  await signIn.getByLabel("Password", { exact: true }).fill(HOST.password);
+  await signIn.getByRole("button", { name: "Sign In", exact: true }).click();
+  await expect(signIn).toBeHidden();
+
+  // The dashboard's occupancy is this month's, from the report (P7-2).
+  await page.goto("/host");
+  const occupancy = page.locator(".card").filter({ hasText: "Occupancy Rate" });
+  await expect(occupancy.locator("strong")).toHaveText(/^\d{1,3}\.\d%$/);
+  await occupancy.getByRole("link", { name: "매출 리포트" }).click();
+  await expect(page).toHaveURL(/\/host\/revenue$/);
+
+  const year = Number(todayInVillaTz().slice(0, 4));
+  const table = page.getByRole("table");
+  await expect(table.getByRole("rowheader", { name: `${year}년 합계` })).toBeVisible();
+  await expect(table.getByRole("row")).toHaveCount(1 + 12 + 1);
+  await expect(table.getByRole("rowheader", { name: "1월", exact: true })).toBeVisible();
+
+  await page.getByRole("button", { name: "이전 해" }).click();
+  await expect(table.getByRole("rowheader", { name: `${year - 1}년 합계` })).toBeVisible();
+  const downloading = page.waitForEvent("download");
+  await page.getByRole("button", { name: "CSV 내려받기" }).click();
+  const download = await downloading;
+  expect(download.suggestedFilename()).toBe(`sentilow-revenue-${year - 1}.csv`);
+  const csv = readFileSync(await download.path(), "utf8");
+  expect(csv.startsWith("\uFEFF빌라,월,판매 가능 숙박일,")).toBe(true);
+  expect(csv).toContain(`\r\n${VILLA},${year - 1}-01,31,`);
+  expect(csv).toContain(`\r\n전체 빌라,${year - 1} 합계,`);
+});
