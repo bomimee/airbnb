@@ -930,6 +930,128 @@ test("\"not charged\" after a hold ended rests on PayPal's answer under the lock
   assert.equal(callsOf("getOrderCapture").length - before, 2);
 });
 
+test("checks sent all at once about a capture PayPal is processing share one PayPal lookup (#150)", async () => {
+  const booking = await hold();
+  const orderId = (await order(booking)).json.orderId;
+  paypal.nextCapture({ status: "PENDING" });
+  assert.equal((await capture(booking, orderId)).status, 202);
+
+  // PayPal takes a moment; five checks of the same order arrive meanwhile.
+  paypal.nextGetOrderCapture({ delayMs: 4000 });
+  const answers = await Promise.all(Array.from({ length: 5 }, () => capture(booking, orderId)));
+  assert.deepEqual(
+    answers.map((res) => res.status),
+    [202, 202, 202, 202, 202],
+    answers.map((res) => res.text).join("\n"),
+  );
+  assert.equal(callsOf("getOrderCapture").length, 1, "one lookup for all five");
+
+  // Once it has answered, the next check asks PayPal again.
+  paypal.orders.get(orderId).capture.status = "COMPLETED";
+  const res = await capture(booking, orderId);
+  assert.equal(res.json.outcome, "confirmed", res.text);
+  assert.equal(callsOf("getOrderCapture").length, 2);
+});
+
+test("checks sent all at once take one answer: PayPal not answering fails each, and the next check asks again (#150)", async () => {
+  const booking = await hold();
+  const orderId = (await order(booking)).json.orderId;
+  paypal.nextCapture({ status: "PENDING" });
+  assert.equal((await capture(booking, orderId)).status, 202);
+
+  paypal.nextGetOrderCapture({ delayMs: 4000, error: { kind: "unknown" } });
+  const answers = await Promise.all(Array.from({ length: 5 }, () => capture(booking, orderId)));
+  assert.deepEqual(
+    answers.map((res) => [res.status, res.json.code]),
+    Array.from({ length: 5 }, () => [502, "PAYMENT_PROVIDER_ERROR"]),
+    answers.map((res) => res.text).join("\n"),
+  );
+  assert.equal(callsOf("getOrderCapture").length, 1);
+
+  const next = await capture(booking, orderId);
+  assert.equal(next.status, 202, next.text);
+  assert.equal(callsOf("getOrderCapture").length, 2);
+});
+
+test("checks sent all at once about an order whose hold ended ask PayPal twice in all, not twice each (#150)", async () => {
+  const booking = await hold();
+  const orderId = (await order(booking)).json.orderId;
+  await expireHold(booking.id);
+
+  // Before the locks, and again under them before "not charged" (#145).
+  paypal.nextGetOrderCapture({ delayMs: 4000 });
+  const answers = await Promise.all(Array.from({ length: 5 }, () => capture(booking, orderId)));
+  assert.deepEqual(
+    answers.map((res) => [res.status, res.json.code]),
+    Array.from({ length: 5 }, () => [409, "HOLD_EXPIRED"]),
+    answers.map((res) => res.text).join("\n"),
+  );
+  assert.equal(callsOf("getOrderCapture").length, 2);
+});
+
+test("\"not charged\" for a live hold on nights another channel took rests on PayPal's answer under the locks (#150)", async () => {
+  const booking = await hold();
+  const orderId = (await order(booking)).json.orderId;
+  paypal.nextCapture({ error: { kind: "unknown" } });
+  assert.equal((await capture(booking, orderId)).status, 502);
+  // Past the wait for the unanswered call (#140).
+  await env.pool.query(
+    "UPDATE payments SET metadata = metadata || jsonb_build_object('capture_unanswered_at', NOW() - INTERVAL '16 minutes') WHERE booking_id = $1",
+    [booking.id],
+  );
+  await env.pool.query(
+    "INSERT INTO availability_blocks (villa_id, start_date, end_date, source, external_uid) VALUES ($1, $2, $3, 'ical:999', 'raced-150-late')",
+    [villaId, booking.check_in_date, booking.check_out_date],
+  );
+  // No capture before the locks; the late call lands just after, as the
+  // answer under them shows. Taken while the hold is live, it confirms the
+  // booking (#140), shown to the host as a clash.
+  paypal.nextGetOrderCapture({});
+  paypal.nextGetOrderCapture({ onStart: () => paypal.captureBehindTheScenes(orderId) });
+  const res = await capture(booking, orderId);
+  assert.equal(res.json.outcome, "confirmed", res.text);
+  assert.equal(callsOf("getOrderCapture").length, 2);
+  const row = await bookingRow(booking.id);
+  assert.deepEqual([row.booking_status, row.payment_status], ["confirmed", "paid"]);
+});
+
+test("a live hold whose nights another channel took: a capture call with no answer is asked about before the locks (#150)", async () => {
+  const booking = await hold();
+  const orderId = (await order(booking)).json.orderId;
+  paypal.nextCapture({ error: { kind: "unknown" } });
+  assert.equal((await capture(booking, orderId)).status, 502);
+  // Another channel's booking covers a night of the hold, which is still live.
+  await env.pool.query(
+    "INSERT INTO availability_blocks (villa_id, start_date, end_date, source, external_uid) VALUES ($1, $2, $3, 'ical:999', 'raced-150')",
+    [villaId, booking.check_in_date, booking.check_out_date],
+  );
+  const other = await env.createUser();
+
+  let reachedPayPal;
+  const atPayPal = new Promise((resolve) => {
+    reachedPayPal = resolve;
+  });
+  paypal.nextGetOrderCapture({ delayMs: 4000, onStart: () => reachedPayPal() });
+  let asked = false;
+  const asking = capture(booking, orderId).then((res) => {
+    asked = true;
+    return res;
+  });
+  await atPayPal;
+  const started = Date.now();
+  assert.ok((await hold(other)).id);
+  assert.equal(asked, false, "held before PayPal answered");
+  assert.ok(Date.now() - started < 3000, `waited ${Date.now() - started} ms`);
+
+  // PayPal shows no capture yet: still being checked, and it would confirm
+  // the live hold if it lands (#140).
+  const res = await asking;
+  assert.equal(res.status, 202, res.text);
+  assert.equal(res.json.code, "CAPTURE_UNCONFIRMED");
+  assert.match(res.json.message, /while your dates are held/);
+  assert.equal(callsOf("getOrderCapture").length, 1, "asked once, before the locks");
+});
+
 test("a capture settled by its webhook while PayPal is asked before the locks is answered from the record (#145)", async () => {
   const booking = await hold();
   const orderId = (await order(booking)).json.orderId;
