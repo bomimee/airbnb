@@ -140,6 +140,9 @@ export default function PaymentGateway() {
   // hold_seconds_left without trusting this device's clock against the server's.
   const holdSeenRef = useRef(0);
   const lastOrderRef = useRef(null);
+  // createOrder stopped with its reason on screen: PayPal's onError, which
+  // follows, adds nothing to it.
+  const explainedRef = useRef(false);
   const buttonsRef = useRef(null);
   const containerRef = useRef(null);
 
@@ -416,6 +419,11 @@ export default function PaymentGateway() {
           style: { layout: "vertical", shape: "rect", label: "pay" },
           createOrder: async () => {
             setError("");
+            explainedRef.current = false;
+            const stop = (reason) => {
+              explainedRef.current = true;
+              return new Error(reason);
+            };
             // The hold on screen is paid as it is while it has time left: its
             // total was fixed when it was made, whatever the host has changed
             // since (invariant 5). Only a hold about to end is asked for again
@@ -450,24 +458,31 @@ export default function PaymentGateway() {
               ? shown.hold_seconds_left - (Date.now() - holdSeenRef.current) / 1000
               : 0;
             let held = secondsLeft > MIN_MINUTES_LEFT_TO_PAY * 60 + 30 ? shown : await holdAgain();
-            if (!held) throw new Error("hold");
+            if (!held) throw stop("hold");
             let res = await orderFor(held);
             // The hold on screen was cancelled meanwhile (another stay asked
             // for in another tab, the host) or is ending sooner than counted
             // here: hold the stay again, on the same terms as above.
             if (held === shown && ["NOT_PAYABLE", "HOLD_ENDING"].includes(res.data.code)) {
               held = await holdAgain();
-              if (!held) throw new Error("hold");
+              if (!held) throw stop("hold");
               res = await orderFor(held);
+            }
+            // Another channel has taken one of the nights (#147): no hold of
+            // them can be paid.
+            if (res.data.code === "DATES_TAKEN") {
+              setMessage(res.data.error);
+              setPhase("unavailable");
+              throw stop(res.data.code);
             }
             if (res.data.code === "PAYMENT_IN_PROGRESS") {
               setMessage(res.data.error);
               setPhase("processing");
-              throw new Error(res.data.code);
+              throw stop(res.data.code);
             }
             if (!res.ok) {
               setError(res.data.error || "The payment could not be started.");
-              throw new Error(res.data.code || "order");
+              throw stop(res.data.code || "order");
             }
             lastOrderRef.current = res.data.orderId;
             return res.data.orderId;
@@ -478,8 +493,13 @@ export default function PaymentGateway() {
             return settle(await capture(data.orderID), actions, data.orderID);
           },
           onCancel: () => setError("Payment cancelled. Your dates stay held until the timer runs out."),
-          onError: () =>
-            setError((current) => current || "PayPal ran into a problem. Please try again in a moment."),
+          onError: () => {
+            if (explainedRef.current) {
+              explainedRef.current = false;
+              return;
+            }
+            setError((current) => current || "PayPal ran into a problem. Please try again in a moment.");
+          },
         });
         buttonsRef.current = buttons;
         return buttons.render(containerRef.current);

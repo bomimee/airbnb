@@ -455,6 +455,66 @@ test("a hold the sync cancelled cannot be paid; a live hold on nights another ch
   }
 });
 
+test("a live hold on nights another channel took gets no PayPal order (#147)", async () => {
+  const paypal = createFakePayPal();
+  server.setPaymentAdapter(paypal);
+  try {
+    const villaId = await env.seedVilla();
+    const url = feedUrl();
+    feeds.set(url, ics());
+    const calendarId = (await addCalendar(villaId, url)).json.calendar.id;
+    const payer = await env.createUser();
+    const hold = (await book(payer.token, villaId, daysFromNow(220), daysFromNow(222))).json.booking;
+    // As when the sync left the hold because a capture was then in progress.
+    await env.pool.query(
+      `INSERT INTO availability_blocks (villa_id, start_date, end_date, source, external_uid) VALUES ($1, $2, $3, $4, 'raced')`,
+      [villaId, daysFromNow(221), daysFromNow(222), `ical:${calendarId}`],
+    );
+
+    const refused = await env.api(`/api/bookings/${hold.id}/paypal-order`, { token: payer.token, body: {} });
+    assert.equal(refused.status, 409, refused.text);
+    assert.equal(refused.json.code, "DATES_TAKEN");
+    assert.match(refused.json.error, /not been charged/);
+    assert.equal(paypal.calls.filter((c) => c.method === "createOrder").length, 0, "PayPal is not asked for an order");
+    const payments = await env.pool.query("SELECT id FROM payments WHERE booking_id = $1", [hold.id]);
+    assert.equal(payments.rowCount, 0, "no payment is recorded");
+
+    // A hold on free nights of the same villa still gets its order.
+    const other = (await book(payer.token, villaId, daysFromNow(230), daysFromNow(232))).json.booking;
+    const order = await env.api(`/api/bookings/${other.id}/paypal-order`, { token: payer.token, body: {} });
+    assert.equal(order.status, 201, order.text);
+
+    // Nights another channel takes right up to the check-in, or from the
+    // checkout on, leave the stay free ([check-in, checkout), invariant 2).
+    const neighbour = await env.createUser();
+    const between = (await book(neighbour.token, villaId, daysFromNow(240), daysFromNow(242))).json.booking;
+    await env.pool.query(
+      `INSERT INTO availability_blocks (villa_id, start_date, end_date, source, external_uid)
+       VALUES ($1, $2, $3, $6, 'before'), ($1, $4, $5, $6, 'after')`,
+      [villaId, daysFromNow(238), daysFromNow(240), daysFromNow(242), daysFromNow(244), `ical:${calendarId}`],
+    );
+    const betweenOrder = await env.api(`/api/bookings/${between.id}/paypal-order`, { token: neighbour.token, body: {} });
+    assert.equal(betweenOrder.status, 201, betweenOrder.text);
+
+    // An earlier payment's capture still with PayPal is answered first: it may
+    // yet confirm the hold, so the guest is not told "not charged".
+    const waiting = await env.createUser();
+    const pending = (await book(waiting.token, villaId, daysFromNow(250), daysFromNow(252))).json.booking;
+    const firstOrder = await env.api(`/api/bookings/${pending.id}/paypal-order`, { token: waiting.token, body: {} });
+    assert.equal(firstOrder.status, 201, firstOrder.text);
+    await env.pool.query("UPDATE payments SET provider_capture_id = 'CAPTURE-147' WHERE booking_id = $1", [pending.id]);
+    await env.pool.query(
+      `INSERT INTO availability_blocks (villa_id, start_date, end_date, source, external_uid) VALUES ($1, $2, $3, $4, 'during')`,
+      [villaId, daysFromNow(250), daysFromNow(251), `ical:${calendarId}`],
+    );
+    const again = await env.api(`/api/bookings/${pending.id}/paypal-order`, { token: waiting.token, body: {} });
+    assert.equal(again.status, 409, again.text);
+    assert.equal(again.json.code, "PAYMENT_IN_PROGRESS");
+  } finally {
+    server.setPaymentAdapter(null);
+  }
+});
+
 test("money PayPal already took for a live hold is never refused for an imported night: confirmed, and shown as a clash", async () => {
   const paypal = createFakePayPal();
   server.setPaymentAdapter(paypal);

@@ -615,3 +615,31 @@ test("a guest cancels a paid stay from My bookings for a full refund (#136)", as
     await expect(villaCard(page).getByText("Available for your dates")).toBeVisible();
   });
 });
+
+// The server refuses the order when another channel has taken one of the
+// hold's nights (#147); its answer is given here.
+test("a stay another channel took meanwhile is not sent to PayPal (#147)", async ({ page }) => {
+  const checkIn = addDays(todayInVillaTz(), 130);
+  const checkOut = addDays(checkIn, 2);
+  const payButton = page.getByRole("button", { name: "Pay with the PayPal stand-in" });
+  const taken = "These dates were just booked on another channel. You have not been charged.";
+
+  await test.step("hold a stay and give who is coming", () => holdWithDetails(page, checkIn, checkOut, "E2E Taken Guest"));
+
+  await test.step("the order is refused: other dates are offered, PayPal is not asked to take the money", async () => {
+    let captures = 0;
+    await answerCapture(page, (route) => {
+      captures += 1;
+      return route.continue();
+    });
+    await page.route("**/api/bookings/*/paypal-order", (route) =>
+      route.request().method() === "OPTIONS" ? route.continue() : reply(route, 409, { error: taken, code: "DATES_TAKEN" }),
+    );
+    await payButton.click();
+    await expect(page.getByText(taken)).toBeVisible();
+    await expect(page.getByRole("button", { name: "Choose other dates" })).toBeVisible();
+    await expect(payButton).toBeHidden();
+    await expect(page.getByText(/PayPal ran into a problem/)).toHaveCount(0);
+    expect(captures).toBe(0);
+  });
+});

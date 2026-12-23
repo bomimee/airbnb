@@ -52,10 +52,13 @@ const CAPTURE_REFUSED = {
   error: "PayPal did not take this payment, so you have not been charged. Please go back to the calendar and try again.",
   code: "PAYMENT_NOT_COMPLETED",
 };
+// Another channel's booking covers one of the hold's nights (P1-7, #147).
+const DATES_TAKEN = { error: "These dates were just booked on another channel. You have not been charged.", code: "DATES_TAKEN" };
 
 // Creates a PayPal order for the booking's stored total (PLAN P3-3). Only its
 // guest may pay; anything the client sends about amounts is ignored
-// (invariant 4). 409 when it is not a hold with enough time left to pay.
+// (invariant 4). 409 when it is not a hold with enough time left to pay, or
+// another channel has taken one of its nights.
 router.post("/api/bookings/:id/paypal-order", authenticate, finishBeforeExit(async (req, res) => {
   if (!providers.paymentAdapter) return res.status(503).json(PAYMENTS_OFF);
   try {
@@ -66,6 +69,7 @@ router.post("/api/bookings/:id/paypal-order", authenticate, finishBeforeExit(asy
       return res.status(409).json({ error: "This booking is not waiting for payment.", code: "NOT_PAYABLE" });
     }
     if (result.outcome === "payment_in_progress") return res.status(409).json(PAYMENT_IN_PROGRESS);
+    if (result.outcome === "dates_taken") return res.status(409).json(DATES_TAKEN);
     if (result.outcome === "hold_ending") {
       return res.status(409).json({
         error: "Your hold on these dates is about to end. Please start the booking again.",
@@ -105,7 +109,7 @@ const CAPTURE_ANSWERS = {
     },
   ],
   hold_expired: [409, { error: "Your hold on these dates ended before the payment went through. You have not been charged.", code: "HOLD_EXPIRED" }],
-  dates_taken: [409, { error: "These dates were just booked on another channel. You have not been charged.", code: "DATES_TAKEN" }],
+  dates_taken: [409, DATES_TAKEN],
   restart: [422, { error: "PayPal could not use that payment method. Please choose another one.", code: "PAYMENT_METHOD_DECLINED" }],
   declined: [422, { error: "PayPal declined this payment. You have not been charged.", code: "PAYMENT_DECLINED" }],
   refused: [422, CAPTURE_REFUSED],

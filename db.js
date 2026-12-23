@@ -1775,10 +1775,14 @@ export const withBookingLocked = async (bookingId, work) => {
   });
 };
 
-// A booking with how many seconds of its hold are left (null if none).
+// A booking with how many seconds of its hold are left (null if none), and
+// nights_blocked as withBookingLocked has it (read without the locks).
 export const getBookingForPayment = async (bookingId) => {
   const result = await pool.query(
-    `SELECT *, EXTRACT(EPOCH FROM hold_expires_at - clock_timestamp())::float8 AS hold_seconds_left
+    `SELECT *, EXTRACT(EPOCH FROM hold_expires_at - clock_timestamp())::float8 AS hold_seconds_left,
+            EXISTS (SELECT 1 FROM availability_blocks ab
+                     WHERE ab.villa_id = bookings.villa_id
+                       AND ab.start_date < bookings.check_out_date AND ab.end_date > bookings.check_in_date) AS nights_blocked
        FROM bookings WHERE id = $1`,
     [bookingId],
   );
