@@ -16,7 +16,7 @@ import {
 
 export default function Home() {
   // The villas as the API lists them (PLAN P4-1).
-  const { villaIds, villaConfigs, villaProperties, reviews, propertyPhotos } = useVillas();
+  const { villaIds, villasStatus, villaConfigs, villaProperties, reviews, propertyPhotos } = useVillas();
   const { checkStayAvailability, searchDates, setSearchDates } = useBookings();
   const navigate = useNavigate();
 
@@ -48,9 +48,25 @@ export default function Home() {
 
   const handleBookVillaDirectly = (villaId) => navigate(bookingCalendarPath(villaId, searchDates));
 
+  // A search needs the villa list (#133): without it there would be no villa
+  // to ask, and the group would seem too large for all of them. "Check" waits
+  // while the list loads; if it could not load, the search says so.
+  const villasLoading = villasStatus === "loading";
+
   const handleSearchAvailability = async (e) => {
     e.preventDefault();
     setSearchError("");
+
+    if (villaIds.length === 0) {
+      setSearchError(
+        villasLoading
+          ? "Our villas are still loading. Please try again in a moment."
+          : villasStatus === "error"
+            ? "Could not load the villas. Please check your connection and reload the page."
+            : "No villas can be booked right now.",
+      );
+      return;
+    }
 
     if (!isDateString(checkIn) || !isDateString(checkOut)) {
       setSearchError("Please select both Check-In and Check-Out dates.");
@@ -378,7 +394,7 @@ export default function Home() {
             <button
               type="submit"
               className="btn btn-primary"
-              disabled={searching}
+              disabled={searching || villasLoading}
               style={{ padding: "0 28px", height: "46px", alignSelf: "end" }}
             >
               {searching ? "Checking..." : "Check"}

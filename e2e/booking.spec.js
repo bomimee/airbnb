@@ -22,12 +22,12 @@ const dollars = (text) => {
 
 const villaCard = (page) => page.locator(".card").filter({ has: page.getByRole("heading", { name: VILLA, exact: true }) });
 
+const searchForm = (page) => page.locator("form").filter({ has: page.getByRole("button", { name: "Check", exact: true }) });
+
+// The home page's search. "Check" waits for the villa list (#133), and so
+// does the click.
 const searchFor = async (page, checkIn, checkOut) => {
-  // As a person would, once the villas are on the page: a search sent before
-  // the villa list arrives is answered "Our villas sleep up to 0 guests"
-  // (PLAN #133).
-  await expect(villaCard(page)).toBeVisible();
-  const form = page.locator("form").filter({ has: page.getByRole("button", { name: "Check", exact: true }) });
+  const form = searchForm(page);
   await form.locator('input[type="date"]').nth(0).fill(checkIn);
   await form.locator('input[type="date"]').nth(1).fill(checkOut);
   await form.getByRole("button", { name: "Check", exact: true }).click();
@@ -128,16 +128,10 @@ test("a guest finds a stay, pays, looks the booking up and cancels it for a full
     expect(dollars(await ifCancelled.innerText())).toBe(total);
   });
 
-  await test.step("cancel it from My bookings for a full refund", async () => {
-    await page.getByRole("link", { name: "My bookings", exact: true }).click();
-    await expect(page).toHaveURL(/\/account$/);
-    const card = page
-      .locator("div")
-      .filter({ has: page.getByRole("link", { name: bookingNumber }) })
-      .filter({ has: page.getByRole("button", { name: "Cancel Reservation" }) })
-      .last();
-    await expect(card.getByText("Confirmed", { exact: true })).toBeVisible();
-    await card.getByRole("button", { name: "Cancel Reservation" }).click();
+  // On the booking's page, where the confirmation email sends the guest to
+  // cancel (#130). My bookings cancels through the same dialog.
+  await test.step("cancel it from its page for a full refund", async () => {
+    await page.getByRole("button", { name: "Cancel Reservation" }).click();
 
     await expect(page.getByRole("heading", { name: "Cancel Reservation?" })).toBeVisible();
     // "Cancelled 45 days before check-in: full refund. Refund: $453"
@@ -150,13 +144,26 @@ test("a guest finds a stay, pays, looks the booking up and cancels it for a full
     expect(dollars(await done.innerText())).toBe(total);
   });
 
-  await test.step("the booking shows the refund as sent", async () => {
-    await page.getByRole("link", { name: bookingNumber }).click();
+  await test.step("the page shows the refund as sent", async () => {
+    await expect(page).toHaveURL(new RegExp(`/bookings/${bookingNumber}$`));
     await expect(page.getByText("Cancelled", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Cancel Reservation" })).toHaveCount(0);
     const refundRow = page.locator("div").filter({ has: page.getByText("Refund for the cancellation") }).last();
     await expect(refundRow.getByText("Sent", { exact: true })).toBeVisible();
     expect(dollars(await refundRow.innerText())).toBe(total);
     await expect(page.getByText("Paid, then refunded", { exact: true })).toBeVisible();
+  });
+
+  await test.step("My bookings shows it cancelled", async () => {
+    await page.getByRole("link", { name: "← My bookings", exact: true }).click();
+    await expect(page).toHaveURL(/\/account$/);
+    const card = page
+      .locator("div")
+      .filter({ has: page.getByRole("link", { name: bookingNumber }) })
+      .filter({ has: page.getByText("Cancelled", { exact: true }) })
+      .last();
+    await expect(card).toBeVisible();
+    await expect(card.getByRole("button", { name: "Cancel Reservation" })).toHaveCount(0);
   });
 
   await test.step("the dates are free again", async () => {
@@ -164,4 +171,45 @@ test("a guest finds a stay, pays, looks the booking up and cancels it for a full
     await searchFor(page, checkIn, checkOut);
     await expect(villaCard(page).getByText("Available for your dates")).toBeVisible();
   });
+});
+
+// On a slow connection the search form is there before the villa list (#133).
+// A search then was answered "Our villas sleep up to 0 guests" and the dates
+// were cleared; now "Check" waits for the list. The badge shows the dates were
+// kept for the villas (it is drawn only for a kept search).
+test("a search started before the villa list has loaded waits for it", async ({ page }) => {
+  const checkIn = addDays(todayInVillaTz(), 60);
+  const checkOut = addDays(checkIn, 2);
+  let releaseVillas;
+  const villasHeld = new Promise((resolve) => {
+    releaseVillas = resolve;
+  });
+  await page.route("**/api/villa-configs", async (route) => {
+    await villasHeld;
+    await route.continue();
+  });
+
+  await page.goto("/");
+  const form = searchForm(page);
+  await form.locator('input[type="date"]').nth(0).fill(checkIn);
+  await form.locator('input[type="date"]').nth(1).fill(checkOut);
+  const check = form.getByRole("button", { name: "Check", exact: true });
+  await expect(check).toBeDisabled();
+
+  releaseVillas();
+  await check.click();
+  await expect(villaCard(page).getByText("Available for your dates")).toBeVisible();
+  await expect(page.getByText(/Our villas sleep up to/)).toHaveCount(0);
+});
+
+test("a search when the villa list could not load says so", async ({ page }) => {
+  const checkIn = addDays(todayInVillaTz(), 60);
+  await page.route("**/api/villa-configs", (route) =>
+    route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "down" }) }),
+  );
+
+  await page.goto("/");
+  await searchFor(page, checkIn, addDays(checkIn, 2));
+  await expect(page.getByText("Could not load the villas. Please check your connection and reload the page.")).toBeVisible();
+  await expect(page.getByText(/Our villas sleep up to/)).toHaveCount(0);
 });

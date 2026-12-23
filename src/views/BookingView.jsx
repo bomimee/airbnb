@@ -5,14 +5,29 @@ import { errorOf } from "../api/client";
 import BookingDetails from "../components/BookingDetails";
 import { GuestDetailsCard } from "../components/GuestDetails";
 import MessageThread from "../components/MessageThread";
+import CancelBookingDialog from "../components/CancelBookingDialog";
+import useGuestCancel from "../hooks/useGuestCancel";
 import { bookingCalendarPath, checkoutPath, findBookingPath } from "../utils/paths";
 
 // One booking by its number (/bookings/:bookingNumber, PLAN P4-1, P4-2): its
 // guest or the host sees its page (the server answers no one else, invariant
 // 10), with who is coming (P4-5) and their conversation under it (P4-4).
-// Signed out, the guest signs in or has a link emailed to them.
+// Signed out, the guest signs in or has a link emailed to them. Its guest
+// cancels it here, where the confirmation email sends them (#130), as on My
+// bookings.
 
 const pageNote = { padding: "80px 24px", textAlign: "center" };
+const noticeStyle = {
+  maxWidth: "620px",
+  margin: "20px auto 0",
+  backgroundColor: "rgba(231, 111, 81, 0.1)",
+  borderLeft: "4px solid var(--accent)",
+  color: "var(--accent)",
+  padding: "16px",
+  borderRadius: "var(--border-radius-sm)",
+  fontSize: "15px",
+  fontWeight: "600",
+};
 
 export default function BookingView({ onOpenAuth }) {
   const { bookingNumber } = useParams();
@@ -48,6 +63,21 @@ export default function BookingView({ onOpenAuth }) {
     setPage({ phase: "loading", for: bookingNumber });
     load().then((next) => setPage({ ...next, for: bookingNumber }));
   };
+
+  // What the guest's cancel did ({ for: bookingNumber, text, cancelled }), and
+  // the page as it is now: cancelled, with the refund, or as it was if it was
+  // not. If that page does not load, the one shown stays under the notice,
+  // without its cancel button once the booking is cancelled. The guest pressed
+  // cancel at the foot of the page: it scrolls up to the notice.
+  const [notice, setNotice] = useState(null);
+  const guestCancel = useGuestCancel(async (text, result, cancelled) => {
+    const number = cancelled.bookingNumber;
+    setNotice({ for: number, text, cancelled: Boolean(result?.ok) });
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    const next = await load();
+    if (next.phase !== "ready") return;
+    setPage((current) => (current.for === number ? { ...next, for: number } : current));
+  });
 
   if (authStatus === "checking") {
     return (
@@ -106,11 +136,21 @@ export default function BookingView({ onOpenAuth }) {
   // replace it, and that money would only be refunded.
   const paymentUnderway = booking.payments.some((payment) => payment.status === "pending");
   const stay = { checkIn: booking.checkInDate, checkOut: booking.checkOutDate, guests: booking.guests };
+  const cancellable =
+    yours &&
+    booking.bookingStatus === "confirmed" &&
+    booking.cancellation?.canCancel &&
+    !(notice?.for === bookingNumber && notice.cancelled);
   return (
     <div className="container animate-fade-in" style={{ padding: "40px 24px 100px" }}>
       <Link to="/account" style={{ color: "var(--primary)", fontWeight: "600", fontSize: "15px" }}>
         ← My bookings
       </Link>
+      {notice?.for === bookingNumber && (
+        <div role="status" style={noticeStyle}>
+          {notice.text}
+        </div>
+      )}
       <BookingDetails booking={booking} forGuest={yours}>
         {/* Only its guest pays for a hold (a host sees everyone's bookings). */}
         {payable && (
@@ -123,10 +163,15 @@ export default function BookingView({ onOpenAuth }) {
             Choose dates again
           </Link>
         )}
-        {yours && booking.bookingStatus === "confirmed" && booking.cancellation?.canCancel && (
-          <p style={{ marginTop: "8px", fontSize: "13px", color: "var(--gray-500)" }}>
-            To cancel this booking, go to <Link to="/account">My bookings</Link>.
-          </p>
+        {cancellable && (
+          <button
+            className="btn btn-danger"
+            style={{ marginTop: "8px", width: "100%" }}
+            onClick={() => guestCancel.start(booking)}
+            disabled={guestCancel.busy}
+          >
+            {guestCancel.busy ? "Cancelling…" : "Cancel Reservation"}
+          </button>
         )}
       </BookingDetails>
       <GuestDetailsCard
@@ -140,6 +185,7 @@ export default function BookingView({ onOpenAuth }) {
         }
       />
       <MessageThread bookingId={booking.id} hostView={!yours} />
+      <CancelBookingDialog cancelling={guestCancel.cancelling} onKeep={guestCancel.keep} onConfirm={guestCancel.confirm} />
     </div>
   );
 }
