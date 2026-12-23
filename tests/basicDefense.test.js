@@ -123,6 +123,37 @@ test("JSON bodies over 1 MB are refused on every route, photo and villa content 
   assert.equal(inflatedTooBig.status, 413);
 });
 
+test("the server's unhandled-error log line names the failure, never pg's detail or an address (#173)", () => {
+  // Every route catches its own errors, so this calls the app's error handler
+  // (the last four-argument layer) as Express would.
+  const handler = server.app._router.stack.findLast((layer) => layer.handle.length === 4).handle;
+  const error = Object.assign(new Error('invalid input syntax for type bigint: "guest@example.test"'), {
+    code: "22P02",
+    detail: "Key (lower(email))=(guest@example.test) already exists.",
+    where: "unnamed portal parameter $1 = 'guest@example.test'",
+  });
+  const logged = [];
+  const answer = {};
+  const res = {
+    locals: { requestId: "r-173" },
+    status: (status) => Object.assign(answer, { status }) && res,
+    json: (body) => Object.assign(answer, { body }),
+  };
+  const errors = console.error;
+  console.error = (line) => logged.push(line);
+  try {
+    handler(error, {}, res, () => {});
+  } finally {
+    console.error = errors;
+  }
+  assert.deepEqual(answer, { status: 500, body: { error: "Internal server error" } });
+  assert.equal(logged.length, 1);
+  const line = JSON.parse(logged[0]);
+  assert.deepEqual([line.event, line.requestId, line.code], ["unhandled-error", "r-173", "22P02"]);
+  assert.match(line.error, /^Error: invalid input syntax for type bigint: "\[address\]"\n {4}at /);
+  assert.doesNotMatch(logged[0], /guest@example\.test|Key \(|portal/);
+});
+
 test("a server error says nothing of its cause, nor PayPal's answer", async () => {
   assert.deepEqual(unhandledErrorAnswer(new Error("relation \"users\" does not exist")), { status: 500, body: { error: "Internal server error" } });
   assert.deepEqual(unhandledErrorAnswer(Object.assign(new Error("Please try again."), { status: 503 })), {

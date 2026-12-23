@@ -50,6 +50,7 @@ import {
   PASSWORD_RESET_ACCOUNT_ADDRESS,
   PASSWORD_RESET_ALL,
 } from "../lib/rateLimits.js";
+import { errorForLog } from "../lib/redact.js";
 import {
   checkInput,
   emailVerificationSchema,
@@ -106,7 +107,7 @@ router.post("/api/auth/register", limitRequests(LIMITS.register), async (req, re
     const verificationEmailSent = await sendEmailConfirmation(user);
     res.json({ user: accountView(user), token, verificationEmailSent });
   } catch (error) {
-    console.error("Registration failed:", error);
+    console.error("Registration failed:", errorForLog(error));
     res.status(500).json({ error: "Registration failed" });
   }
 });
@@ -165,7 +166,7 @@ router.post("/api/auth/login", limitRequests(LIMITS.login), async (req, res) => 
     const token = createToken(user);
     res.json({ user: accountView(user), token });
   } catch (error) {
-    console.error("Login failed:", error);
+    console.error("Login failed:", errorForLog(error));
     res.status(500).json({ error: "Login failed" });
   }
 });
@@ -351,7 +352,7 @@ router.post("/api/auth/verify-email", limitRequests(LIMITS.verifyLink), async (r
     }
     res.json({ verified: true });
   } catch (error) {
-    console.error("Confirming an email address failed:", error);
+    console.error("Confirming an email address failed:", errorForLog(error));
     res.status(500).json({ error: "Your email address could not be confirmed. Please try again." });
   }
 });
@@ -389,7 +390,7 @@ router.post("/api/auth/resend-verification", authenticate, async (req, res) => {
       message: `We are sending a new link to ${req.user.email}. It works once, for ${VERIFY_LINK_HOURS} hours. If it has not arrived in a few minutes, check your spam folder.`,
     });
   } catch (error) {
-    console.error("Sending an email confirmation link failed:", error);
+    console.error("Sending an email confirmation link failed:", errorForLog(error));
     res.status(500).json({ error: "The link could not be sent. Please try again." });
   }
 });
@@ -480,7 +481,7 @@ router.post("/api/auth/password-reset", limitRequests(LIMITS.resetLink), async (
     if (!user) return res.status(410).json(RESET_LINK_GONE);
     res.json({ user: accountView(user), token: createToken(user) });
   } catch (error) {
-    console.error("Resetting a password failed:", error);
+    console.error("Resetting a password failed:", errorForLog(error));
     res.status(500).json({ error: "Your password could not be changed. Please try again." });
   }
 });

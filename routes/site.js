@@ -4,6 +4,7 @@
 // host edits them in the host screen (src/components/SiteSettings.jsx).
 import express from "express";
 import { getSiteSettings, updateSiteSettings } from "../db.js";
+import { errorForLog } from "../lib/redact.js";
 import { siteSettingsSchema } from "../lib/validation.js";
 import { authenticate, requireRole } from "../services/auth.js";
 import { validInput } from "../services/requests.js";
@@ -14,7 +15,7 @@ router.get("/api/site-settings", async (req, res) => {
   try {
     res.json(await getSiteSettings());
   } catch (error) {
-    console.error("Failed to read the site settings:", error);
+    console.error("Failed to read the site settings:", errorForLog(error));
     res.status(500).json({ error: "Failed to read the site settings" });
   }
 });
@@ -27,7 +28,7 @@ router.put("/api/site-settings", authenticate, requireRole("host", "admin"), asy
   try {
     res.json(await updateSiteSettings(input));
   } catch (error) {
-    console.error("Failed to save the site settings:", error);
+    console.error("Failed to save the site settings:", errorForLog(error));
     res.status(500).json({ error: "Failed to save the site settings" });
   }
 });

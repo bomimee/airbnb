@@ -14,6 +14,7 @@ import {
 import { cancellationPolicyFor } from "../lib/cancellation.js";
 import { consecutiveRuns, eachNight, todayInVillaTz } from "../lib/dates.js";
 import { isAnswerError } from "../lib/httpErrors.js";
+import { errorForLog } from "../lib/redact.js";
 import { seasonDatesText } from "../lib/seasons.js";
 import {
   bookingRequestSchema,
@@ -37,7 +38,7 @@ router.get("/api/properties/:villaId/pricing", async (req, res) => {
     const pricing = await getDatePricingByVillaId(req.params.villaId);
     res.json(pricing);
   } catch (error) {
-    console.error("Failed to fetch pricing:", error);
+    console.error("Failed to fetch pricing:", errorForLog(error));
     res.status(500).json({ error: "Failed to fetch pricing" });
   }
 });
@@ -224,7 +225,7 @@ router.post("/api/quotes", async (req, res) => {
     });
   } catch (error) {
     if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
-    console.error("Failed to quote:", error);
+    console.error("Failed to quote:", errorForLog(error));
     res.status(500).json({ error: "Failed to quote" });
   }
 });

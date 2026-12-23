@@ -3,6 +3,8 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import express from "express";
+import { readdirSync, readFileSync } from "node:fs";
+import { errorFieldsForLog, errorForLog, errorTextForLog } from "../lib/redact.js";
 import { jsonLine, requestLog } from "../lib/requestLog.js";
 
 const lines = [];
@@ -79,4 +81,121 @@ test("jsonLine: one line of JSON with the time, level and event first", () => {
   const parsed = JSON.parse(line);
   assert.deepEqual(Object.keys(parsed), ["time", "level", "event", "requestId", "error"]);
   assert.ok(!Number.isNaN(Date.parse(parsed.time)));
+});
+
+// What a log line says about an error (#173): pg's `detail` quotes the row
+// (`Key (lower(email))=(...)`), so a log never prints the whole error object.
+const pgUniqueViolation = () =>
+  Object.assign(new Error('duplicate key value violates unique constraint "users_email_lower"'), {
+    code: "23505",
+    constraint: "users_email_lower",
+    detail: "Key (lower(email))=(guest@example.test) already exists.",
+    table: "users",
+    schema: "public",
+    severity: "ERROR",
+  });
+
+test("errorForLog: the message, stack and the fields that name the failure, never pg's detail or an address (#173)", () => {
+  const text = errorForLog(pgUniqueViolation());
+  assert.match(text, /^Error: duplicate key value violates unique constraint "users_email_lower"\n {4}at /);
+  assert.match(text, /\n {4}\(code=23505 constraint=users_email_lower\)$/);
+  assert.doesNotMatch(text, /guest@example\.test|Key \(|already exists|public/);
+  assert.deepEqual(errorFieldsForLog(pgUniqueViolation()), { code: "23505", constraint: "users_email_lower" });
+  const paypal = Object.assign(new Error("PayPal said no"), { status: 422, issue: "INSTRUMENT_DECLINED", debugId: "abc123", body: { payer: "x" } });
+  assert.deepEqual(errorFieldsForLog(paypal), { status: 422, issue: "INSTRUMENT_DECLINED", debugId: "abc123" });
+  assert.deepEqual(errorFieldsForLog(Object.assign(new Error("x"), { code: { nested: true } })), {}, "only plain values");
+});
+
+test("errorTextForLog: hides addresses in the message, keeps the stack's frames as they are (#173)", () => {
+  const error = new Error('invalid input syntax for type bigint: "guest@example.test"\nsecond line to: other@example.test');
+  error.stack = `${error.stack.split("\n")[0]}\nsecond line to: other@example.test\n    at run (/srv/app/node_modules/@anthropic-ai/sdk/index.js:10:5)\n    at async main (/srv/app/server.js:1:1)`;
+  assert.equal(
+    errorTextForLog(error),
+    'Error: invalid input syntax for type bigint: "[address]"\nsecond line to: [address]\n' +
+      "    at run (/srv/app/node_modules/@anthropic-ai/sdk/index.js:10:5)\n    at async main (/srv/app/server.js:1:1)",
+  );
+  assert.equal(errorTextForLog(Object.assign(new Error("no stack to: a@b.test"), { stack: undefined })), "no stack to: [address]");
+  assert.equal(errorTextForLog("thrown text for c@d.test"), "thrown text for [address]");
+  assert.equal(errorTextForLog(undefined), "undefined");
+  assert.equal(errorForLog(null), "null");
+  // A message line that looks like a frame is still the message.
+  assert.equal(errorTextForLog(new Error("first\n   at guest@example.test")).split("\n").slice(0, 2).join("\n"), "Error: first\n   at [address]");
+  assert.equal(errorTextForLog({ message: "not an Error, to e@f.test" }), "not an Error, to [address]");
+});
+
+test("errorForLog: the errors it wraps, as the whole object showed them, with the same care (#173)", () => {
+  // pg-pool wraps a connection timeout; the cause has its own fields.
+  const timeout = new Error("Connection terminated due to connection timeout", {
+    cause: Object.assign(new Error("connect to guest@example.test failed"), { code: "ETIMEDOUT", detail: "row of guest@example.test" }),
+  });
+  const text = errorForLog(timeout);
+  assert.match(text, /^Error: Connection terminated due to connection timeout\n {4}at /);
+  assert.match(text, /\n {4}\[cause\] Error: connect to \[address\] failed\n {4}at [^\n]+[\s\S]*\n {4}\(code=ETIMEDOUT\)$/);
+  assert.doesNotMatch(text, /guest@example\.test|row of/);
+  // Connecting to every address of a host failed: an empty message, the
+  // members say why.
+  const members = [1, 2, 3, 4, 5, 6, 7].map((n) => Object.assign(new Error(`connect ECONNREFUSED 10.0.0.${n}:5432`), { code: "ECONNREFUSED" }));
+  const refused = Object.assign(new AggregateError(members, ""), { code: "ECONNREFUSED" });
+  const lines = errorForLog(refused).split("\n");
+  assert.equal(lines[0], "AggregateError");
+  assert.ok(lines.includes("    (code=ECONNREFUSED)"));
+  assert.ok(lines.includes("    [errors 1] connect ECONNREFUSED 10.0.0.1:5432 (code=ECONNREFUSED)"));
+  assert.ok(lines.includes("    [errors 5] connect ECONNREFUSED 10.0.0.5:5432 (code=ECONNREFUSED)"));
+  assert.equal(lines.at(-1), "    [errors] 2 more");
+  assert.ok(!lines.some((line) => line.startsWith("    [errors 6]")), "at most five members");
+  // A cause that is its own cause ends three deep.
+  const loop = new Error("loop");
+  loop.cause = loop;
+  assert.equal(errorForLog(loop).match(/\[cause\]/g).length, 3);
+  // The top fields stay apart for the unhandled-error line; a cause's are in the text.
+  assert.doesNotMatch(errorTextForLog(Object.assign(new Error("top"), { code: "X1" })), /X1/);
+  assert.match(errorTextForLog(new Error("top", { cause: Object.assign(new Error("inner"), { code: "X2" }) })), /\(code=X2\)$/);
+});
+
+test("errorForLog never throws: it runs in catch blocks (#173)", () => {
+  const throwing = Object.defineProperty(new Error("getter"), "stack", {
+    get() {
+      throw new Error("no stack");
+    },
+  });
+  assert.equal(errorForLog(throwing), "(the error could not be described)");
+  assert.equal(errorForLog(Object.create(null)), "(the error could not be described)");
+  assert.deepEqual(errorFieldsForLog(Object.defineProperty({}, "code", { get: () => { throw new Error("x"); } })), {});
+  assert.match(errorForLog(Object.assign(new Error("odd stack to g@h.test"), { stack: 42 })), /^odd stack to \[address\]$/);
+  assert.match(errorForLog(new AggregateError([Object.create(null)], "some")), /\[errors 1\] \(the error could not be described\)/);
+});
+
+test("no server log prints a whole error object (#173)", () => {
+  const sources = [
+    "server.js",
+    "db.js",
+    ...["routes", "services", "lib"].flatMap((dir) =>
+      readdirSync(dir, { recursive: true })
+        .filter((file) => /\.(js|mjs)$/.test(file))
+        .map((file) => `${dir}/${file.replaceAll("\\", "/")}`),
+    ),
+  ];
+  const ERROR = "(?:error|err|e|again|reason|cause)";
+  const WHOLE_ERROR = [
+    // console.error(error), console.error(label, error), ..., error, ...),
+    // over several lines too.
+    new RegExp(`console\\.\\w+\\(\\s*${ERROR}\\s*[,)]`, "g"),
+    new RegExp(`console\\.\\w+\\([^;]*?,\\s*${ERROR}\\s*[,)]`, "gs"),
+    // { error } in a logged object: JSON.stringify writes pg's detail.
+    new RegExp(`console\\.\\w+\\([^;]*?(?:(?<!\\$)\\{\\s*${ERROR}\\s*[,}]|,\\s*${ERROR}\\s*\\})`, "gs"),
+    /\.catch\(\s*console\./g,
+  ];
+  const offenders = sources.flatMap((file) => {
+    const text = readFileSync(file, "utf8");
+    return WHOLE_ERROR.flatMap((pattern) =>
+      [...text.matchAll(pattern)].map((match) => `${file}:${text.slice(0, match.index).split("\n").length}`),
+    );
+  });
+  assert.deepEqual(offenders, [], "log errorForLog(error), not error");
+  // The check finds what it is for.
+  const sample = 'console.error("a", error);\nconsole.error(\n  "b",\n  err,\n);\nconsole.warn(e);\nconsole.log({ error });\nconsole.log({ at, err });\nconsole.error(`x ${reason}`);\np.catch(console.error);\nconsole.error("c", errorForLog(error));';
+  assert.deepEqual(
+    WHOLE_ERROR.map((pattern) => [...sample.matchAll(pattern)].length),
+    [1, 2, 2, 1],
+  );
 });

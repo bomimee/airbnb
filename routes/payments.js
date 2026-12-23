@@ -21,6 +21,7 @@ import { refundCosts } from "../lib/payments/fees.js";
 import { toMinorUnits } from "../lib/payments/money.js";
 import { PaymentProviderError } from "../lib/payments/paypal.js";
 import { PAYPAL_ORDERS_ACCOUNT, TOO_MANY_ORDERS } from "../lib/rateLimits.js";
+import { errorForLog } from "../lib/redact.js";
 import { paypalCaptureSchema, refundRetrySchema, unansweredCheckedSchema } from "../lib/validation.js";
 import { deliverEmailsSoon } from "../services/afterAnswering.js";
 import { authenticate, requireRole } from "../services/auth.js";
@@ -106,7 +107,7 @@ router.post("/api/bookings/:id/paypal-order", authenticate, finishBeforeExit(asy
       if (refusedOutright(error)) return res.status(422).json(ORDER_REFUSED);
       return res.status(502).json(PROVIDER_UNREACHABLE);
     }
-    console.error("Failed to create PayPal order:", error);
+    console.error("Failed to create PayPal order:", errorForLog(error));
     res.status(500).json({ error: "Failed to start the payment" });
   }
 }));
@@ -199,7 +200,7 @@ router.post("/api/bookings/:id/paypal-capture", authenticate, finishBeforeExit(a
       console.error("[payments] PayPal capture got no clear answer:", error.message, error.debugId ?? "");
       return res.status(502).json(PROVIDER_UNREACHABLE);
     }
-    console.error("Failed to capture PayPal order:", error);
+    console.error("Failed to capture PayPal order:", errorForLog(error));
     res.status(500).json({ error: "Failed to complete the payment" });
   }
 }));
@@ -261,7 +262,7 @@ router.get("/api/payments/attention", authenticate, requireRole("host", "admin")
       unansweredCapturesTruncated: capturesTruncated,
     });
   } catch (error) {
-    console.error("Failed to list payments needing attention:", error);
+    console.error("Failed to list payments needing attention:", errorForLog(error));
     res.status(500).json({ error: "Failed to list payments needing attention" });
   }
 });
@@ -287,7 +288,7 @@ router.post("/api/payments/:id/unanswered-checked", authenticate, requireRole("h
     }
     res.json({ checked: true });
   } catch (error) {
-    console.error("Failed to note a checked payment:", error);
+    console.error("Failed to note a checked payment:", errorForLog(error));
     res.status(500).json({ error: "Failed to note the check" });
   }
 });
@@ -359,7 +360,7 @@ router.get("/api/payments/refunds", authenticate, requireRole("host", "admin"), 
       }),
     });
   } catch (error) {
-    console.error("Failed to list refund history:", error);
+    console.error("Failed to list refund history:", errorForLog(error));
     res.status(500).json({ error: "Failed to list refund history" });
   }
 });
@@ -408,7 +409,7 @@ router.post("/api/refunds/:id/retry", authenticate, requireRole("host", "admin")
     deliverEmailsSoon();
   } catch (error) {
     if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
-    console.error("Failed to retry a refund:", error);
+    console.error("Failed to retry a refund:", errorForLog(error));
     res.status(500).json({ error: "Failed to retry the refund" });
   }
 }));

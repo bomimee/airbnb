@@ -7,6 +7,7 @@ import {
   hasCompletedBooking,
   updateVillaReview,
 } from "../db.js";
+import { errorForLog } from "../lib/redact.js";
 import { reviewParamSchema, reviewSchema } from "../lib/validation.js";
 import { authenticate } from "../services/auth.js";
 import { validInput, villaIdParam } from "../services/requests.js";
@@ -19,7 +20,7 @@ router.get("/api/properties/:villaId/reviews", async (req, res) => {
     const reviews = await getVillaReviews(req.params.villaId);
     res.json({ reviews });
   } catch (error) {
-    console.error("Failed to fetch reviews:", error);
+    console.error("Failed to fetch reviews:", errorForLog(error));
     res.status(500).json({ error: "Failed to fetch reviews" });
   }
 });
@@ -41,7 +42,7 @@ router.post("/api/properties/:villaId/reviews", authenticate, async (req, res) =
     });
     res.status(201).json({ review });
   } catch (error) {
-    console.error("Failed to create review:", error);
+    console.error("Failed to create review:", errorForLog(error));
     res.status(500).json({ error: "Failed to create review" });
   }
 });
@@ -58,7 +59,7 @@ router.put("/api/reviews/:reviewId", authenticate, async (req, res) => {
     }
     res.json({ review });
   } catch (error) {
-    console.error("Failed to update review:", error);
+    console.error("Failed to update review:", errorForLog(error));
     res.status(500).json({ error: "Failed to update review" });
   }
 });
@@ -73,7 +74,7 @@ router.delete("/api/reviews/:reviewId", authenticate, async (req, res) => {
     }
     res.json({ success: true });
   } catch (error) {
-    console.error("Failed to delete review:", error);
+    console.error("Failed to delete review:", errorForLog(error));
     res.status(500).json({ error: "Failed to delete review" });
   }
 });

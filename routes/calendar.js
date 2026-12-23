@@ -29,6 +29,7 @@ import { isAnswerError } from "../lib/httpErrors.js";
 import { buildCalendar, exportUid, icalTimestamp } from "../lib/ical.js";
 import { checkFeedUrl, FeedError } from "../lib/icalFetch.js";
 import { LIMITS, TOO_MANY_REQUESTS } from "../lib/rateLimits.js";
+import { errorForLog } from "../lib/redact.js";
 import { bookingWindowEnd, stayRuleError, stayRulesOf, stayRulesOn } from "../lib/stayRules.js";
 import {
   availabilityQuerySchema,
@@ -55,7 +56,7 @@ router.get("/api/blocked-dates", authenticate, async (req, res) => {
     const { blockedDates, importedDates } = await getAllBlockedDates();
     res.json({ blockedDates, importedDates });
   } catch (error) {
-    console.error("Failed to fetch blocked dates:", error);
+    console.error("Failed to fetch blocked dates:", errorForLog(error));
     res.status(500).json({ error: "Failed to fetch blocked dates" });
   }
 });
@@ -85,7 +86,7 @@ router.post("/api/properties/:villaId/blocks", authenticate, requireRole("host",
     }
     res.status(201).json({ block });
   } catch (error) {
-    console.error("Failed to block dates:", error);
+    console.error("Failed to block dates:", errorForLog(error));
     res.status(500).json({ error: "Failed to block dates" });
   }
 });
@@ -107,7 +108,7 @@ router.delete("/api/properties/:villaId/blocks", authenticate, requireRole("host
     const { importedKept } = await unblockNights(villaId, startDate, endDate);
     res.json({ success: true, importedKept });
   } catch (error) {
-    console.error("Failed to unblock dates:", error);
+    console.error("Failed to unblock dates:", errorForLog(error));
     res.status(500).json({ error: "Failed to unblock dates" });
   }
 });
@@ -341,7 +342,7 @@ router.get("/api/properties/:villaId/calendar", async (req, res) => {
     if (isAnswerError(error)) {
       return res.status(error.status).json({ error: error.message });
     }
-    console.error("Calendar failed:", error);
+    console.error("Calendar failed:", errorForLog(error));
     res.status(500).json({ error: "Failed to load calendar" });
   }
 });
@@ -446,7 +447,7 @@ router.get("/api/properties/:villaId/availability", async (req, res) => {
     }
     res.json({ available: true });
   } catch (error) {
-    console.error("Availability check failed:", error);
+    console.error("Availability check failed:", errorForLog(error));
     res.status(500).json({ error: "Failed to check availability" });
   }
 });

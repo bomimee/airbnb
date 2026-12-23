@@ -29,6 +29,7 @@ import { isAnswerError } from "../lib/httpErrors.js";
 import { bookingAccessEmail } from "../lib/mailer/templates.js";
 import { CAPTURE_ANSWER_WAIT_MINUTES } from "../lib/payments/checkout.js";
 import { LIMITS } from "../lib/rateLimits.js";
+import { errorForLog } from "../lib/redact.js";
 import { STAY_TIMES } from "../lib/site.js";
 import {
   bookingAccessSchema,
@@ -59,7 +60,7 @@ router.get("/api/bookings/me", authenticate, async (req, res) => {
     const bookings = await getBookingsByUserId(req.user.id);
     res.json({ bookings });
   } catch (error) {
-    console.error("Failed to fetch user bookings:", error);
+    console.error("Failed to fetch user bookings:", errorForLog(error));
     res.status(500).json({ error: "Failed to fetch bookings" });
   }
 });
@@ -73,7 +74,7 @@ router.get("/api/bookings", authenticate, async (req, res) => {
     const bookings = await getAllBookings();
     res.json({ bookings });
   } catch (error) {
-    console.error("Failed to fetch all bookings:", error);
+    console.error("Failed to fetch all bookings:", errorForLog(error));
     res.status(500).json({ error: "Failed to fetch bookings" });
   }
 });
@@ -145,7 +146,7 @@ router.post("/api/bookings", authenticate, async (req, res) => {
         ...(error.retryAfterSeconds ? { retryAfterSeconds: error.retryAfterSeconds } : {}),
       });
     }
-    console.error("Failed to create booking:", error);
+    console.error("Failed to create booking:", errorForLog(error));
     res.status(500).json({ error: "Failed to create booking" });
   }
 });
@@ -155,7 +156,7 @@ router.get("/api/bookings/:id", authenticate, async (req, res) => {
     const booking = await bookingFor(req, res, { hostToo: true });
     if (booking) res.json({ booking: { ...bookingForGuest(booking), guest_details: await getGuestDetails(booking.id) } });
   } catch (error) {
-    console.error("Failed to fetch booking:", error);
+    console.error("Failed to fetch booking:", errorForLog(error));
     res.status(500).json({ error: "Failed to fetch booking" });
   }
 });
@@ -265,7 +266,7 @@ router.get("/api/bookings/by-number/:bookingNumber", authenticate, async (req, r
       yours,
     });
   } catch (error) {
-    console.error("Failed to fetch booking page:", error);
+    console.error("Failed to fetch booking page:", errorForLog(error));
     res.status(500).json({ error: "Failed to fetch booking" });
   }
 });
@@ -320,7 +321,7 @@ router.post("/api/booking-lookup", async (req, res) => {
     }
     res.status(202).json(LOOKUP_ANSWER);
   } catch (error) {
-    console.error("Booking lookup failed:", error);
+    console.error("Booking lookup failed:", errorForLog(error));
     res.status(500).json({ error: "Could not look up the booking. Please try again." });
   }
 });
@@ -360,7 +361,7 @@ router.post("/api/booking-access", limitRequests(LIMITS.bookingLink), async (req
     if ((await useBookingAccessLink(tokenHash)) !== booking.id) return gone();
     res.json({ booking: page, viewToken: viewTokenFor(booking.id) });
   } catch (error) {
-    console.error("Opening a booking link failed:", error);
+    console.error("Opening a booking link failed:", errorForLog(error));
     res.status(500).json({ error: "Could not open the booking. Please try again." });
   }
 });
@@ -375,7 +376,7 @@ router.get("/api/booking-view", async (req, res) => {
     if (!booking) return res.status(404).json({ error: "Booking not found" });
     res.json({ booking: await bookingPageOf(booking) });
   } catch (error) {
-    console.error("Failed to fetch booking page:", error);
+    console.error("Failed to fetch booking page:", errorForLog(error));
     res.status(500).json({ error: "Failed to fetch booking" });
   }
 });
