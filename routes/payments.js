@@ -119,12 +119,13 @@ router.post("/api/bookings/:id/paypal-capture", authenticate, finishBeforeExit(a
   } catch (error) {
     // 503 when the villa's locks were busy: nothing was captured, try again.
     if (isAnswerError(error)) return res.status(error.status).json({ error: error.message });
+    // Every definite no from PayPal comes back as an outcome above, after
+    // PayPal said the order has no capture. A PayPal error thrown here (no
+    // answer, a failed order lookup, a refused access token) says nothing
+    // about whether money moved: the guest is told to check, never that they
+    // were not charged (#114).
     if (error instanceof PaymentProviderError) {
-      if (refusedOutright(error)) {
-        console.error("[payments] PayPal refused the capture:", error.message, error.debugId ?? "");
-        return res.status(422).json(CAPTURE_REFUSED);
-      }
-      console.error("[payments] PayPal capture got no answer:", error.message, error.debugId ?? "");
+      console.error("[payments] PayPal capture got no clear answer:", error.message, error.debugId ?? "");
       return res.status(502).json(PROVIDER_UNREACHABLE);
     }
     console.error("Failed to capture PayPal order:", error);

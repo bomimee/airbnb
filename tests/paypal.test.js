@@ -559,6 +559,73 @@ test("after a lost answer the server asks PayPal before saying nobody was charge
   assert.equal((await refundsOf(unpaid.id)).length, 0);
 });
 
+test("when PayPal cannot be asked about an order, the guest is told to check, never 'you have not been charged' (#114)", async () => {
+  // A definite-looking refusal of the lookup itself (here a 401) says nothing
+  // about whether money moved.
+  const lookupFails = () => paypal.nextGetOrderCapture({ error: { status: 401, issue: "AUTHENTICATION_FAILURE", kind: "rejected" } });
+  const checkAgain = (res, what) => {
+    assert.equal(res.status, 502, `${what}: ${res.text}`);
+    assert.equal(res.json.code, "PAYMENT_PROVIDER_ERROR", what);
+    assert.doesNotMatch(res.text, /not been charged|AUTHENTICATION_FAILURE/, what);
+  };
+
+  // 1. PayPal says the order was captured already (by another request).
+  const taken = await hold();
+  const takenOrder = (await order(taken)).json.orderId;
+  paypal.captureBehindTheScenes(takenOrder);
+  lookupFails();
+  checkAgain(await capture(taken, takenOrder), "already captured");
+  assert.equal((await bookingRow(taken.id)).booking_status, "pending");
+  const [unsure] = await paymentsOf(taken.id);
+  assert.equal(unsure.status, "pending", "nothing recorded as refused");
+  assert.equal(unsure.metadata?.capture_attempt, undefined);
+  const confirmed = await capture(taken, takenOrder);
+  assert.equal(confirmed.status, 200, confirmed.text);
+  assert.equal(confirmed.json.outcome, "confirmed");
+  const captureIds = callsOf("captureOrder").filter((call) => call.orderId === takenOrder).map((call) => call.requestId);
+  assert.equal(captureIds.length, 2);
+  assert.equal(captureIds[0], captureIds[1], "the same request id: PayPal captures once");
+
+  // 2. The hold ended (or the booking was cancelled) after a capture that got no answer.
+  const ended = await hold();
+  const endedOrder = (await order(ended)).json.orderId;
+  paypal.nextCapture({ error: { kind: "unknown" }, afterEffect: true });
+  assert.equal((await capture(ended, endedOrder)).status, 502);
+  await expireHold(ended.id);
+  lookupFails();
+  checkAgain(await capture(ended, endedOrder), "hold ended");
+  assert.equal((await refundsOf(ended.id)).length, 0, "nothing decided yet");
+  const refunding = await capture(ended, endedOrder);
+  assert.equal(refunding.json.code, "NOT_CONFIRMED", "charged, so refunded");
+  assert.equal((await refundsOf(ended.id))[0].status, "succeeded");
+
+  // 3. A capture PayPal is still processing, asked about again.
+  const slow = await hold();
+  const slowOrder = (await order(slow)).json.orderId;
+  paypal.nextCapture({ status: "PENDING" });
+  assert.equal((await capture(slow, slowOrder)).status, 202);
+  lookupFails();
+  checkAgain(await capture(slow, slowOrder), "capture pending");
+  assert.equal((await paymentsOf(slow.id))[0].status, "pending");
+  paypal.orders.get(slowOrder).capture.status = "COMPLETED";
+  assert.equal((await capture(slow, slowOrder)).json.outcome, "confirmed");
+
+  // 4. The access token cannot be fetched (a refused 401) before asking.
+  const tokenless = await hold();
+  const tokenlessOrder = (await order(tokenless)).json.orderId;
+  paypal.nextCapture({ error: { kind: "unknown" }, afterEffect: true });
+  assert.equal((await capture(tokenless, tokenlessOrder)).status, 502);
+  paypal.nextWarmUp({ error: { status: 401, issue: "invalid_client", kind: "rejected" } });
+  checkAgain(await capture(tokenless, tokenlessOrder), "no access token");
+  assert.equal((await capture(tokenless, tokenlessOrder)).json.outcome, "confirmed");
+
+  // An order PayPal answers with no capture is still told the truth.
+  const unpaid = await hold();
+  const unpaidOrder = (await order(unpaid)).json.orderId;
+  await expireHold(unpaid.id);
+  assert.equal((await capture(unpaid, unpaidOrder)).json.code, "HOLD_EXPIRED");
+});
+
 test("while PayPal processes a capture, no second payment starts, and asking again settles it", async () => {
   const booking = await hold();
   const first = (await order(booking)).json.orderId;
