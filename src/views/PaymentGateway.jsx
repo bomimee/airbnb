@@ -5,7 +5,8 @@ import { errorOf } from "../api/client";
 import { bookingCalendarPath, bookingPath, checkoutPath } from "../utils/paths";
 import { cancellationPolicyLines, discountLabel, taxPercent } from "../utils/villaHelpers";
 import { MIN_MINUTES_LEFT_TO_PAY } from "../../lib/holds.js";
-import { CheckCircle, ChevronLeft, Clock, CreditCard, Info, Pencil } from "lucide-react";
+import { newMessagesNote } from "../../lib/messages.js";
+import { CheckCircle, ChevronLeft, Clock, CreditCard, Info, Mail, Pencil } from "lucide-react";
 import { GuestDetailsForm, GuestDetailsSummary } from "../components/GuestDetails";
 import { ApproxTotal } from "../components/ApproxPrice";
 import { formValuesOf, saveGuestDetails } from "../utils/guestDetailsForm";
@@ -695,6 +696,15 @@ export default function PaymentGateway() {
           {phase === "closed" && <p style={{ ...noteStyle, marginTop: "12px" }}>It can no longer be paid for.</p>}
           {!confirmed && phase !== "closed" && (
             <p style={{ ...noteStyle, marginTop: "12px" }}>Only the guest who made this booking can pay for it.</p>
+          )}
+          {/* The host's messages not read yet, from the guest's own list (#92). */}
+          {!someoneElses && newMessagesNote(listed?.unreadMessages) && (
+            <p style={{ ...noteStyle, marginTop: "12px" }}>
+              <Link to={`${bookingPath(booking.booking_number)}#messages`} style={{ color: "#2563EB", fontWeight: 600 }}>
+                <Mail size={13} style={{ verticalAlign: "-2px", marginRight: "4px" }} />
+                {newMessagesNote(listed.unreadMessages)}
+              </Link>
+            </p>
           )}
           <div style={{ display: "flex", gap: "12px", justifyContent: "center", flexWrap: "wrap", marginTop: "24px" }}>
             <Link className="btn btn-primary" to={bookingPath(booking.booking_number)}>

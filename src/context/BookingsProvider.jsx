@@ -17,6 +17,9 @@ const bookingFromServer = (booking, ownEmail) => ({
   userEmail: booking.guest_email || ownEmail || "",
   // Who is coming (PLAN P4-5), in the host's list; null when not given.
   guestDetails: booking.guest_details ?? null,
+  // The host's messages the guest has not read, in the guest's own list
+  // (PLAN #92); the host's count is the inbox's.
+  unreadMessages: booking.unread_messages ?? 0,
   // A payment hold whose time is up is "Expired" until the server marks it
   // cancelled (PLAN P3-4, #43).
   status:

@@ -594,10 +594,14 @@ export const releaseRateLimitSlot = async (id) => {
 const holdLapsed = (alias = "") =>
   `(${alias}booking_status = 'pending' AND (${alias}hold_expires_at IS NULL OR ${alias}hold_expires_at <= NOW()))`;
 
+// The guest's own bookings, each with how many of the host's messages in its
+// conversation they have not read (PLAN #92; booking_messages_unread).
 export const getBookingsByUserId = async (userId) => {
   const result = await pool.query(
     `SELECT id, booking_number, villa_id, check_in_date, check_out_date, guests, nights, price_per_night, total_amount, payment_status, booking_status,
-            hold_expires_at, ${holdLapsed()} AS hold_lapsed, created_at
+            hold_expires_at, ${holdLapsed()} AS hold_lapsed, created_at,
+            (SELECT COUNT(*)::int FROM booking_messages m
+              WHERE m.booking_id = bookings.id AND m.sender = 'host' AND m.read_at IS NULL) AS unread_messages
      FROM bookings
      WHERE guest_id = $1
      ORDER BY created_at DESC`,
