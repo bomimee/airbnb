@@ -5,6 +5,7 @@
 import { readFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { runsLaunchReset, touchesEnvDb } from "./guardRules.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -49,25 +50,14 @@ if (tool === "Bash" || tool === "PowerShell") {
   // The launch reset (P6-3) deletes every booking, payment and guest account
   // from the database in .env. Only the owner runs it, whatever that database
   // is and even with .claude/allow-remote-db; tests check lib/launchReset.js.
-  if (
-    /\bnode(\.exe)?["']?\s+((--?[\w-]+(=\S+)?|(-r|--require|--import|--env-file|--loader)\s+\S+)\s+)*["']?([^\s"']*[\\/])?reset-for-launch\.mjs\b/.test(cmd) ||
-    /\bnpm(\.cmd)?["']?\s([^|;&\n]*\s)?(run|run-script)\s+["']?reset-for-launch\b/.test(cmd)
-  ) {
+  if (runsLaunchReset(cmd)) {
     block("The launch reset deletes bookings, payments and guest accounts from the database in .env. Only the owner runs it (docs/DEPLOY.md). Test lib/launchReset.js with `npm test` instead.");
   }
 
-  // All use the DATABASE_URL in .env: the real server writes data on boot,
-  // `npm run migrate` changes the schema, `npm run create-host` adds a host
-  // account (P5-3) and `npm run move-photos` rewrites photo rows (P5-4). If
-  // that is a remote database it may be the production one.
-  // Matches `node` whose script (first argument after its flags, relative,
-  // absolute or quoted) is one of these, and `npm` with any flags followed by
-  // run/run-script and one of them. Tools that merely take these files as
-  // arguments (eslint, git) are not matched.
-  const touchesEnvDb =
-    /\bnode(\.exe)?["']?\s+((--?[\w-]+(=\S+)?|(-r|--require|--import|--env-file|--loader)\s+\S+)\s+)*["']?([^\s"']*[\\/])?(server\.js|migrate\.mjs|create-host\.mjs|move-photos-to-storage\.mjs)\b/.test(cmd) ||
-    /\bnpm(\.cmd)?["']?\s([^|;&\n]*\s)?(run|run-script)\s+(server|migrate|create-host|move-photos)\b/.test(cmd);
-  if (touchesEnvDb && !existsSync(path.join(ROOT, ".claude", "allow-remote-db"))) {
+  // The server, migrations, create-host and move-photos all use the
+  // DATABASE_URL in .env (scripts/harness/guardRules.mjs). If that is a remote
+  // database it may be the production one.
+  if (touchesEnvDb(cmd) && !existsSync(path.join(ROOT, ".claude", "allow-remote-db"))) {
     let remote = false;
     try {
       const m = readFileSync(path.join(ROOT, ".env"), "utf8").match(/^DATABASE_URL\s*=\s*(.+)$/m);
