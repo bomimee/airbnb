@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useLocation, useNavigate } from "react-router";
 import { useAuth } from "../context/contexts";
+import CurrencyPicker from "./CurrencyPicker";
 import {
   Menu,
   X,
@@ -123,6 +124,9 @@ export default function Navbar({ onOpenAuth }) {
           >
             Villas
           </button>
+
+          {/* Approximate prices in another currency (P7-3). */}
+          <CurrencyPicker />
 
           {/* If user is Host or Admin, show Dashboard link */}
           {currentUser && ["host", "admin"].includes(currentUser.role) && (
@@ -291,6 +295,7 @@ export default function Navbar({ onOpenAuth }) {
           >
             Villas
           </button>
+          <CurrencyPicker style={{ alignSelf: "flex-start", margin: "4px 0 8px" }} />
 
           {currentUser ? (
             <>

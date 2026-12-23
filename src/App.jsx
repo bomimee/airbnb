@@ -3,6 +3,7 @@ import { Link, Route, Routes, useLocation, useNavigationType, useParams } from "
 import { AuthProvider } from "./context/AuthProvider";
 import { VillasProvider } from "./context/VillasProvider";
 import { BookingsProvider } from "./context/BookingsProvider";
+import { CurrencyProvider } from "./context/CurrencyProvider";
 import { useAuth, useVillas } from "./context/contexts";
 import Navbar from "./components/Navbar";
 import Footer from "./components/Footer";
@@ -33,7 +34,8 @@ import EmailConfirmBanner from "./components/EmailConfirmBanner";
 //   /bookings/access#<token> a booking opened from the emailed link
 //   /verify-email#<token>    confirming an email address (P4-7)
 //   /account                 the guest's bookings
-//   /host, /host/content     the host's dashboard and content editor
+//   /host, /host/content, /host/revenue   the host's dashboard, content editor
+//                            and revenue report (P7-2)
 //   /cancellation-policy, /house-rules, /terms, /privacy   the policies (P6-4)
 // The hosting must answer every path with index.html (Vite's dev server and
 // preview do).
@@ -216,7 +218,9 @@ export default function App() {
     <AuthProvider>
       <VillasProvider>
         <BookingsProvider>
-          <Layout />
+          <CurrencyProvider>
+            <Layout />
+          </CurrencyProvider>
         </BookingsProvider>
       </VillasProvider>
     </AuthProvider>

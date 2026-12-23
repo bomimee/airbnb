@@ -1,12 +1,25 @@
 import { Link, useNavigate } from "react-router";
 import { useVillas } from "../context/contexts";
 import { MapPin, Phone, Mail } from "lucide-react";
-import { OPERATOR_NAME, SITE_NAME, STAY_TIMES, VILLA_ADDRESS } from "../../lib/site.js";
+import { OPERATOR_NAME, SITE_NAME, STAY_TIMES, VILLA_ADDRESS, telHref } from "../../lib/site.js";
 
 const policyLink = { color: "var(--gray-300)", textDecoration: "none" };
+const socialLink = { color: "var(--secondary)", transition: "color var(--transition-fast)", display: "inline-flex" };
+const socialIcon = {
+  viewBox: "0 0 24 24",
+  width: "20",
+  height: "20",
+  stroke: "currentColor",
+  strokeWidth: "2",
+  fill: "none",
+  strokeLinecap: "round",
+  strokeLinejoin: "round",
+};
 
 export default function Footer() {
-  const { contactEmail, villaIds, villaConfigs } = useVillas();
+  const { contactEmail, siteSettings, villaIds, villaConfigs } = useVillas();
+  // The phone number and social pages the host gave (#128); none until then.
+  const { contactPhone, instagramUrl, facebookUrl } = siteSettings;
   const navigate = useNavigate();
 
   return (
@@ -65,52 +78,27 @@ export default function Footer() {
             with nature in our modern sanctuaries designed for peace, privacy,
             and ocean breeze.
           </p>
-          <div style={{ display: "flex", gap: "12px", marginTop: "8px" }}>
-            <a
-              href="#instagram"
-              style={{
-                color: "var(--secondary)",
-                transition: "color var(--transition-fast)",
-                display: "inline-flex",
-              }}
-            >
-              <svg
-                viewBox="0 0 24 24"
-                width="20"
-                height="20"
-                stroke="currentColor"
-                strokeWidth="2"
-                fill="none"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              >
-                <rect x="2" y="2" width="20" height="20" rx="5" ry="5"></rect>
-                <path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z"></path>
-                <line x1="17.5" y1="6.5" x2="17.51" y2="6.5"></line>
-              </svg>
-            </a>
-            <a
-              href="#facebook"
-              style={{
-                color: "var(--secondary)",
-                transition: "color var(--transition-fast)",
-                display: "inline-flex",
-              }}
-            >
-              <svg
-                viewBox="0 0 24 24"
-                width="20"
-                height="20"
-                stroke="currentColor"
-                strokeWidth="2"
-                fill="none"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              >
-                <path d="M18 2h-3a5 5 0 0 0-5 5v3H7v4h3v8h4v-8h3l1-4h-4V7a1 1 0 0 1 1-1h3z"></path>
-              </svg>
-            </a>
-          </div>
+          {/* The villas' pages, once the host has given them (#128). */}
+          {(instagramUrl || facebookUrl) && (
+            <div style={{ display: "flex", gap: "12px", marginTop: "8px" }}>
+              {instagramUrl && (
+                <a href={instagramUrl} target="_blank" rel="noopener noreferrer" aria-label="Instagram" style={socialLink}>
+                  <svg {...socialIcon}>
+                    <rect x="2" y="2" width="20" height="20" rx="5" ry="5"></rect>
+                    <path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z"></path>
+                    <line x1="17.5" y1="6.5" x2="17.51" y2="6.5"></line>
+                  </svg>
+                </a>
+              )}
+              {facebookUrl && (
+                <a href={facebookUrl} target="_blank" rel="noopener noreferrer" aria-label="Facebook" style={socialLink}>
+                  <svg {...socialIcon}>
+                    <path d="M18 2h-3a5 5 0 0 0-5 5v3H7v4h3v8h4v-8h3l1-4h-4V7a1 1 0 0 1 1-1h3z"></path>
+                  </svg>
+                </a>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Quick Links */}
@@ -230,10 +218,14 @@ export default function Footer() {
               />
               <span>{VILLA_ADDRESS}</span>
             </li>
-            <li style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-              <Phone size={18} style={{ color: "var(--secondary)" }} />
-              <span>+62 361 789 2234</span>
-            </li>
+            {contactPhone && (
+              <li style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                <Phone size={18} style={{ color: "var(--secondary)" }} />
+                <a href={telHref(contactPhone)} style={policyLink}>
+                  {contactPhone}
+                </a>
+              </li>
+            )}
             {contactEmail && (
               <li style={{ display: "flex", alignItems: "center", gap: "8px" }}>
                 <Mail size={18} style={{ color: "var(--secondary)" }} />

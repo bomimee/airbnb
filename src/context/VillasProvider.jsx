@@ -5,6 +5,10 @@ import { mergeVillaConfigs, villaPricingOf } from "../utils/villaHelpers";
 import { uploadPhoto } from "../utils/photos";
 import { DEFAULT_CONTACT_EMAIL } from "../../lib/site.js";
 
+// The site settings before they load, and what is not given (#128: the
+// footer shows no phone number or social link until the host gives one).
+const NO_SITE_SETTINGS = { contactEmail: "", houseRules: [], contactPhone: "", instagramUrl: "", facebookUrl: "" };
+
 const mapServerReview = (r) => ({
   id: r.id,
   villaId: r.villa_id,
@@ -31,8 +35,9 @@ export const VillasProvider = ({ children }) => {
   const [propertyPhotos, setPropertyPhotos] = useState({});
   const [propertySections, setPropertySections] = useState({});
   const [datePricing, setDatePricing] = useState({});
-  // The contact email and house rules (PLAN P6-4), the same for every visitor.
-  const [siteSettings, setSiteSettings] = useState({ contactEmail: "", houseRules: [] });
+  // The contact email and house rules (PLAN P6-4), and the footer's phone
+  // number and social pages (#128), the same for every visitor.
+  const [siteSettings, setSiteSettings] = useState(NO_SITE_SETTINGS);
   // "loading", "ready" or "error": empty settings are not yet loaded ones.
   const [siteSettingsStatus, setSiteSettingsStatus] = useState("loading");
   const [reviews, setReviews] = useState(() => {
@@ -75,10 +80,10 @@ export const VillasProvider = ({ children }) => {
     localStorage.removeItem("sentilow_contact_email");
     apiFetch("/api/site-settings").then((res) => {
       if (!current) return;
-      if (res.ok) setSiteSettings(res.data);
+      if (res.ok) setSiteSettings({ ...NO_SITE_SETTINGS, ...res.data });
       else {
         console.warn("[villas] site settings unavailable:", res.data.error);
-        setSiteSettings({ contactEmail: DEFAULT_CONTACT_EMAIL, houseRules: [] });
+        setSiteSettings({ ...NO_SITE_SETTINGS, contactEmail: DEFAULT_CONTACT_EMAIL });
       }
       setSiteSettingsStatus(res.ok ? "ready" : "error");
     });
@@ -134,13 +139,13 @@ export const VillasProvider = ({ children }) => {
     return nextConfigs;
   }, []);
 
-  // Saves the contact email and house rules (host only). { ok } or
-  // { ok: false, error } with the server's message.
+  // Saves the site settings (host only). { ok } or { ok: false, error } with
+  // the server's message.
   const saveSiteSettings = useCallback(
     async (settings) => {
       const res = await send("/api/site-settings", { method: "PUT", body: settings });
       if (!res.ok) return { ok: false, error: errorOf(res, `Save failed (${res.status})`) };
-      setSiteSettings(res.data);
+      setSiteSettings({ ...NO_SITE_SETTINGS, ...res.data });
       setSiteSettingsStatus("ready");
       return { ok: true };
     },

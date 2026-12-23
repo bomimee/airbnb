@@ -1486,30 +1486,75 @@ export const setEmailText = async (kind, intro) => {
 
 // ───────────── Site settings (PLAN P6-4) ─────────────
 
-const siteSettingsOf = (row) => ({ contactEmail: row.contact_email, houseRules: row.house_rules });
+const SITE_SETTINGS_COLUMNS = "contact_email, house_rules, contact_phone, instagram_url, facebook_url";
+const siteSettingsOf = (row) => ({
+  contactEmail: row.contact_email,
+  houseRules: row.house_rules,
+  contactPhone: row.contact_phone,
+  instagramUrl: row.instagram_url,
+  facebookUrl: row.facebook_url,
+});
 
-// The contact email and house rules (migration 031: one row). Should the row
-// be gone, it is put back with its defaults rather than failing every page.
+// The contact email, house rules, and the footer's phone number and social
+// pages (migrations 031, 032: one row). Should the row be gone, it is put back
+// with its defaults rather than failing every page.
 export const getSiteSettings = async () => {
-  const result = await pool.query("SELECT contact_email, house_rules FROM site_settings");
+  const result = await pool.query(`SELECT ${SITE_SETTINGS_COLUMNS} FROM site_settings`);
   if (result.rows[0]) return siteSettingsOf(result.rows[0]);
   const restored = await pool.query(
     `INSERT INTO site_settings DEFAULT VALUES ON CONFLICT (id) DO UPDATE SET id = site_settings.id
-     RETURNING contact_email, house_rules`,
+     RETURNING ${SITE_SETTINGS_COLUMNS}`,
   );
   return siteSettingsOf(restored.rows[0]);
 };
 
-// Saves both; returns them as stored.
-export const updateSiteSettings = async ({ contactEmail, houseRules }) => {
+// Saves the email and rules, and each of the phone number and social pages
+// that is given (one left out keeps what is saved); returns them as stored.
+export const updateSiteSettings = async ({ contactEmail, houseRules, contactPhone, instagramUrl, facebookUrl }) => {
   const result = await pool.query(
-    `INSERT INTO site_settings (contact_email, house_rules) VALUES ($1, $2::jsonb)
+    `INSERT INTO site_settings (contact_email, house_rules, contact_phone, instagram_url, facebook_url)
+     VALUES ($1, $2::jsonb, COALESCE($3, ''), COALESCE($4, ''), COALESCE($5, ''))
      ON CONFLICT (id) DO UPDATE SET contact_email = EXCLUDED.contact_email,
-       house_rules = EXCLUDED.house_rules, updated_at = NOW()
-     RETURNING contact_email, house_rules`,
-    [contactEmail, JSON.stringify(houseRules)],
+       house_rules = EXCLUDED.house_rules,
+       contact_phone = COALESCE($3, site_settings.contact_phone),
+       instagram_url = COALESCE($4, site_settings.instagram_url),
+       facebook_url = COALESCE($5, site_settings.facebook_url),
+       updated_at = NOW()
+     RETURNING ${SITE_SETTINGS_COLUMNS}`,
+    [contactEmail, JSON.stringify(houseRules), contactPhone ?? null, instagramUrl ?? null, facebookUrl ?? null],
   );
   return siteSettingsOf(result.rows[0]);
+};
+
+// ───────────── Exchange rates (PLAN P7-3) ─────────────
+
+// Keeps a provider's answer ({ rateDate, rates: { CODE: per dollar } }), one
+// row per currency. A rate for an earlier day than the one kept is left out
+// (two servers, or a late answer); the same day again counts as a fetch.
+// Returns how many rows were written.
+export const saveExchangeRates = async ({ rateDate, rates }) => {
+  const codes = Object.keys(rates);
+  const result = await pool.query(
+    `INSERT INTO exchange_rates (currency, per_usd, rate_date)
+     SELECT code, rate, $3::date FROM UNNEST($1::text[], $2::numeric[]) AS answer(code, rate)
+     ON CONFLICT (currency) DO UPDATE
+       SET per_usd = EXCLUDED.per_usd, rate_date = EXCLUDED.rate_date, fetched_at = NOW()
+       WHERE exchange_rates.rate_date <= EXCLUDED.rate_date`,
+    [codes, codes.map((code) => rates[code]), rateDate],
+  );
+  return result.rowCount;
+};
+
+// When the rates job last kept an answer (a Date), or null before the first.
+export const lastExchangeRateFetch = async () => {
+  const result = await pool.query("SELECT MAX(fetched_at) AS last FROM exchange_rates");
+  return result.rows[0].last;
+};
+
+// Every kept rate: [{ currency, perUsd, rateDate }].
+export const getExchangeRates = async () => {
+  const result = await pool.query("SELECT currency, per_usd, rate_date FROM exchange_rates ORDER BY currency");
+  return result.rows.map((row) => ({ currency: row.currency, perUsd: Number(row.per_usd), rateDate: row.rate_date }));
 };
 
 // ───────────── Booking messages (PLAN P4-4) ─────────────
@@ -2106,6 +2151,79 @@ export const getRefundHistory = async (days, limit) => {
     [days, limit],
   );
   return result.rows;
+};
+
+// The rows of the revenue report (PLAN P7-2, lib/revenueReport.js) for the
+// nights [from, to): every villa, the confirmed, completed and cancelled
+// bookings with a night in it, and the blocks on it. For each villa, whether
+// it has a calendar from another channel. For each booking, what PayPal
+// finished refunding of the payment that paid for it, what of it is still
+// being refunded or failed, and whether such a payment exists: one that took
+// money and was not refunded for not confirming the booking (kind
+// 'unconfirmed_payment', as getPayingPayment picks it). USD only (invariant 8;
+// IDR comes with Xendit, P3-5). Payments from before PayPal (amount_minor
+// NULL) do not count.
+export const getRevenueReportRows = async (from, to) => {
+  const [villas, bookings, blocks] = await Promise.all([
+    pool.query(
+      `SELECT v.villa_id, v.name,
+              EXISTS (SELECT 1 FROM external_calendars e WHERE e.villa_id = v.villa_id) AS has_channel_calendar
+         FROM (SELECT COALESCE(p.villa_id, c.villa_id) AS villa_id,
+                      COALESCE(NULLIF(c.config->>'name', ''), p.title, p.villa_id, c.villa_id) AS name
+                 FROM properties p
+                 FULL JOIN villa_configs c ON c.villa_id = p.villa_id) v
+        ORDER BY v.villa_id`,
+    ),
+    pool.query(
+      `WITH paying AS (
+         SELECT p.id, p.booking_id
+           FROM payments p
+          WHERE p.status IN ('succeeded', 'refunded') AND p.amount_minor IS NOT NULL AND p.currency = 'USD'
+            AND NOT EXISTS (SELECT 1 FROM refunds r WHERE r.payment_id = p.id AND r.kind = 'unconfirmed_payment')
+       )
+       SELECT b.villa_id, b.check_in_date, b.check_out_date, b.booking_status, b.payment_status,
+              b.total_amount::text AS total_amount, b.price_per_night::text AS price_per_night, b.price_breakdown,
+              (SELECT COALESCE(SUM(r.amount_minor), 0)
+                 FROM refunds r
+                 JOIN paying ON paying.id = r.payment_id
+                WHERE paying.booking_id = b.id AND r.status = 'succeeded' AND r.currency = 'USD')::bigint AS refunded_minor,
+              (SELECT COALESCE(SUM(r.amount_minor), 0)
+                 FROM refunds r
+                 JOIN paying ON paying.id = r.payment_id
+                WHERE paying.booking_id = b.id AND r.status IN ('pending', 'failed') AND r.currency = 'USD')::bigint
+                AS unfinished_refund_minor,
+              EXISTS (SELECT 1 FROM paying WHERE paying.booking_id = b.id) AS has_payment
+         FROM bookings b
+        WHERE b.booking_status IN ('confirmed', 'completed', 'cancelled')
+          AND b.check_in_date < $2::date AND b.check_out_date > $1::date
+        ORDER BY b.id`,
+      [from, to],
+    ),
+    pool.query(
+      `SELECT villa_id, start_date, end_date, source
+         FROM availability_blocks
+        WHERE start_date < $2::date AND end_date > $1::date
+        ORDER BY id`,
+      [from, to],
+    ),
+  ]);
+  return {
+    villas: villas.rows.map((row) => ({ villaId: row.villa_id, name: row.name, hasChannelCalendar: row.has_channel_calendar })),
+    bookings: bookings.rows.map((row) => ({
+      villaId: row.villa_id,
+      checkIn: row.check_in_date,
+      checkOut: row.check_out_date,
+      status: row.booking_status,
+      paymentStatus: row.payment_status,
+      totalAmount: row.total_amount,
+      pricePerNight: row.price_per_night,
+      priceBreakdown: row.price_breakdown,
+      refundedMinor: Number(row.refunded_minor),
+      unfinishedRefundMinor: Number(row.unfinished_refund_minor),
+      hasPayment: row.has_payment,
+    })),
+    blocks: blocks.rows.map((row) => ({ villaId: row.villa_id, startDate: row.start_date, endDate: row.end_date, source: row.source })),
+  };
 };
 
 // The payment of a capture.

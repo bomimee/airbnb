@@ -2,6 +2,7 @@ import { useState, useEffect } from "react";
 import { useNavigate, useParams } from "react-router";
 import { useAuth, useBookings, useVillas } from "../context/contexts";
 import { bookingCalendarPath } from "../utils/paths";
+import ApproxPrice from "../components/ApproxPrice";
 import {
   fallbackHueOf,
   formatUsd,
@@ -287,6 +288,7 @@ export default function VillaDetails({ onOpenAuth }) {
                 <span className="villa-price-value">{pricing ? formatUsd(pricing.pricePerNight) : "–"}</span>
                 <span className="villa-price-unit">/ night</span>
               </div>
+              {pricing && <ApproxPrice usd={pricing.pricePerNight} style={{ display: "block", marginTop: "2px" }} />}
             </div>
             <div className="villa-price-badge">Instant booking</div>
           </div>

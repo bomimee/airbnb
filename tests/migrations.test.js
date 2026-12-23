@@ -120,6 +120,7 @@ const APP_TABLES = [
   "email_outbox",
   "email_texts",
   "email_verifications",
+  "exchange_rates",
   "external_calendars",
   "google_sign_in_codes",
   "ical_exports",
@@ -1774,6 +1775,63 @@ test("031: one settings row with the footer's contact email and rule; no value c
   });
 });
 
+test("032: the footer's phone number and social pages, empty in the settings row; no value changes; wrong values are refused (#128)", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("031"), ...quiet });
+    await pool.query(`UPDATE site_settings SET contact_email = 'stay@example.test', house_rules = '["No pets."]'::jsonb`);
+    const before = await snapshot(pool);
+
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("032"), ...quiet })).applied, ["032_site_contact_links.sql"]);
+    const after = await snapshot(pool);
+    for (const table of Object.keys(before)) {
+      assert.deepEqual(sameColumnsAs(after[table], before[table]), before[table], `${table}: no earlier value changes`);
+    }
+    const rows = (await pool.query("SELECT contact_email, house_rules, contact_phone, instagram_url, facebook_url FROM site_settings")).rows;
+    assert.deepEqual(rows, [
+      { contact_email: "stay@example.test", house_rules: ["No pets."], contact_phone: "", instagram_url: "", facebook_url: "" },
+    ]);
+    // A row put back with its defaults (getSiteSettings) has them too.
+    await pool.query("DELETE FROM site_settings");
+    await pool.query("INSERT INTO site_settings DEFAULT VALUES");
+    const restored = (await pool.query("SELECT contact_phone, instagram_url, facebook_url FROM site_settings")).rows;
+    assert.deepEqual(restored, [{ contact_phone: "", instagram_url: "", facebook_url: "" }]);
+
+    const refused = (error) => error.code === "23514";
+    await assert.rejects(pool.query(`UPDATE site_settings SET contact_phone = '${"1".repeat(31)}'`), refused, "phone length");
+    await assert.rejects(pool.query("UPDATE site_settings SET instagram_url = 'http://instagram.com/x'"), refused, "https only");
+    await assert.rejects(pool.query("UPDATE site_settings SET facebook_url = 'javascript:alert(1)'"), refused, "https only");
+    await assert.rejects(pool.query(`UPDATE site_settings SET facebook_url = 'https://facebook.com/${"a".repeat(300)}'`), refused, "url length");
+    await assert.rejects(pool.query("UPDATE site_settings SET contact_phone = NULL"), (error) => error.code === "23502", "not null");
+    await pool.query("UPDATE site_settings SET contact_phone = '+62 812 3456 7890', instagram_url = 'https://instagram.com/x', facebook_url = ''");
+  });
+});
+
+test("033: an empty exchange_rates table, one row per currency other than USD; no existing value changes (P7-3)", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("032"), ...quiet });
+    await pool.query(`UPDATE site_settings SET contact_email = 'stay@example.test'`);
+    const before = await snapshot(pool);
+
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("033"), ...quiet })).applied, ["033_exchange_rates.sql"]);
+    const after = await snapshot(pool);
+    for (const table of Object.keys(before)) {
+      assert.deepEqual(sameColumnsAs(after[table], before[table]), before[table], `${table}: no earlier value changes`);
+    }
+    assert.deepEqual((await pool.query("SELECT * FROM exchange_rates")).rows, []);
+
+    const refused = (error) => error.code === "23514";
+    const insert = (currency, perUsd) =>
+      pool.query("INSERT INTO exchange_rates (currency, per_usd, rate_date) VALUES ($1, $2, '2026-12-22')", [currency, perUsd]);
+    await assert.rejects(insert("USD", 1), refused, "never USD");
+    await assert.rejects(insert("Idr", 16000), refused, "a code");
+    await assert.rejects(insert("IDR", 0), refused, "positive");
+    await insert("IDR", 16250.5);
+    await assert.rejects(insert("IDR", 16300), (error) => error.code === "23505", "one row per currency");
+    const rows = (await pool.query("SELECT currency, per_usd, rate_date, fetched_at IS NOT NULL AS fetched FROM exchange_rates")).rows;
+    assert.deepEqual(rows, [{ currency: "IDR", per_usd: "16250.5", rate_date: "2026-12-22", fetched: true }]);
+  });
+});
+
 test("028 stops, changing nothing, when two accounts differ only in letter case (#90)", async () => {
   await withDatabase(async (pool) => {
     await runMigrations(pool, { dir: await migrationsUpTo("027"), ...quiet });
@@ -1822,6 +1880,8 @@ const PINNED_CHECKSUMS = {
   "029_photo_storage.sql": "b83bdc0378e18b04e0378c58eb7602cd06f7c66e5c814c797d09674a2010c1bb",
   "030_photo_deletions.sql": "0988a7b82879e8b03097fab96334863f9bf38c6045a1840b4fdcb40bcd77fb97",
   "031_site_settings.sql": "dba52ea2e06b146b12ba2daa2dcd4554322a84adca788edb29ab693a81270bfa",
+  "032_site_contact_links.sql": "49d54c0ede942a60a1c2045efba0f2a099656719add0685022a4e7a00c39b1ac",
+  "033_exchange_rates.sql": "a3ae9ba0b5f3e44bc8aa04ac43d48dbae50a02c1734491319c40accce5f283bf",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {

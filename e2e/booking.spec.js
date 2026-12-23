@@ -6,9 +6,12 @@
 import { readFileSync } from "node:fs";
 import { expect, test } from "@playwright/test";
 import { addDays, todayInVillaTz } from "../lib/dates.js";
+import { approxText } from "../lib/currency.js";
+import { FAKE_RATES } from "../lib/exchangeRates/fake.js";
 
 // The guest scripts/harness/dev-local.mjs seeds.
 const GUEST = { name: "Local Guest", email: "guest@local.test", password: "localdev123" };
+const HOST = { email: "host@local.test", password: "localdev123" };
 const VILLA = "Sunrise Villa";
 const PAYPAL_SDK = readFileSync(new URL("./support/paypal-sdk-stand-in.js", import.meta.url), "utf8");
 
@@ -212,4 +215,174 @@ test("a search when the villa list could not load says so", async ({ page }) => 
   await searchFor(page, checkIn, addDays(checkIn, 2));
   await expect(page.getByText("Could not load the villas. Please check your connection and reload the page.")).toBeVisible();
   await expect(page.getByText(/Our villas sleep up to/)).toHaveCount(0);
+});
+
+// The footer's phone number and Instagram and Facebook links come from the
+// host's settings (#128): none until the host gives them, then on every page,
+// and none again once emptied.
+test("the host gives the footer's phone number and social pages", async ({ page }) => {
+  const footer = page.locator("footer");
+  const phoneLink = footer.locator('a[href^="tel:"]');
+  const instagram = footer.getByRole("link", { name: "Instagram" });
+  const facebook = footer.getByRole("link", { name: "Facebook" });
+
+  // The settings as the server gives them (not the footer's fallback when
+  // they cannot be loaded, which has no phone number or links either).
+  const settingsLoaded = page.waitForResponse((res) => res.url().endsWith("/api/site-settings") && res.request().method() === "GET");
+  await page.goto("/");
+  expect((await settingsLoaded).ok()).toBe(true);
+  await expect(footer.getByText("contact@sentilowbali.com")).toBeVisible();
+  await expect(phoneLink).toHaveCount(0);
+  await expect(instagram).toHaveCount(0);
+  await expect(facebook).toHaveCount(0);
+
+  await page.getByRole("button", { name: "Sign In", exact: true }).first().click();
+  const signIn = page.locator("form").filter({ has: page.getByLabel("Password", { exact: true }) });
+  await signIn.getByLabel("Email", { exact: true }).fill(HOST.email);
+  await signIn.getByLabel("Password", { exact: true }).fill(HOST.password);
+  await signIn.getByRole("button", { name: "Sign In", exact: true }).click();
+  await expect(signIn).toBeHidden();
+
+  await page.goto("/host/content");
+  const save = page.getByRole("button", { name: "연락처·하우스 룰 저장" });
+  await page.getByLabel("전화번호 (선택)").fill("+62 812-3456-7890");
+  await page.getByLabel("Instagram 주소 (선택)").fill("https://www.instagram.com/sentilow.bali");
+  await page.getByLabel("Facebook 주소 (선택)").fill("not a page");
+  await expect(page.getByText(/Facebook 주소는 https/)).toBeVisible();
+  await expect(save).toBeDisabled();
+  await page.getByLabel("Facebook 주소 (선택)").fill("https://www.facebook.com/sentilowbali");
+  await save.click();
+  await expect(page.getByText("저장했습니다. 사이트에 바로 반영됩니다.")).toBeVisible();
+
+  await page.goto("/");
+  await expect(phoneLink).toHaveText("+62 812-3456-7890");
+  await expect(phoneLink).toHaveAttribute("href", "tel:+6281234567890");
+  await expect(instagram).toHaveAttribute("href", "https://www.instagram.com/sentilow.bali");
+  await expect(instagram).toHaveAttribute("target", "_blank");
+  await expect(facebook).toHaveAttribute("href", "https://www.facebook.com/sentilowbali");
+
+  await page.goto("/host/content");
+  await page.getByLabel("전화번호 (선택)").fill("");
+  await page.getByLabel("Instagram 주소 (선택)").fill("");
+  await page.getByLabel("Facebook 주소 (선택)").fill("");
+  await save.click();
+  await expect(page.getByText("저장했습니다. 사이트에 바로 반영됩니다.")).toBeVisible();
+  const clearedLoaded = page.waitForResponse((res) => res.url().endsWith("/api/site-settings") && res.request().method() === "GET");
+  await page.goto("/");
+  expect((await clearedLoaded).ok()).toBe(true);
+  await expect(footer.getByText("contact@sentilowbali.com")).toBeVisible();
+  await expect(phoneLink).toHaveCount(0);
+  await expect(instagram).toHaveCount(0);
+  await expect(facebook).toHaveCount(0);
+});
+
+test("the host reads the revenue report and downloads it as a CSV", async ({ page }) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Sign In", exact: true }).first().click();
+  const signIn = page.locator("form").filter({ has: page.getByLabel("Password", { exact: true }) });
+  await signIn.getByLabel("Email", { exact: true }).fill(HOST.email);
+  await signIn.getByLabel("Password", { exact: true }).fill(HOST.password);
+  await signIn.getByRole("button", { name: "Sign In", exact: true }).click();
+  await expect(signIn).toBeHidden();
+
+  // The dashboard's occupancy is this month's, from the report (P7-2).
+  await page.goto("/host");
+  const occupancy = page.locator(".card").filter({ hasText: "Occupancy Rate" });
+  await expect(occupancy.locator("strong")).toHaveText(/^\d{1,3}\.\d%$/);
+  await occupancy.getByRole("link", { name: "매출 리포트" }).click();
+  await expect(page).toHaveURL(/\/host\/revenue$/);
+
+  const year = Number(todayInVillaTz().slice(0, 4));
+  const table = page.getByRole("table");
+  await expect(table.getByRole("rowheader", { name: `${year}년 합계` })).toBeVisible();
+  await expect(table.getByRole("row")).toHaveCount(1 + 12 + 1);
+  await expect(table.getByRole("rowheader", { name: "1월", exact: true })).toBeVisible();
+
+  await page.getByRole("button", { name: "이전 해" }).click();
+  await expect(table.getByRole("rowheader", { name: `${year - 1}년 합계` })).toBeVisible();
+  const downloading = page.waitForEvent("download");
+  await page.getByRole("button", { name: "CSV 내려받기" }).click();
+  const download = await downloading;
+  expect(download.suggestedFilename()).toBe(`sentilow-revenue-${year - 1}.csv`);
+  const csv = readFileSync(await download.path(), "utf8");
+  expect(csv.startsWith("\uFEFF빌라,월,판매 가능 숙박일,")).toBe(true);
+  expect(csv).toContain(`\r\n${VILLA},${year - 1}-01,31,`);
+  expect(csv).toContain(`\r\n전체 빌라,${year - 1} 합계,`);
+});
+
+test("a guest sees prices roughly in a currency they pick, and is charged in USD", async ({ page }) => {
+  // dev-local --e2e gives the rates job fixed rates (lib/exchangeRates/fake.js);
+  // its first run is a few seconds after the server starts.
+  await expect
+    .poll(async () => (await (await page.request.get("http://localhost:4100/api/exchange-rates")).json()).rates.IDR?.perUsd ?? null)
+    .toBe(FAKE_RATES.IDR);
+  const rates = { IDR: { perUsd: FAKE_RATES.IDR } };
+  // The PayPal script is asked for in the currency it will charge.
+  const paypalScripts = [];
+  page.on("request", (request) => {
+    if (request.url().startsWith("https://www.paypal.com/sdk/js")) paypalScripts.push(request.url());
+  });
+  const checkIn = addDays(todayInVillaTz(), 70);
+  const checkOut = addDays(checkIn, 3);
+
+  await test.step("pick rupiah on the home page: the nightly rate shows roughly in it", async () => {
+    await page.goto("/");
+    const picker = page.getByRole("combobox", { name: "Show approximate prices in" });
+    await expect(picker).toHaveValue("USD");
+    await expect(villaCard(page).locator(".approx-price")).toHaveCount(0);
+    await picker.selectOption("IDR");
+    const nightly = dollars(await villaCard(page).getByText("/ night").locator("..").innerText());
+    await expect(villaCard(page).locator(".approx-price")).toHaveText(approxText(nightly, "IDR", rates));
+  });
+
+  let total = null;
+  await test.step("the stay's total in USD, with the rough rupiah amount and how it is charged", async () => {
+    await searchFor(page, checkIn, checkOut);
+    await expect(villaCard(page).getByText("Available for your dates")).toBeVisible();
+    await villaCard(page).getByRole("button", { name: "Book Now" }).click();
+    await expect(page.getByText("Total (USD)", { exact: true })).toBeVisible();
+    total = await summaryTotal(page);
+    const note = page.locator(".approx-total");
+    await expect(note).toContainText(approxText(total, "IDR", rates));
+    await expect(note).toContainText("You are charged in US dollars");
+  });
+
+  await test.step("the checkout charges the same USD total, with the same rough amount beside it", async () => {
+    await page.getByRole("button", { name: "Sign In to Book" }).click();
+    const signIn = page.locator("form").filter({ has: page.getByLabel("Password", { exact: true }) });
+    await signIn.getByLabel("Email", { exact: true }).fill(GUEST.email);
+    await signIn.getByLabel("Password", { exact: true }).fill(GUEST.password);
+    await signIn.getByRole("button", { name: "Sign In", exact: true }).click();
+    await expect(signIn).toBeHidden();
+    await page.getByRole("button", { name: "Proceed to Payment" }).click();
+    await expect(page).toHaveURL(/\/checkout\/\d+$/);
+    expect(await summaryTotal(page)).toBe(total);
+    const note = page.locator(".approx-total");
+    await expect(note).toContainText(approxText(total, "IDR", rates));
+    await expect(note).toContainText("You are charged in US dollars");
+  });
+
+  await test.step("the choice stays after a reload, and paying charges the USD total in USD", async () => {
+    await page.reload();
+    await expect(page.locator(".approx-total")).toContainText(approxText(total, "IDR", rates));
+    await page.getByLabel("Lead guest's full name").fill("E2E Currency Guest");
+    await page.getByLabel("Phone / WhatsApp").fill("+62 812 3456 7890");
+    await page.getByLabel("Nationality").selectOption("ID");
+    await page.getByRole("button", { name: "Continue to payment" }).click();
+    await page.getByRole("button", { name: "Pay with the PayPal stand-in" }).click();
+    await expect(page.getByRole("heading", { name: "Booking confirmed" })).toBeVisible();
+    expect(dollars(await page.getByText(/Paid \$[\d,.]+ with PayPal/).innerText())).toBe(total);
+    expect(paypalScripts.length).toBeGreaterThan(0);
+    for (const url of paypalScripts) expect(new URL(url).searchParams.get("currency")).toBe("USD");
+    // Once paid, no rough amount is shown beside what was charged.
+    await expect(page.locator(".approx-total")).toHaveCount(0);
+  });
+
+  await test.step("back to USD: the rough amounts go away", async () => {
+    await page.goto("/");
+    await page.getByRole("combobox", { name: "Show approximate prices in" }).selectOption("USD");
+    await expect(villaCard(page).locator(".approx-price")).toHaveCount(0);
+    await page.reload();
+    await expect(page.getByRole("combobox", { name: "Show approximate prices in" })).toHaveValue("USD");
+  });
 });
