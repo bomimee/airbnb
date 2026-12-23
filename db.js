@@ -2558,7 +2558,10 @@ export const ATTENTION_EVENT_OUTCOMES = [
   "capture_status_unexpected",
   "capture_amount_unreadable",
 ];
-export const getPaymentAttention = async ({ unansweredCaptureHours = UNANSWERED_CAPTURE_RECHECK_HOURS } = {}) => {
+// The most events and captures the host's list shows (#153): the newest.
+// capturesTruncated says there were more captures.
+export const PAYMENT_ATTENTION_LIMIT = 100;
+export const getPaymentAttention = async ({ unansweredCaptureHours = UNANSWERED_CAPTURE_RECHECK_HOURS, limit = PAYMENT_ATTENTION_LIMIT } = {}) => {
   const refunds = await pool.query(
     `SELECT * FROM (
        SELECT r.id, r.booking_id, b.booking_number, b.villa_id, r.kind, r.provider, r.amount_minor, r.currency,
@@ -2580,20 +2583,29 @@ export const getPaymentAttention = async ({ unansweredCaptureHours = UNANSWERED_
        FROM webhook_events w LEFT JOIN bookings b ON b.id = w.booking_id
       WHERE w.outcome = ANY($1::text[]) AND w.received_at > NOW() - INTERVAL '90 days'
       ORDER BY w.received_at DESC, w.id DESC
-      LIMIT 100`,
-    [ATTENTION_EVENT_OUTCOMES],
+      LIMIT $2`,
+    [ATTENTION_EVENT_OUTCOMES, limit],
   );
-  // Capture calls PayPal never answered about (#148), in the last 90 days.
+  // Capture calls PayPal never answered about (#148), in the last 90 days,
+  // but those the host has checked in PayPal (noteUnansweredCaptureDismissed).
+  // unanswered_at is the call as stored, which the host's check names.
   const captures = await pool.query(
     `SELECT p.id, p.booking_id, b.booking_number, b.villa_id, p.provider_reference AS order_id, p.amount_minor, p.currency,
-            (p.metadata->>'capture_unanswered_at')::timestamptz AS unanswered_at
+            p.metadata->>'capture_unanswered_at' AS unanswered_at
        FROM payments p JOIN bookings b ON b.id = p.booking_id
       WHERE ${NEVER_ANSWERED_CAPTURE}
         AND (p.metadata->>'capture_unanswered_at')::timestamptz > NOW() - INTERVAL '90 days'
-      ORDER BY unanswered_at DESC, p.id DESC`,
-    [unansweredCaptureHours],
+        AND p.metadata->>'capture_unanswered_dismissed_for' IS DISTINCT FROM p.metadata->>'capture_unanswered_at'
+      ORDER BY (p.metadata->>'capture_unanswered_at')::timestamptz DESC, p.id DESC
+      LIMIT $2`,
+    [unansweredCaptureHours, limit + 1],
   );
-  return { refunds: refunds.rows, events: events.rows, captures: captures.rows };
+  return {
+    refunds: refunds.rows,
+    events: events.rows,
+    captures: captures.rows.slice(0, limit),
+    capturesTruncated: captures.rows.length > limit,
+  };
 };
 
 // Stores a webhook event once. Returns the new row's id, or null when this
@@ -2833,6 +2845,35 @@ export const noteUnansweredCaptureChecked = async (paymentId, unansweredAt) => {
         AND metadata->>'capture_unanswered_at' = $2`,
     [paymentId, unansweredAt],
   );
+};
+
+// The host checked in PayPal a capture call PayPal never answered about
+// (#153), the call `unansweredAt` as the host's list showed it: it leaves the
+// list until a newer call. The payment is left as it is. "dismissed" when it
+// is now off the list (or already was, for that call), "not_found" for no
+// such payment, "changed" when the payment is not listed for that call: a
+// newer call came since, or PayPal answered, or it is not such a payment.
+export const noteUnansweredCaptureDismissed = async (paymentId, unansweredAt, userId) => {
+  const result = await pool.query(
+    `UPDATE payments p
+        SET metadata = p.metadata || jsonb_build_object(
+              'capture_unanswered_dismissed_for', p.metadata->>'capture_unanswered_at',
+              'capture_unanswered_dismissed_at', clock_timestamp(),
+              'capture_unanswered_dismissed_by', $4::bigint)
+      WHERE p.id = $2 AND ${NEVER_ANSWERED_CAPTURE}
+        AND p.metadata->>'capture_unanswered_at' = $3
+        AND p.metadata->>'capture_unanswered_dismissed_for' IS DISTINCT FROM $3`,
+    [UNANSWERED_CAPTURE_RECHECK_HOURS, paymentId, unansweredAt, userId],
+  );
+  if (result.rowCount > 0) return "dismissed";
+  const found = await pool.query(
+    `SELECT p.metadata->>'capture_unanswered_at' = $3 AND p.metadata->>'capture_unanswered_dismissed_for' = $3
+              AND ${NEVER_ANSWERED_CAPTURE} AS dismissed
+       FROM payments p WHERE p.id = $2`,
+    [UNANSWERED_CAPTURE_RECHECK_HOURS, paymentId, unansweredAt],
+  );
+  if (found.rowCount === 0) return "not_found";
+  return found.rows[0].dismissed ? "dismissed" : "changed";
 };
 
 // Payments whose capture call PayPal never answered about in `hours`, not yet

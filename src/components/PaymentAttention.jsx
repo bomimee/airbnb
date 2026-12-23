@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, RefreshCw } from "lucide-react";
+import { AlertTriangle, Check, RefreshCw } from "lucide-react";
 import { useAuth } from "../context/contexts";
 
 // What needs the host about payments (PLAN P3-2, #46): refunds the site could
@@ -7,7 +7,8 @@ import { useAuth } from "../context/contexts";
 // send them again, PayPal events kept for a person (a refund made in
 // PayPal's dashboard, a dispute, a capture that could not be read), and
 // payments PayPal never answered about in a day after a capture call that got
-// no answer (#148): the money may have been taken. Host only
+// no answer (#148): the money may have been taken; the host takes one off
+// the list once checked in PayPal (#153). Host only
 // (HostDashboard). `reloadKey` changes after a cancel, to show its refund. A
 // failed refund shows what a retry would send: less what was refunded in
 // PayPal since, and gone once that covers it.
@@ -39,16 +40,22 @@ const formatTime = (value) => (value ? new Date(value).toLocaleString() : "");
 
 export default function PaymentAttention({ reloadKey = 0 }) {
   const { apiRequest } = useAuth();
-  const [found, setFound] = useState({ refunds: [], events: [], unansweredCaptures: [] });
+  const [found, setFound] = useState({ refunds: [], events: [], unansweredCaptures: [], capturesTruncated: false });
   const [reloads, setReloads] = useState(0);
-  const [busy, setBusy] = useState(null); // the refund id being sent again
+  const [busy, setBusy] = useState(null); // the refund id being sent again, or "capture:<payment id>" being checked off
   const [message, setMessage] = useState(null); // { kind: "ok" | "error", text }
+  const [confirming, setConfirming] = useState(null); // the payment id asked "checked?" about
 
   useEffect(() => {
     let current = true;
     apiRequest("/api/payments/attention").then((res) => {
       if (current && res.ok)
-        setFound({ refunds: res.data.refunds || [], events: res.data.events || [], unansweredCaptures: res.data.unansweredCaptures || [] });
+        setFound({
+          refunds: res.data.refunds || [],
+          events: res.data.events || [],
+          unansweredCaptures: res.data.unansweredCaptures || [],
+          capturesTruncated: Boolean(res.data.unansweredCapturesTruncated),
+        });
     });
     return () => {
       current = false;
@@ -80,7 +87,28 @@ export default function PaymentAttention({ reloadKey = 0 }) {
     setReloads((n) => n + 1);
   };
 
-  const { refunds, events, unansweredCaptures } = found;
+  // The host checked this payment's order in PayPal (#153): off the list,
+  // for the call shown. The payment itself is left as it is.
+  const checkedInPayPal = async (payment) => {
+    setConfirming(null);
+    setBusy(`capture:${payment.paymentId}`);
+    setMessage(null);
+    const res = await apiRequest(`/api/payments/${payment.paymentId}/unanswered-checked`, {
+      method: "POST",
+      body: { unansweredAt: payment.unansweredAt },
+    });
+    setBusy(null);
+    if (res.data.code === "CAPTURE_CHANGED") {
+      setMessage({ kind: "error", text: `${payment.bookingNumber}: 그사이 이 결제가 바뀌었습니다. 목록을 다시 확인해 주세요.` });
+    } else if (!res.ok) {
+      setMessage({ kind: "error", text: `목록에서 내리지 못했습니다: ${res.data.error || "서버에 연결하지 못했습니다."}` });
+    } else {
+      setMessage({ kind: "ok", text: `${payment.bookingNumber}: PayPal 주문 ${payment.orderId}을(를) 확인한 것으로 기록하고 목록에서 내렸습니다.` });
+    }
+    setReloads((n) => n + 1);
+  };
+
+  const { refunds, events, unansweredCaptures, capturesTruncated } = found;
   if (refunds.length === 0 && events.length === 0 && unansweredCaptures.length === 0 && !message) return null;
   return (
     <div style={{ marginBottom: "24px" }}>
@@ -133,17 +161,43 @@ export default function PaymentAttention({ reloadKey = 0 }) {
           <strong style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "6px" }}>
             <AlertTriangle size={16} /> PayPal의 답을 받지 못한 결제
           </strong>
-          <ul style={{ margin: 0, paddingLeft: "20px" }}>
+          <ul style={{ margin: 0, paddingLeft: "20px", display: "flex", flexDirection: "column", gap: "6px" }}>
             {unansweredCaptures.map((payment) => (
               <li key={payment.paymentId}>
                 예약 {payment.bookingNumber} · PayPal 주문 {payment.orderId} · {money(payment.amount, payment.currency)}
-                <span style={{ color: "var(--gray-500)" }}> · {formatTime(payment.unansweredAt)}</span>
+                <span style={{ color: "var(--gray-500)" }}> · {formatTime(payment.unansweredAt)}</span>{" "}
+                {confirming === payment.paymentId ? (
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
+                    <strong>PayPal에서 주문 {payment.orderId}을(를) 확인했나요? 내리면 다시 보이지 않습니다.</strong>
+                    <button className="btn btn-secondary" style={smallButton} disabled={busy !== null} onClick={() => checkedInPayPal(payment)}>
+                      <Check size={12} /> 확인했음, 내리기
+                    </button>
+                    <button className="btn btn-secondary" style={smallButton} onClick={() => setConfirming(null)}>
+                      취소
+                    </button>
+                  </span>
+                ) : (
+                  <button
+                    className="btn btn-secondary"
+                    style={smallButton}
+                    disabled={busy !== null}
+                    onClick={() => setConfirming(payment.paymentId)}
+                  >
+                    <Check size={12} /> {busy === `capture:${payment.paymentId}` ? "기록하는 중…" : "PayPal에서 확인함 · 목록에서 내리기"}
+                  </button>
+                )}
               </li>
             ))}
           </ul>
+          {capturesTruncated && (
+            <div style={{ marginTop: "6px", fontWeight: 600 }}>
+              목록이 길어 가장 최근 것만 보입니다. 확인한 것을 내리면 더 오래된 것이 보입니다.
+            </div>
+          )}
           <div style={{ marginTop: "6px" }}>
             결제 요청에 PayPal이 답하지 않았고, 하루 동안 다시 물어도 답을 받지 못했습니다. 이 사이트는 더 묻지 않습니다. PayPal에서
-            이 주문에 돈이 잡혔는지 확인해 주세요. 잡혔다면 PayPal에서 환불하거나 게스트에게 연락해 주세요.
+            이 주문에 돈이 잡혔는지 확인해 주세요. 잡혔다면 PayPal에서 환불하거나 게스트에게 연락해 주세요. 확인한 뒤 버튼을 누르면
+            목록에서 내립니다(결제 기록은 바뀌지 않습니다).
           </div>
         </div>
       )}

@@ -2,7 +2,14 @@
 // refunds and payment events (P3-2). The webhook has its own router, mounted
 // before the JSON body parser (its signature covers the raw body).
 import express from "express";
-import { getBookingForPayment, getPaymentAttention, getRefundById, getRefundHistory, takeRateLimitSlot } from "../db.js";
+import {
+  getBookingForPayment,
+  getPaymentAttention,
+  getRefundById,
+  getRefundHistory,
+  noteUnansweredCaptureDismissed,
+  takeRateLimitSlot,
+} from "../db.js";
 import { isAnswerError } from "../lib/httpErrors.js";
 import {
   captureOrderForBooking,
@@ -14,7 +21,7 @@ import { refundCosts } from "../lib/payments/fees.js";
 import { toMinorUnits } from "../lib/payments/money.js";
 import { PaymentProviderError } from "../lib/payments/paypal.js";
 import { PAYPAL_ORDERS_ACCOUNT, TOO_MANY_ORDERS } from "../lib/rateLimits.js";
-import { paypalCaptureSchema, refundRetrySchema } from "../lib/validation.js";
+import { paypalCaptureSchema, refundRetrySchema, unansweredCheckedSchema } from "../lib/validation.js";
 import { deliverEmailsSoon } from "../services/afterAnswering.js";
 import { authenticate, requireRole } from "../services/auth.js";
 import { finishBeforeExit } from "../services/inFlight.js";
@@ -181,10 +188,12 @@ router.post("/api/bookings/:id/paypal-capture", authenticate, finishBeforeExit(a
 // What needs the host (PLAN P3-2, #46): refunds still pending or failed, with
 // whether the retry below can send them, payment events filed for a person in
 // the last 90 days, and capture calls PayPal never answered about in a day
-// (#148). Booking numbers only, no guest details.
+// (#148) that the host has not checked (#153). The newest 100 events and
+// captures (PAYMENT_ATTENTION_LIMIT); unansweredCapturesTruncated says there
+// were more captures. Booking numbers only, no guest details.
 router.get("/api/payments/attention", authenticate, requireRole("host", "admin"), async (req, res) => {
   try {
-    const { refunds, events, captures } = await getPaymentAttention();
+    const { refunds, events, captures, capturesTruncated } = await getPaymentAttention();
     res.json({
       refunds: refunds.map((refund) => ({
         id: refund.id,
@@ -230,10 +239,37 @@ router.get("/api/payments/attention", authenticate, requireRole("host", "admin")
         currency: payment.currency,
         unansweredAt: payment.unanswered_at,
       })),
+      unansweredCapturesTruncated: capturesTruncated,
     });
   } catch (error) {
     console.error("Failed to list payments needing attention:", error);
     res.status(500).json({ error: "Failed to list payments needing attention" });
+  }
+});
+
+// The host checked in PayPal a capture PayPal never answered about (#153):
+// the call `unansweredAt` the list showed leaves it. The payment is left as
+// it is: whatever PayPal did, the host settles in PayPal. 409 CAPTURE_CHANGED
+// when the payment is not listed for that call (a newer call since, PayPal
+// answered, or not such a payment); the host reloads the list.
+router.post("/api/payments/:id/unanswered-checked", authenticate, requireRole("host", "admin"), async (req, res) => {
+  const paymentId = /^\d{1,15}$/.test(req.params.id) ? Number(req.params.id) : 0;
+  if (!paymentId) return res.status(400).json({ error: "Invalid payment id" });
+  const input = validInput(res, unansweredCheckedSchema, req.body ?? {});
+  if (!input) return;
+  try {
+    const outcome = await noteUnansweredCaptureDismissed(paymentId, input.unansweredAt, req.user.id);
+    if (outcome === "not_found") return res.status(404).json({ error: "Payment not found" });
+    if (outcome === "changed") {
+      return res.status(409).json({
+        error: "This payment has changed since the list was loaded. Please check the list again.",
+        code: "CAPTURE_CHANGED",
+      });
+    }
+    res.json({ checked: true });
+  } catch (error) {
+    console.error("Failed to note a checked payment:", error);
+    res.status(500).json({ error: "Failed to note the check" });
   }
 });
 

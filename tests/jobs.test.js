@@ -581,6 +581,90 @@ test("PayPal recheck: a capture call PayPal never answered about in a day is sai
   assert.equal(reportsOf(late.id).length, 1, said.join("\n"));
 });
 
+// A capture call PayPal never answered about in a day (#148), as the host's
+// list shows it: the guest's capture got no answer, a day ago.
+const neverAnswered = async (who, inDays) => {
+  const id = await hold(who, inDays);
+  const orderId = await order(who, id);
+  paypal.nextCapture({ error: { kind: "unknown" } });
+  assert.equal((await capture(who, id, orderId)).status, 502);
+  const payment = await paymentOf(id);
+  await env.pool.query(
+    `UPDATE payments SET metadata = metadata || jsonb_build_object('capture_unanswered_at', NOW() - make_interval(hours => $2, mins => $3))
+      WHERE id = $1`,
+    [payment.id, jobs.UNANSWERED_CAPTURE_RECHECK_HOURS, inDays],
+  );
+  return { id, orderId, payment };
+};
+
+test("the host takes a capture PayPal never answered about off the list once checked in PayPal; a newer call is listed again (#153)", async () => {
+  const { orderId, payment } = await neverAnswered(guest, 20);
+  const listed = async () =>
+    (await env.api("/api/payments/attention", { token: host.token })).json.unansweredCaptures.filter((item) => item.paymentId === payment.id);
+  const checked = (body, { token = host.token, id = payment.id } = {}) =>
+    env.api(`/api/payments/${id}/unanswered-checked`, { token, body });
+  const [shown] = await listed();
+  assert.equal(shown.orderId, orderId);
+  assert.equal((await env.api("/api/payments/attention", { token: host.token })).json.unansweredCapturesTruncated, false);
+  assert.ok(shown.unansweredAt, "the call the host checks");
+
+  // Only the host, for a payment that exists, with the call it was shown.
+  assert.equal((await checked({ unansweredAt: shown.unansweredAt }, { token: guest.token })).status, 403);
+  assert.equal((await checked({ unansweredAt: shown.unansweredAt }, { token: null })).status, 401);
+  assert.equal((await checked({ unansweredAt: shown.unansweredAt }, { id: "abc" })).status, 400);
+  assert.equal((await checked({})).status, 400);
+  assert.equal((await checked({ unansweredAt: 5 })).status, 400);
+  assert.equal((await checked({ unansweredAt: shown.unansweredAt }, { id: payment.id + 100000 })).status, 404);
+  // A call other than the one shown (a newer one came since) is not taken off.
+  const stale = await checked({ unansweredAt: "2026-01-01T00:00:00+08:00" });
+  assert.equal(stale.status, 409, stale.text);
+  assert.equal(stale.json.code, "CAPTURE_CHANGED");
+  assert.equal((await listed()).length, 1);
+
+  const done = await checked({ unansweredAt: shown.unansweredAt });
+  assert.equal(done.status, 200, done.text);
+  assert.deepEqual(await listed(), []);
+  const kept = (await paymentOf(payment.booking_id)).metadata;
+  assert.equal(kept.capture_unanswered_dismissed_for, kept.capture_unanswered_at);
+  assert.equal(kept.capture_unanswered_dismissed_by, host.id);
+  assert.ok(kept.capture_unanswered_dismissed_at);
+  assert.equal((await paymentOf(payment.booking_id)).status, "pending", "the payment itself is left as it was");
+  // Pressed twice (two tabs): the same answer.
+  assert.equal((await checked({ unansweredAt: shown.unansweredAt })).status, 200);
+  assert.equal((await paymentOf(payment.booking_id)).metadata.capture_unanswered_dismissed_at, kept.capture_unanswered_dismissed_at);
+
+  // A newer capture call on the same payment that PayPal never answered
+  // about either is not covered by the earlier check.
+  await env.pool.query(
+    `UPDATE payments SET metadata = metadata || jsonb_build_object('capture_unanswered_at', NOW() - make_interval(hours => $2))
+      WHERE id = $1`,
+    [payment.id, jobs.UNANSWERED_CAPTURE_RECHECK_HOURS],
+  );
+  const [again] = await listed();
+  assert.ok(again && again.unansweredAt !== shown.unansweredAt, "listed again for the newer call");
+
+  // A payment that is not on the list (paid and confirmed) cannot be checked off.
+  const paidId = await paidStay(40);
+  const paid = await paymentOf(paidId);
+  const notListed = await checked({ unansweredAt: shown.unansweredAt }, { id: paid.id });
+  assert.equal(notListed.status, 409, notListed.text);
+  assert.equal((await paymentOf(paidId)).metadata.capture_unanswered_dismissed_at, undefined);
+});
+
+test("the host's list of captures PayPal never answered about is capped, newest first (#153)", async () => {
+  const db = await import("../db.js");
+  const first = await neverAnswered(guest, 20);
+  const second = await neverAnswered(await env.createUser(), 30);
+  const ids = (captures) => captures.map((item) => item.id).filter((id) => id === first.payment.id || id === second.payment.id);
+  const all = await db.getPaymentAttention();
+  assert.deepEqual(ids(all.captures), [first.payment.id, second.payment.id]);
+  assert.equal(all.capturesTruncated, false);
+  const { captures, capturesTruncated } = await db.getPaymentAttention({ limit: 1 });
+  assert.equal(captures.length, 1);
+  assert.equal(capturesTruncated, true, "the host is told there are more");
+  assert.equal(db.PAYMENT_ATTENTION_LIMIT, 100);
+});
+
 test("PayPal recheck: when PayPal cannot be asked, the refund stays pending and the job goes on to the next", async () => {
   const first = await paidStay(20);
   paypal.nextRefund({ status: "PENDING" });
