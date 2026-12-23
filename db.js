@@ -1486,28 +1486,42 @@ export const setEmailText = async (kind, intro) => {
 
 // ───────────── Site settings (PLAN P6-4) ─────────────
 
-const siteSettingsOf = (row) => ({ contactEmail: row.contact_email, houseRules: row.house_rules });
+const SITE_SETTINGS_COLUMNS = "contact_email, house_rules, contact_phone, instagram_url, facebook_url";
+const siteSettingsOf = (row) => ({
+  contactEmail: row.contact_email,
+  houseRules: row.house_rules,
+  contactPhone: row.contact_phone,
+  instagramUrl: row.instagram_url,
+  facebookUrl: row.facebook_url,
+});
 
-// The contact email and house rules (migration 031: one row). Should the row
-// be gone, it is put back with its defaults rather than failing every page.
+// The contact email, house rules, and the footer's phone number and social
+// pages (migrations 031, 032: one row). Should the row be gone, it is put back
+// with its defaults rather than failing every page.
 export const getSiteSettings = async () => {
-  const result = await pool.query("SELECT contact_email, house_rules FROM site_settings");
+  const result = await pool.query(`SELECT ${SITE_SETTINGS_COLUMNS} FROM site_settings`);
   if (result.rows[0]) return siteSettingsOf(result.rows[0]);
   const restored = await pool.query(
     `INSERT INTO site_settings DEFAULT VALUES ON CONFLICT (id) DO UPDATE SET id = site_settings.id
-     RETURNING contact_email, house_rules`,
+     RETURNING ${SITE_SETTINGS_COLUMNS}`,
   );
   return siteSettingsOf(restored.rows[0]);
 };
 
-// Saves both; returns them as stored.
-export const updateSiteSettings = async ({ contactEmail, houseRules }) => {
+// Saves the email and rules, and each of the phone number and social pages
+// that is given (one left out keeps what is saved); returns them as stored.
+export const updateSiteSettings = async ({ contactEmail, houseRules, contactPhone, instagramUrl, facebookUrl }) => {
   const result = await pool.query(
-    `INSERT INTO site_settings (contact_email, house_rules) VALUES ($1, $2::jsonb)
+    `INSERT INTO site_settings (contact_email, house_rules, contact_phone, instagram_url, facebook_url)
+     VALUES ($1, $2::jsonb, COALESCE($3, ''), COALESCE($4, ''), COALESCE($5, ''))
      ON CONFLICT (id) DO UPDATE SET contact_email = EXCLUDED.contact_email,
-       house_rules = EXCLUDED.house_rules, updated_at = NOW()
-     RETURNING contact_email, house_rules`,
-    [contactEmail, JSON.stringify(houseRules)],
+       house_rules = EXCLUDED.house_rules,
+       contact_phone = COALESCE($3, site_settings.contact_phone),
+       instagram_url = COALESCE($4, site_settings.instagram_url),
+       facebook_url = COALESCE($5, site_settings.facebook_url),
+       updated_at = NOW()
+     RETURNING ${SITE_SETTINGS_COLUMNS}`,
+    [contactEmail, JSON.stringify(houseRules), contactPhone ?? null, instagramUrl ?? null, facebookUrl ?? null],
   );
   return siteSettingsOf(result.rows[0]);
 };

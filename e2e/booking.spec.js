@@ -9,6 +9,7 @@ import { addDays, todayInVillaTz } from "../lib/dates.js";
 
 // The guest scripts/harness/dev-local.mjs seeds.
 const GUEST = { name: "Local Guest", email: "guest@local.test", password: "localdev123" };
+const HOST = { email: "host@local.test", password: "localdev123" };
 const VILLA = "Sunrise Villa";
 const PAYPAL_SDK = readFileSync(new URL("./support/paypal-sdk-stand-in.js", import.meta.url), "utf8");
 
@@ -212,4 +213,63 @@ test("a search when the villa list could not load says so", async ({ page }) => 
   await searchFor(page, checkIn, addDays(checkIn, 2));
   await expect(page.getByText("Could not load the villas. Please check your connection and reload the page.")).toBeVisible();
   await expect(page.getByText(/Our villas sleep up to/)).toHaveCount(0);
+});
+
+// The footer's phone number and Instagram and Facebook links come from the
+// host's settings (#128): none until the host gives them, then on every page,
+// and none again once emptied.
+test("the host gives the footer's phone number and social pages", async ({ page }) => {
+  const footer = page.locator("footer");
+  const phoneLink = footer.locator('a[href^="tel:"]');
+  const instagram = footer.getByRole("link", { name: "Instagram" });
+  const facebook = footer.getByRole("link", { name: "Facebook" });
+
+  // The settings as the server gives them (not the footer's fallback when
+  // they cannot be loaded, which has no phone number or links either).
+  const settingsLoaded = page.waitForResponse((res) => res.url().endsWith("/api/site-settings") && res.request().method() === "GET");
+  await page.goto("/");
+  expect((await settingsLoaded).ok()).toBe(true);
+  await expect(footer.getByText("contact@sentilowbali.com")).toBeVisible();
+  await expect(phoneLink).toHaveCount(0);
+  await expect(instagram).toHaveCount(0);
+  await expect(facebook).toHaveCount(0);
+
+  await page.getByRole("button", { name: "Sign In", exact: true }).first().click();
+  const signIn = page.locator("form").filter({ has: page.getByLabel("Password", { exact: true }) });
+  await signIn.getByLabel("Email", { exact: true }).fill(HOST.email);
+  await signIn.getByLabel("Password", { exact: true }).fill(HOST.password);
+  await signIn.getByRole("button", { name: "Sign In", exact: true }).click();
+  await expect(signIn).toBeHidden();
+
+  await page.goto("/host/content");
+  const save = page.getByRole("button", { name: "연락처·하우스 룰 저장" });
+  await page.getByLabel("전화번호 (선택)").fill("+62 812-3456-7890");
+  await page.getByLabel("Instagram 주소 (선택)").fill("https://www.instagram.com/sentilow.bali");
+  await page.getByLabel("Facebook 주소 (선택)").fill("not a page");
+  await expect(page.getByText(/Facebook 주소는 https/)).toBeVisible();
+  await expect(save).toBeDisabled();
+  await page.getByLabel("Facebook 주소 (선택)").fill("https://www.facebook.com/sentilowbali");
+  await save.click();
+  await expect(page.getByText("저장했습니다. 사이트에 바로 반영됩니다.")).toBeVisible();
+
+  await page.goto("/");
+  await expect(phoneLink).toHaveText("+62 812-3456-7890");
+  await expect(phoneLink).toHaveAttribute("href", "tel:+6281234567890");
+  await expect(instagram).toHaveAttribute("href", "https://www.instagram.com/sentilow.bali");
+  await expect(instagram).toHaveAttribute("target", "_blank");
+  await expect(facebook).toHaveAttribute("href", "https://www.facebook.com/sentilowbali");
+
+  await page.goto("/host/content");
+  await page.getByLabel("전화번호 (선택)").fill("");
+  await page.getByLabel("Instagram 주소 (선택)").fill("");
+  await page.getByLabel("Facebook 주소 (선택)").fill("");
+  await save.click();
+  await expect(page.getByText("저장했습니다. 사이트에 바로 반영됩니다.")).toBeVisible();
+  const clearedLoaded = page.waitForResponse((res) => res.url().endsWith("/api/site-settings") && res.request().method() === "GET");
+  await page.goto("/");
+  expect((await clearedLoaded).ok()).toBe(true);
+  await expect(footer.getByText("contact@sentilowbali.com")).toBeVisible();
+  await expect(phoneLink).toHaveCount(0);
+  await expect(instagram).toHaveCount(0);
+  await expect(facebook).toHaveCount(0);
 });

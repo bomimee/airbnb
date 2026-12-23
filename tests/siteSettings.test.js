@@ -1,5 +1,7 @@
 // PLAN P6-4: the contact email and house rules, which anyone reads and the
-// host edits (routes/site.js, migration 031).
+// host edits (routes/site.js, migration 031); and the footer's phone number
+// and Instagram and Facebook pages (#128, migration 032), empty until the host
+// gives them.
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { startTestEnv } from "./helpers/testEnv.js";
@@ -19,12 +21,18 @@ before(async () => {
 after(() => env?.stop());
 
 const read = () => env.api("/api/site-settings");
+const NO_LINKS = { contactPhone: "", instagramUrl: "", facebookUrl: "" };
 const save = (token, body) => env.api("/api/site-settings", { method: "PUT", token, body });
 
 test("anyone reads the settings; they start as the footer had them", async () => {
   const res = await read();
   assert.equal(res.status, 200, res.text);
-  assert.deepEqual(res.json, { contactEmail: "contact@sentilowbali.com", houseRules: ["No smoking inside the villas."] });
+  assert.deepEqual(res.json, {
+    contactEmail: "contact@sentilowbali.com",
+    houseRules: ["No smoking inside the villas."],
+    // Not the number the footer used to show, which nobody had confirmed (#128).
+    ...NO_LINKS,
+  });
   // The site falls back to the same address when it cannot load them.
   assert.equal(DEFAULT_CONTACT_EMAIL, res.json.contactEmail);
 });
@@ -35,13 +43,55 @@ test("the host saves both: the address and rules are trimmed and blank rules lef
     houseRules: ["  Quiet hours from 10 PM.  ", "", "   ", "No parties or events."],
   });
   assert.equal(res.status, 200, res.text);
-  const expected = { contactEmail: "stay@example.test", houseRules: ["Quiet hours from 10 PM.", "No parties or events."] };
+  const expected = { contactEmail: "stay@example.test", houseRules: ["Quiet hours from 10 PM.", "No parties or events."], ...NO_LINKS };
   assert.deepEqual(res.json, expected);
   assert.deepEqual((await read()).json, expected);
 
   const byAdmin = await save(admin.token, { contactEmail: "office@example.test", houseRules: ["No pets."] });
   assert.equal(byAdmin.status, 200, byAdmin.text);
-  assert.deepEqual((await read()).json, { contactEmail: "office@example.test", houseRules: ["No pets."] });
+  assert.deepEqual((await read()).json, { contactEmail: "office@example.test", houseRules: ["No pets."], ...NO_LINKS });
+});
+
+test("the host sets the phone number and social pages, trimmed; leaving one out keeps it; an empty one clears it (#128)", async () => {
+  const base = { contactEmail: "stay@example.test", houseRules: ["No pets."] };
+  const res = await save(host.token, {
+    ...base,
+    contactPhone: "  +62 812-3456-7890 ",
+    instagramUrl: " https://www.instagram.com/sentilow.bali ",
+    facebookUrl: "https://facebook.com/sentilowbali",
+  });
+  assert.equal(res.status, 200, res.text);
+  const links = {
+    contactPhone: "+62 812-3456-7890",
+    instagramUrl: "https://www.instagram.com/sentilow.bali",
+    facebookUrl: "https://facebook.com/sentilowbali",
+  };
+  assert.deepEqual(res.json, { ...base, ...links });
+  assert.deepEqual((await read()).json, { ...base, ...links });
+
+  // A screen from before #128 sends only the email and rules: the rest stays.
+  const older = await save(host.token, { ...base, contactEmail: "office@example.test" });
+  assert.equal(older.status, 200, older.text);
+  assert.deepEqual((await read()).json, { ...base, contactEmail: "office@example.test", ...links });
+
+  const cleared = await save(host.token, { ...base, contactPhone: "", instagramUrl: "  ", facebookUrl: "" });
+  assert.equal(cleared.status, 200, cleared.text);
+  assert.deepEqual((await read()).json, { ...base, ...NO_LINKS });
+
+  // Other ways people write a number, and Facebook's other addresses.
+  for (const [field, value] of [
+    ["contactPhone", "(0361) 789 2234"],
+    ["contactPhone", "+62.812.3456.7890"],
+    ["contactPhone", "081234567890"],
+    ["instagramUrl", "https://instagram.com/sentilow"],
+    ["facebookUrl", "https://www.facebook.com/profile.php?id=100000000000000"],
+    ["facebookUrl", "https://m.facebook.com/sentilowbali"],
+    ["facebookUrl", "https://fb.me/sentilowbali"],
+  ]) {
+    const ok = await save(host.token, { ...base, [field]: value });
+    assert.equal(ok.status, 200, `${field} ${value}: ${ok.text}`);
+    assert.equal((await read()).json[field], value);
+  }
 });
 
 test("guests and visitors cannot change them", async () => {
@@ -69,6 +119,33 @@ test("wrong input is a 400 and changes nothing", async () => {
     [{ ...good, houseRules: ["No\u0000pets."] }, /one line of text/],
     [{ ...good, houseRules: ["No\u0007pets."] }, /one line of text/],
     [{ ...good, houseRules: ["No\ud800pets."] }, /one line of text/],
+    // #128: a phone number of digits, spaces and + - ( ) . (6 to 15 digits)...
+    [{ ...good, contactPhone: "call us" }, /contactPhone/],
+    [{ ...good, contactPhone: "12345" }, /contactPhone/],
+    [{ ...good, contactPhone: "1".repeat(16) }, /contactPhone/],
+    [{ ...good, contactPhone: "+62 812 3456 7890 ext 2" }, /contactPhone/],
+    [{ ...good, contactPhone: "62+812345678" }, /contactPhone/],
+    [{ ...good, contactPhone: `+62 ${"1 ".repeat(20)}` }, /contactPhone/],
+    [{ ...good, contactPhone: 6281234567890 }, /contactPhone/],
+    // ...and https pages on Instagram and Facebook.
+    [{ ...good, instagramUrl: "instagram.com/sentilow" }, /instagramUrl/],
+    [{ ...good, instagramUrl: "http://instagram.com/sentilow" }, /instagramUrl/],
+    [{ ...good, instagramUrl: "javascript:alert(1)" }, /instagramUrl/],
+    [{ ...good, instagramUrl: "https://facebook.com/sentilow" }, /instagramUrl/],
+    [{ ...good, instagramUrl: "https://instagram.com.evil.test/sentilow" }, /instagramUrl/],
+    [{ ...good, instagramUrl: "https://user:pw@instagram.com/sentilow" }, /instagramUrl/],
+    [{ ...good, instagramUrl: `https://instagram.com/${"a".repeat(300)}` }, /instagramUrl/],
+    [{ ...good, instagramUrl: "https://instagram.com/sentilow page" }, /instagramUrl/],
+    // Spellings the URL parser takes but the database refuses (not a 500).
+    [{ ...good, instagramUrl: "HTTPS://www.instagram.com/sentilow" }, /instagramUrl/],
+    [{ ...good, instagramUrl: "https:instagram.com/sentilow" }, /instagramUrl/],
+    [{ ...good, instagramUrl: "https:\\\\instagram.com\\sentilow" }, /instagramUrl/],
+    [{ ...good, instagramUrl: "https://help.instagram.com/sentilow" }, /instagramUrl/],
+    // Facebook's redirector to other sites.
+    [{ ...good, facebookUrl: "https://l.facebook.com/l.php?u=https%3A%2F%2Fevil.test" }, /facebookUrl/],
+    [{ ...good, facebookUrl: "https://instagram.com/sentilow" }, /facebookUrl/],
+    [{ ...good, facebookUrl: "https://notfacebook.com/sentilow" }, /facebookUrl/],
+    [{ ...good, facebookUrl: "ftp://facebook.com/sentilow" }, /facebookUrl/],
   ];
   for (const [body, message] of cases) {
     const res = await save(host.token, body);
@@ -82,11 +159,11 @@ test("the settings come back if their row is gone", async () => {
   await env.pool.query("DELETE FROM site_settings");
   const res = await read();
   assert.equal(res.status, 200, res.text);
-  assert.deepEqual(res.json, { contactEmail: DEFAULT_CONTACT_EMAIL, houseRules: ["No smoking inside the villas."] });
+  assert.deepEqual(res.json, { contactEmail: DEFAULT_CONTACT_EMAIL, houseRules: ["No smoking inside the villas."], ...NO_LINKS });
 
   await env.pool.query("DELETE FROM site_settings");
   const saved = await save(host.token, { contactEmail: "stay@example.test", houseRules: ["No pets."] });
   assert.equal(saved.status, 200, saved.text);
-  assert.deepEqual((await read()).json, { contactEmail: "stay@example.test", houseRules: ["No pets."] });
+  assert.deepEqual((await read()).json, { contactEmail: "stay@example.test", houseRules: ["No pets."], ...NO_LINKS });
   assert.equal((await env.pool.query("SELECT count(*)::int AS n FROM site_settings")).rows[0].n, 1);
 });

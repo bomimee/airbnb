@@ -1,12 +1,20 @@
 import { useState } from "react";
 import { Mail, Save } from "lucide-react";
 import { useVillas } from "../context/contexts";
-import { HOUSE_RULES_MAX, HOUSE_RULE_MAX_LENGTH } from "../../lib/site.js";
+import {
+  CONTACT_PHONE_MAX_LENGTH,
+  HOUSE_RULES_MAX,
+  HOUSE_RULE_MAX_LENGTH,
+  SOCIAL_URL_MAX_LENGTH,
+  isContactPhone,
+  isSocialUrl,
+} from "../../lib/site.js";
 
 // The contact email and house rules (PLAN P6-4), the same for every villa.
 // Guests see the email in the footer, the terms and the privacy policy, and
-// the rules on the house rules page; they read English. Host only
-// (AdminContent).
+// the rules on the house rules page; they read English. The footer also shows
+// the phone number and the Instagram and Facebook links given here (#128), and
+// none that is left empty. Host only (AdminContent).
 
 const help = { fontSize: "12px", color: "var(--gray-500)", marginTop: "6px", lineHeight: 1.5 };
 const notice = (kind) => ({
@@ -20,6 +28,9 @@ const notice = (kind) => ({
 function SiteSettingsForm({ saved, onSave, onEdit }) {
   const [email, setEmail] = useState(saved.contactEmail);
   const [rules, setRules] = useState(saved.houseRules.join("\n"));
+  const [phone, setPhone] = useState(saved.contactPhone);
+  const [instagram, setInstagram] = useState(saved.instagramUrl);
+  const [facebook, setFacebook] = useState(saved.facebookUrl);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState(null); // { kind, text }
 
@@ -33,12 +44,24 @@ function SiteSettingsForm({ saved, onSave, onEdit }) {
         ? `하우스 룰은 ${HOUSE_RULES_MAX}개까지입니다(지금 ${ruleList.length}개).`
         : tooLong
           ? `한 줄은 ${HOUSE_RULE_MAX_LENGTH}자까지입니다: "${tooLong.slice(0, 40)}…"`
-          : null;
+          : phone.trim() && !isContactPhone(phone.trim())
+            ? "전화번호는 숫자 6~15개로 쓰고, 사이에는 띄어쓰기, -, ., 괄호만 쓸 수 있습니다. +는 맨 앞에만 씁니다."
+            : instagram.trim() && !isSocialUrl("instagramUrl", instagram.trim())
+              ? "Instagram 주소는 https://www.instagram.com/... 형식이어야 합니다."
+              : facebook.trim() && !isSocialUrl("facebookUrl", facebook.trim())
+                ? "Facebook 주소는 https://www.facebook.com/... 형식이어야 합니다."
+                : null;
 
   const save = async () => {
     setBusy(true);
     setMessage(null);
-    const result = await onSave({ contactEmail: email.trim(), houseRules: ruleList });
+    const result = await onSave({
+      contactEmail: email.trim(),
+      houseRules: ruleList,
+      contactPhone: phone.trim(),
+      instagramUrl: instagram.trim(),
+      facebookUrl: facebook.trim(),
+    });
     setBusy(false);
     // On success the parent remounts this form with the saved values.
     if (!result.ok) setMessage({ kind: "error", text: result.error || "저장하지 못했습니다." });
@@ -59,6 +82,63 @@ function SiteSettingsForm({ saved, onSave, onEdit }) {
           }}
         />
         <p style={help}>푸터, 이용약관, 개인정보 처리방침에 게스트 문의처로 나옵니다.</p>
+      </div>
+      <div className="form-group">
+        <label htmlFor="site-contact-phone">전화번호 (선택)</label>
+        <input
+          id="site-contact-phone"
+          type="tel"
+          className="form-control"
+          placeholder="+62 812 3456 7890"
+          maxLength={CONTACT_PHONE_MAX_LENGTH}
+          value={phone}
+          onChange={(e) => {
+            setPhone(e.target.value);
+            onEdit();
+          }}
+        />
+        <p style={help}>
+          푸터에 게스트 연락처로 나오고, 휴대폰에서 누르면 전화가 걸립니다. 해외 게스트도 걸 수 있게 +62로 시작하는 국제
+          형식으로 쓰세요. 비워 두면 나오지 않습니다.
+        </p>
+      </div>
+      <div className="form-group">
+        <label htmlFor="site-instagram-url">Instagram 주소 (선택)</label>
+        <input
+          id="site-instagram-url"
+          type="url"
+          className="form-control"
+          placeholder="https://www.instagram.com/..."
+          maxLength={SOCIAL_URL_MAX_LENGTH}
+          value={instagram}
+          onChange={(e) => {
+            setInstagram(e.target.value);
+            onEdit();
+          }}
+        />
+        <p style={help}>
+          푸터의 Instagram 아이콘이 이 주소를 새 탭으로 엽니다. 브라우저 주소창의 주소를 붙여 넣으세요. 비워 두면 아이콘이
+          나오지 않습니다.
+        </p>
+      </div>
+      <div className="form-group">
+        <label htmlFor="site-facebook-url">Facebook 주소 (선택)</label>
+        <input
+          id="site-facebook-url"
+          type="url"
+          className="form-control"
+          placeholder="https://www.facebook.com/..."
+          maxLength={SOCIAL_URL_MAX_LENGTH}
+          value={facebook}
+          onChange={(e) => {
+            setFacebook(e.target.value);
+            onEdit();
+          }}
+        />
+        <p style={help}>
+          푸터의 Facebook 아이콘이 이 주소를 새 탭으로 엽니다. 브라우저 주소창의 주소를 붙여 넣으세요. 비워 두면 아이콘이
+          나오지 않습니다.
+        </p>
       </div>
       <div className="form-group" style={{ marginBottom: 0 }}>
         <label htmlFor="site-house-rules">하우스 룰 (한 줄에 하나, 영어)</label>
