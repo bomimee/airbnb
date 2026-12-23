@@ -349,6 +349,60 @@ test("other channels' nights before yesterday are gone after a sync: those month
   assert.ok(lines[14].startsWith("Villa Two,2026-01,") && lines[14].endsWith(","));
 });
 
+test("months with nights a sync may have missed are not whole, per villa and for all villas; the gaps are listed (#142)", () => {
+  const report = revenueReport({
+    year: 2026,
+    today: "2026-12-15",
+    villas: [
+      { villaId: "v1", name: "Villa One", hasChannelCalendar: true, channelRecordedFrom: "2026-01-01" },
+      { villaId: "v2", name: "Villa Two", hasChannelCalendar: true, channelRecordedFrom: "2026-01-01" },
+    ],
+    channelGaps: [
+      // March 30 to April 1 (the night of the 1st not included): March only.
+      { villaId: "v1", from: "2026-03-30", to: "2026-04-01" },
+      { villaId: "v2", from: "2026-06-10", to: "2026-06-12" },
+      // Another year, a villa not listed: not counted.
+      { villaId: "v1", from: "2025-05-01", to: "2025-05-03" },
+      { villaId: "gone", from: "2026-08-01", to: "2026-08-03" },
+    ],
+  });
+  const complete = (section) => [...section.months.map((m) => m.channelComplete), section.total.channelComplete];
+  const allBut = (...months) => [...Array.from({ length: 12 }, (_, i) => !months.includes(i + 1)), false];
+  assert.deepEqual(complete(report.villas[0]), allBut(3));
+  assert.deepEqual(complete(report.villas[1]), allBut(6));
+  assert.deepEqual(complete(report.all), allBut(3, 6));
+  assert.deepEqual(report.villas[0].channelGaps, [{ from: "2026-03-30", to: "2026-04-01" }]);
+  assert.deepEqual(report.channelGaps, [
+    { villaId: "v1", name: "Villa One", from: "2026-03-30", to: "2026-04-01" },
+    { villaId: "v2", name: "Villa Two", from: "2026-06-10", to: "2026-06-12" },
+  ]);
+  // A calendar whose feed has failed since March 3: the nights after that day
+  // and before yesterday may be missing, a gap still open.
+  const failing = revenueReport({
+    year: 2026,
+    today: "2026-04-20",
+    villas: [{ villaId: "v1", name: "Villa One", hasChannelCalendar: true, channelRecordedFrom: "2026-01-01" }],
+    channelSyncedOn: [{ villaId: "v1", day: "2026-03-03" }],
+  });
+  assert.deepEqual(failing.villas[0].channelGaps, [{ from: "2026-03-04", to: "2026-04-19", ongoing: true }]);
+  assert.deepEqual(complete(failing.villas[0]), allBut(3, 4));
+  // Synced yesterday or the day before: nothing open.
+  for (const day of ["2026-04-19", "2026-04-18"]) {
+    const fresh = revenueReport({
+      year: 2026,
+      today: "2026-04-20",
+      villas: [{ villaId: "v1", name: "Villa One", hasChannelCalendar: true, channelRecordedFrom: "2026-01-01" }],
+      channelSyncedOn: [{ villaId: "v1", day }],
+    });
+    assert.deepEqual(fresh.villas[0].channelGaps, [], day);
+  }
+
+  // Without gaps, a villa recorded from the start of the year is whole.
+  const whole = revenueReport({ year: 2026, today: "2026-12-15", villas: [{ villaId: "v1", name: "One", hasChannelCalendar: true, channelRecordedFrom: "2026-01-01" }] });
+  assert.deepEqual(complete(whole.villas[0]), Array(13).fill(true));
+  assert.deepEqual(whole.channelGaps, []);
+});
+
 test("other channels' nights a sync recorded still count after it lets them go; a villa is whole from the night its calendars were first recorded (#138)", () => {
   const villas = [
     { villaId: "v1", name: "Villa One", hasChannelCalendar: true, channelRecordedFrom: "2026-02-10" },

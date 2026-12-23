@@ -343,6 +343,76 @@ test("removing a channel calendar keeps the nights it recorded, and records thos
   ]);
 });
 
+const channelGaps = async (villaId) =>
+  (await env.pool.query("SELECT source, from_night, to_night FROM channel_night_gaps WHERE villa_id = $1 ORDER BY from_night", [villaId])).rows.map(
+    (row) => [row.source, row.from_night, row.to_night],
+  );
+const channelRecordings = async (villaId) =>
+  (await env.pool.query("SELECT source, recorded_from FROM channel_recordings WHERE villa_id = $1 ORDER BY source", [villaId])).rows.map((row) => [
+    row.source,
+    row.recorded_from,
+  ]);
+
+test("a sync after days without one keeps the nights it may have missed as a gap; removing the calendar keeps its recorded start and adds the nights since its last sync (#142)", async () => {
+  const feed = ics(vevent("stay", daysFromNow(-3), daysFromNow(1)), vevent("soon", daysFromNow(30), daysFromNow(32)));
+  const calendar = await villaWithFeed(feed);
+  const { villaId, calendarId } = calendar;
+  const source = `ical:${calendarId}`;
+  assert.deepEqual(await channelRecordings(villaId), [[source, daysFromNow(-1)]]);
+
+  // A sync a day: nothing missed. A day without one: the next feed still
+  // shows yesterday, and the last sync's day was recorded from its blocks.
+  await syncOn(calendar, feed, 1);
+  await syncOn(calendar, feed, 3);
+  assert.deepEqual(await channelGaps(villaId), []);
+  // Days without one: the nights after the last sync's day (3) and before
+  // yesterday (9) may be missing.
+  await syncOn(calendar, feed, 10);
+  assert.deepEqual(await channelGaps(villaId), [[source, daysFromNow(4), daysFromNow(9)]]);
+  // A sync held back for an empty feed is not a sync: the gap is counted
+  // from the last one applied when one is.
+  assert.deepEqual(await syncOn(calendar, ics(), 12), { held: 1 });
+  assert.deepEqual(await channelGaps(villaId), [[source, daysFromNow(4), daysFromNow(9)]]);
+  assert.equal((await channelRecordings(villaId)).length, 1, "recorded once");
+
+  // Removed three days after its last sync: no feed tells of the nights
+  // after that day, nor of its stay still to come (30 to 32), and nothing of
+  // the nights between.
+  const { deleteExternalCalendar } = await import("../db.js");
+  assert.ok(await deleteExternalCalendar(villaId, calendarId, daysFromNow(13)));
+  assert.deepEqual(await channelGaps(villaId), [
+    [source, daysFromNow(4), daysFromNow(9)],
+    [source, daysFromNow(11), daysFromNow(13)],
+    [source, daysFromNow(30), daysFromNow(32)],
+  ]);
+  assert.deepEqual(await channelRecordings(villaId), [[source, daysFromNow(-1)]], "kept after the calendar is gone");
+
+  // Removed the day after its last sync, with no stay to come: no gap.
+  const other = await villaWithFeed(ics(vevent("stay", daysFromNow(-3), daysFromNow(1))));
+  assert.ok(await deleteExternalCalendar(other.villaId, other.calendarId, daysFromNow(1)));
+  assert.deepEqual(await channelGaps(other.villaId), []);
+  // One that synced only before 034 (nothing recorded) counts from the day it
+  // is removed. Of the nights since its last sync, ten days ago, the report
+  // knows yesterday's on that day, so that night is a gap.
+  const old = await env.seedVilla();
+  const oldCalendar = await env.pool.query(
+    `INSERT INTO external_calendars (villa_id, name, url, last_synced_at)
+     VALUES ($1, 'Airbnb', 'https://example.test/o.ics', NOW() - INTERVAL '10 days') RETURNING id`,
+    [old],
+  );
+  const oldSource = `ical:${oldCalendar.rows[0].id}`;
+  assert.ok(await deleteExternalCalendar(old, oldCalendar.rows[0].id, daysFromNow(0)));
+  assert.deepEqual(
+    [await channelGaps(old), await channelRecordings(old)],
+    [[[oldSource, daysFromNow(-1), daysFromNow(0)]], [[oldSource, daysFromNow(0)]]],
+  );
+  // One removed before it ever synced leaves nothing.
+  const never = await env.seedVilla();
+  const added = await env.pool.query("INSERT INTO external_calendars (villa_id, name, url) VALUES ($1, 'Airbnb', 'https://example.test/n.ics') RETURNING id", [never]);
+  assert.ok(await deleteExternalCalendar(never, added.rows[0].id, daysFromNow(5)));
+  assert.deepEqual([await channelGaps(never), await channelRecordings(never)], [[], []]);
+});
+
 test("a sync that fetched earlier than one already applied changes nothing, its error included", async () => {
   const { villaId, url, calendarId } = await villaWithFeed(ics(vevent("new", daysFromNow(70), daysFromNow(72))));
   const { applyCalendarImport, recordCalendarSyncError } = await import("../db.js");

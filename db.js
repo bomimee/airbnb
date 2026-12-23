@@ -983,16 +983,37 @@ export const createExternalCalendar = ({ villaId, name, url }) =>
 export const deleteExternalCalendar = (villaId, calendarId, today) =>
   withLocks([villaLock(villaId)], async (client) => {
     const removed = await client.query(
-      "DELETE FROM external_calendars WHERE villa_id = $1 AND id = $2 RETURNING id, last_synced_at",
+      "DELETE FROM external_calendars WHERE villa_id = $1 AND id = $2 RETURNING id, last_synced_at, nights_recorded_from",
       [villaId, calendarId],
     );
     if (removed.rowCount === 0) return null;
-    const confirmedEnd = confirmedNightsEnd(removed.rows[0].last_synced_at, today);
-    if (confirmedEnd) await recordPassedChannelNights(client, villaId, sourceOfCalendar(calendarId), confirmedEnd);
-    const blocks = await client.query(
-      "DELETE FROM availability_blocks WHERE villa_id = $1 AND source = $2",
-      [villaId, sourceOfCalendar(calendarId)],
-    );
+    const source = sourceOfCalendar(calendarId);
+    const { last_synced_at: lastSyncedAt, nights_recorded_from: recordedFrom } = removed.rows[0];
+    const confirmedEnd = confirmedNightsEnd(lastSyncedAt, today);
+    if (confirmedEnd) await recordPassedChannelNights(client, villaId, source, confirmedEnd);
+    // What the report must still know once the calendar is gone (#142): from
+    // when its nights are recorded (a calendar synced only before 034 recorded
+    // none: from today), and, as gaps, the nights no feed will tell of: those
+    // after its last sync's day, and each of its stays still to come. For a
+    // calendar synced only before 034 the nights before yesterday count as
+    // unknown already (the report knows nights from yesterday at the latest).
+    if (lastSyncedAt) {
+      await client.query(
+        `INSERT INTO channel_recordings (villa_id, source, recorded_from) VALUES ($1, $2, $3)
+         ON CONFLICT (villa_id, source) DO NOTHING`,
+        [villaId, source, recordedFrom ?? today],
+      );
+      const yesterday = addDays(today, -1);
+      await recordChannelGap(client, villaId, source, recordedFrom || confirmedEnd > yesterday ? confirmedEnd : yesterday, today);
+      const ahead = await client.query(
+        "SELECT start_date, end_date FROM availability_blocks WHERE villa_id = $1 AND source = $2 AND end_date > $3 ORDER BY start_date, end_date",
+        [villaId, source, today],
+      );
+      for (const stay of ahead.rows) {
+        await recordChannelGap(client, villaId, source, stay.start_date > today ? stay.start_date : today, stay.end_date);
+      }
+    }
+    const blocks = await client.query("DELETE FROM availability_blocks WHERE villa_id = $1 AND source = $2", [villaId, source]);
     return { removedStays: blocks.rowCount };
   });
 
@@ -1007,6 +1028,16 @@ export const recordCalendarSyncError = (calendarId, message, fetchedAt) =>
       WHERE id = $1 AND (last_synced_at IS NULL OR last_synced_at <= $3)`,
     [calendarId, message, fetchedAt],
   );
+
+// The calendar's nights [from, to) may be missing from channel_nights (#142):
+// no sync showed them. Nothing when the range is empty.
+const recordChannelGap = async (client, villaId, source, from, to) => {
+  if (!(from < to)) return;
+  await client.query(
+    "INSERT INTO channel_night_gaps (villa_id, source, from_night, to_night) VALUES ($1, $2, $3, $4)",
+    [villaId, source, from, to],
+  );
+};
 
 // Records in channel_nights each night before `before` that the calendar's
 // blocks (`source`) hold, once a night: other channels' nights for the
@@ -1059,7 +1090,7 @@ const confirmedNightsEnd = (lastSyncedAt, today) => {
 export const applyCalendarImport = ({ villaId, calendarId, stays, fetchedAt, today, releaseAll = false }) =>
   withLocks([villaLock(villaId)], async (client) => {
     const calendar = await client.query(
-      `SELECT id, last_synced_at FROM external_calendars
+      `SELECT id, last_synced_at, nights_recorded_from FROM external_calendars
         WHERE id = $1 AND villa_id = $2 AND (last_synced_at IS NULL OR last_synced_at <= $3)
         FOR UPDATE`,
       [calendarId, villaId, fetchedAt],
@@ -1076,6 +1107,11 @@ export const applyCalendarImport = ({ villaId, calendarId, stays, fetchedAt, tod
     await cancelHoldsThatLapsed(client, villaId);
     const confirmedEnd = confirmedNightsEnd(calendar.rows[0].last_synced_at, today);
     if (confirmedEnd) await recordPassedChannelNights(client, villaId, source, confirmedEnd);
+    // After days without a sync (#142): the nights after the last sync's day
+    // and before yesterday (which this feed shows) may be missing.
+    if (confirmedEnd && calendar.rows[0].nights_recorded_from) {
+      await recordChannelGap(client, villaId, source, confirmedEnd, addDays(today, -1));
+    }
 
     const feed = [villaId, source, stays.map((s) => s.uid), stays.map((s) => s.start), stays.map((s) => s.end)];
     const removed = await client.query(
@@ -1107,11 +1143,18 @@ export const applyCalendarImport = ({ villaId, calendarId, stays, fetchedAt, tod
       [villaId, source],
     );
     await recordPassedChannelNights(client, villaId, source, today);
-    await client.query(
+    const recorded = await client.query(
       `UPDATE external_calendars
           SET last_synced_at = $2, last_error = NULL, nights_recorded_from = COALESCE(nights_recorded_from, $3)
-        WHERE id = $1`,
+        WHERE id = $1
+        RETURNING nights_recorded_from`,
       [calendarId, fetchedAt, addDays(today, -1)],
+    );
+    // Kept after the calendar is removed (#142).
+    await client.query(
+      `INSERT INTO channel_recordings (villa_id, source, recorded_from) VALUES ($1, $2, $3)
+       ON CONFLICT (villa_id, source) DO NOTHING`,
+      [villaId, source, recorded.rows[0].nights_recorded_from],
     );
     return { stays: stays.length, added: added.rowCount, removed: removed.rowCount, holdsCancelled: holds.rowCount };
   });
@@ -2480,9 +2523,13 @@ export const getRefundHistory = async (days, limit) => {
 // nights [from, to): every villa, the confirmed, completed and cancelled
 // bookings with a night in it, the blocks on it, and the other channels'
 // nights in it that syncs recorded (channel_nights, PLAN #138). For each
-// villa, whether it has a calendar from another channel and the night from
-// which all its calendars' nights are recorded (the latest of their
-// nights_recorded_from; null while one of them has none). For each booking, what PayPal
+// villa, whether it has (or had: channel_recordings, #142) a calendar from
+// another channel and the night from which all its calendars' nights are
+// recorded (the latest of their recorded starts, removed calendars' too;
+// null while a calendar it has has none), the nights of the year a sync
+// may have missed (channel_night_gaps, #142), and the day each recording
+// calendar last synced (a gap still open while its feed fails, #142). For
+// each booking, what PayPal
 // finished refunding of the payment that paid for it, what of it is still
 // being refunded or failed, and whether such a payment exists: one that took
 // money and was not refunded for not confirming the booking (kind
@@ -2490,12 +2537,16 @@ export const getRefundHistory = async (days, limit) => {
 // IDR comes with Xendit, P3-5). Payments from before PayPal (amount_minor
 // NULL) do not count.
 export const getRevenueReportRows = async (from, to) => {
-  const [villas, bookings, blocks, channelNights] = await Promise.all([
+  const [villas, bookings, blocks, channelNights, [channelSyncs, channelGaps]] = await Promise.all([
     pool.query(
       `SELECT v.villa_id, v.name,
-              EXISTS (SELECT 1 FROM external_calendars e WHERE e.villa_id = v.villa_id) AS has_channel_calendar,
-              (SELECT CASE WHEN bool_or(e.nights_recorded_from IS NULL) THEN NULL ELSE MAX(e.nights_recorded_from) END
-                 FROM external_calendars e WHERE e.villa_id = v.villa_id) AS channel_recorded_from
+              (EXISTS (SELECT 1 FROM external_calendars e WHERE e.villa_id = v.villa_id)
+                OR EXISTS (SELECT 1 FROM channel_recordings r WHERE r.villa_id = v.villa_id)) AS has_channel_calendar,
+              CASE WHEN EXISTS (SELECT 1 FROM external_calendars e WHERE e.villa_id = v.villa_id AND e.nights_recorded_from IS NULL)
+                   THEN NULL
+                   ELSE GREATEST((SELECT MAX(e.nights_recorded_from) FROM external_calendars e WHERE e.villa_id = v.villa_id),
+                                 (SELECT MAX(r.recorded_from) FROM channel_recordings r WHERE r.villa_id = v.villa_id))
+              END AS channel_recorded_from
          FROM (SELECT COALESCE(p.villa_id, c.villa_id) AS villa_id,
                       COALESCE(NULLIF(c.config->>'name', ''), p.title, p.villa_id, c.villa_id) AS name
                  FROM properties p
@@ -2541,6 +2592,24 @@ export const getRevenueReportRows = async (from, to) => {
         ORDER BY villa_id, night`,
       [from, to],
     ),
+    // The last syncs before the gaps: a sync that ends an outage between the
+    // two reads shows its nights twice (open and kept), never not at all.
+    pool
+      .query(
+        `SELECT villa_id, last_synced_at FROM external_calendars
+          WHERE nights_recorded_from IS NOT NULL AND last_synced_at IS NOT NULL
+          ORDER BY villa_id, id`,
+      )
+      .then(async (syncs) => [
+        syncs,
+        await pool.query(
+          `SELECT villa_id, from_night, to_night
+             FROM channel_night_gaps
+            WHERE from_night < $2::date AND to_night > $1::date
+            ORDER BY villa_id, from_night, to_night`,
+          [from, to],
+        ),
+      ]),
   ]);
   return {
     villas: villas.rows.map((row) => ({
@@ -2564,6 +2633,8 @@ export const getRevenueReportRows = async (from, to) => {
     })),
     blocks: blocks.rows.map((row) => ({ villaId: row.villa_id, startDate: row.start_date, endDate: row.end_date, source: row.source })),
     channelNights: channelNights.rows.map((row) => ({ villaId: row.villa_id, night: row.night })),
+    channelGaps: channelGaps.rows.map((row) => ({ villaId: row.villa_id, from: row.from_night, to: row.to_night })),
+    channelSyncedOn: channelSyncs.rows.map((row) => ({ villaId: row.villa_id, day: todayInVillaTz(row.last_synced_at) })),
   };
 };
 
