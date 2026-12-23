@@ -1,5 +1,6 @@
 // Accounts and sign-in tokens (PLAN P5-1, P5-3): what the browser sees of an
 // account, the token it signs in with, and the middleware that reads it.
+import { isClosedAccountEmail } from "../lib/accountClose.js";
 import jwt from "jsonwebtoken";
 import { createHash } from "node:crypto";
 import { getUserById } from "../db.js";
@@ -51,7 +52,8 @@ export const authenticate = async (req, res, next) => {
     console.error("[auth] could not look up the signed-in account:", error.message);
     return res.status(503).json({ error: "The server is busy. Please try again in a moment." });
   }
-  if (!user || !tokenIsCurrent(payload, user)) {
+  // A closed account (PLAN #131) is signed out, whatever token it has.
+  if (!user || !tokenIsCurrent(payload, user) || isClosedAccountEmail(user.email)) {
     return res.status(401).json({ error: "Invalid token" });
   }
   req.user = user;
@@ -67,7 +69,7 @@ export const optionalViewerId = async (req) => {
   try {
     const payload = jwt.verify(authHeader.slice("Bearer ".length), JWT_SECRET);
     const user = await getUserById(payload.userId);
-    return user && tokenIsCurrent(payload, user) ? user.id : null;
+    return user && tokenIsCurrent(payload, user) && !isClosedAccountEmail(user.email) ? user.id : null;
   } catch {
     return null;
   }

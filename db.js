@@ -21,7 +21,8 @@ import {
 } from "./lib/validation.js";
 import { PAYPAL_ACTOR, STATUS_REASONS, SYSTEM_ACTOR } from "./lib/bookingStatus.js";
 import { newBookingNumber } from "./lib/bookingNumber.js";
-import { UNANSWERED_CAPTURE_RECHECK_HOURS } from "./lib/payments/timing.js";
+import { CAPTURE_ANSWER_WAIT_MINUTES, UNANSWERED_CAPTURE_RECHECK_HOURS } from "./lib/payments/timing.js";
+import { isClosedAccountEmail } from "./lib/accountClose.js";
 
 dotenv.config();
 
@@ -434,6 +435,102 @@ export const deleteSpentAccountLinks = async ({ keepDays }) => {
   }
   return counts;
 };
+
+// ───────────── Closing a guest account (PLAN #131, lib/accountClose.js) ─────────────
+
+// The account's bookings, and what of them still needs the account: stays to
+// come (a live hold; a confirmed stay whose checkout day has not come in
+// Bali); captures PayPal has not finished (PENDING; a call it did not answer,
+// while PayPal may still finish it or the server still asks about it and has
+// had no answer, #140, #144); refunds not settled (pending, or failed with
+// money still owed, as the host's list counts them).
+const closingCounts = async (client, userId, today) => {
+  const result = await client.query(
+    `SELECT
+       (SELECT COUNT(*)::int FROM bookings b WHERE b.guest_id = $1) AS bookings,
+       (SELECT COUNT(*)::int FROM bookings b
+         WHERE b.guest_id = $1
+           AND ((b.booking_status = 'pending' AND (b.hold_expires_at IS NULL OR b.hold_expires_at > NOW()))
+             OR (b.booking_status = 'confirmed' AND b.check_out_date > $2::date))) AS upcoming,
+       (SELECT COUNT(*)::int FROM payments p JOIN bookings b ON b.id = p.booking_id
+         WHERE b.guest_id = $1 AND p.status = 'pending'
+           AND (p.provider_capture_id IS NOT NULL
+             OR (p.metadata->>'capture_unanswered_at')::timestamptz > clock_timestamp() - make_interval(mins => $3)
+             OR ((p.metadata->>'capture_unanswered_at')::timestamptz > NOW() - make_interval(hours => $4)
+               AND COALESCE((p.metadata->>'capture_unanswered_checked_at')::timestamptz
+                              < (p.metadata->>'capture_unanswered_at')::timestamptz, TRUE)))) AS payments_in_progress,
+       (SELECT COUNT(*)::int FROM refunds r JOIN bookings b ON b.id = r.booking_id
+         WHERE b.guest_id = $1
+           AND (r.status = 'pending'
+             OR (r.status = 'failed' AND r.kind <> 'external'
+               AND r.amount_minor - (${EXTERNAL_SINCE("succeeded")} - r.deducted_external_minor) > 0))) AS open_refunds`,
+    [userId, today, CAPTURE_ANSWER_WAIT_MINUTES, UNANSWERED_CAPTURE_RECHECK_HOURS],
+  );
+  const counts = result.rows[0];
+  return {
+    bookings: counts.bookings,
+    upcoming: counts.upcoming,
+    paymentsInProgress: counts.payments_in_progress,
+    openRefunds: counts.open_refunds,
+  };
+};
+
+const accountForClosing = (row) => ({
+  id: Number(row.id),
+  email: row.email,
+  name: row.name,
+  role: row.role,
+  hasPassword: row.has_password,
+  hasGoogle: row.has_google,
+});
+const ACCOUNT_FOR_CLOSING_COLUMNS =
+  "id, email, name, role, password_hash IS NOT NULL AS has_password, google_id IS NOT NULL AS has_google";
+
+// The account with `email` and its counts (closingCounts), or null.
+export const guestAccountForClosing = async (email, today) => {
+  const result = await pool.query(`SELECT ${ACCOUNT_FOR_CLOSING_COLUMNS} FROM users WHERE lower(email) = lower($1)`, [email]);
+  if (!result.rows[0]) return null;
+  const user = accountForClosing(result.rows[0]);
+  return { user, ...(await closingCounts(pool, user.id, today)) };
+};
+
+// Closes account `userId` if it still has `email` and `problemOf` (given the
+// account and its counts) finds nothing against it, under the guest's lock (a
+// new booking takes it too, and refuses a closed account under it).
+// { outcome: "closed", bookings, linksDeleted, emailsSkipped, reviewsRenamed },
+// { outcome: "refused", problem } or { outcome: "not_found" }.
+export const closeGuestAccountRow = ({ userId, email, today, closedName, closedEmail, problemOf }) =>
+  withLocks([guestLock(userId)], async (client) => {
+    const found = await client.query(`SELECT ${ACCOUNT_FOR_CLOSING_COLUMNS} FROM users WHERE id = $1 FOR UPDATE`, [userId]);
+    if (!found.rows[0] || found.rows[0].email.toLowerCase() !== String(email).trim().toLowerCase()) return { outcome: "not_found" };
+    const user = accountForClosing(found.rows[0]);
+    const counts = await closingCounts(client, userId, today);
+    const problem = problemOf({ user, ...counts });
+    if (problem) return { outcome: "refused", problem };
+    const taken = await client.query("SELECT 1 FROM users WHERE lower(email) = lower($1)", [closedEmail]);
+    if (taken.rowCount > 0) {
+      return { outcome: "refused", problem: { code: "ADDRESS_TAKEN", message: `Another account has the address ${closedEmail}.` } };
+    }
+
+    await client.query(
+      `UPDATE users SET name = $2, email = $3, google_id = NULL, password_hash = NULL, email_verified_at = NULL,
+              token_version = token_version + 1, updated_at = NOW()
+        WHERE id = $1`,
+      [userId, closedName, closedEmail],
+    );
+    let linksDeleted = 0;
+    for (const table of ["google_sign_in_codes", "email_verifications", "password_resets"]) {
+      linksDeleted += (await client.query(`DELETE FROM ${table} WHERE user_id = $1`, [userId])).rowCount;
+    }
+    const skipped = await client.query(
+      "UPDATE email_outbox SET status = 'skipped', last_error = 'account closed' WHERE lower(recipient) = lower($1) AND status = 'pending'",
+      [user.email],
+    );
+    await client.query("UPDATE email_outbox SET recipient = $2 WHERE lower(recipient) = lower($1)", [user.email, closedEmail]);
+    // Reviews keep a copy of the name, shown on the villa's page.
+    const reviews = await client.query("UPDATE villa_reviews SET guest_name = $2, updated_at = NOW() WHERE guest_id = $1", [userId, closedName]);
+    return { outcome: "closed", bookings: counts.bookings, linksDeleted, emailsSkipped: skipped.rowCount, reviewsRenamed: reviews.rowCount };
+  });
 
 // ───────────── Rate limits (PLAN P1-8; P5-2 builds on this) ─────────────
 
@@ -1090,6 +1187,12 @@ export const createBookingHold = ({
   guestDetails = null,
 }) =>
   withLocks([guestLock(guestId), villaLock(villaId)], async (client) => {
+    // An account closed after the request was signed in (PLAN #131): closing
+    // takes the guest's lock too, so it is seen here.
+    const account = await client.query("SELECT email FROM users WHERE id = $1", [guestId]);
+    if (!account.rows[0] || isClosedAccountEmail(account.rows[0].email)) {
+      throw Object.assign(new Error("Please sign in again."), { status: 401, code: "SIGNED_OUT" });
+    }
     await cancelHoldsThatLapsed(client, villaId);
 
     const existing = await client.query(

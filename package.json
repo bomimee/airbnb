@@ -13,6 +13,7 @@
     "create-host": "node scripts/create-host.mjs",
     "move-photos": "node scripts/move-photos-to-storage.mjs",
     "reset-for-launch": "node scripts/reset-for-launch.mjs",
+    "close-account": "node scripts/close-account.mjs",
     "test": "node scripts/harness/run-tests.mjs",
     "verify": "node scripts/harness/verify.mjs",
     "e2e": "playwright test",

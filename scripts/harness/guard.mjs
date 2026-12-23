@@ -54,8 +54,8 @@ if (tool === "Bash" || tool === "PowerShell") {
     block("The launch reset deletes bookings, payments and guest accounts from the database in .env. Only the owner runs it (docs/DEPLOY.md). Test lib/launchReset.js with `npm test` instead.");
   }
 
-  // The server, migrations, create-host and move-photos all use the
-  // DATABASE_URL in .env (scripts/harness/guardRules.mjs). If that is a remote
+  // The server, migrations, create-host, move-photos and close-account all use
+  // the DATABASE_URL in .env (scripts/harness/guardRules.mjs). If that is a remote
   // database it may be the production one.
   if (touchesEnvDb(cmd) && !existsSync(path.join(ROOT, ".claude", "allow-remote-db"))) {
     let remote = false;
@@ -69,7 +69,7 @@ if (tool === "Bash" || tool === "PowerShell") {
       remote = true;
     }
     if (remote) {
-      block("`.env` points at a remote database: server.js writes to it on boot, `npm run migrate` changes its schema, and create-host and move-photos change its rows (the owner runs those). Use `npm run dev:local` (embedded local DB, migrates itself) or `npm test` instead. If the owner confirms .env is a disposable dev database they can create the empty file .claude/allow-remote-db.");
+      block("`.env` points at a remote database: server.js writes to it on boot, `npm run migrate` changes its schema, and create-host, move-photos and close-account change its rows (the owner runs those). Use `npm run dev:local` (embedded local DB, migrates itself) or `npm test` instead. If the owner confirms .env is a disposable dev database they can create the empty file .claude/allow-remote-db.");
     }
   }
 }

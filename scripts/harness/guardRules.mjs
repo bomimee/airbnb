@@ -14,8 +14,9 @@ export const runsLaunchReset = (cmd) =>
   /\bnpm(\.cmd)?["']?\s([^|;&\n]*\s)?(run|run-script)\s+["']?reset-for-launch\b/.test(cmd);
 
 // All use the DATABASE_URL in .env: the real server writes data on boot,
-// `migrate` changes the schema, `create-host` adds a host account (P5-3) and
-// `move-photos` rewrites photo rows (P5-4).
+// `migrate` changes the schema, `create-host` adds a host account (P5-3),
+// `move-photos` rewrites photo rows (P5-4) and `close-account` makes a guest
+// account anonymous (#131).
 export const touchesEnvDb = (cmd) =>
-  /\bnode(\.exe)?["']?\s+((--?[\w-]+(=\S+)?|(-r|--require|--import|--env-file|--loader)\s+\S+)\s+)*["']?([^\s"']*[\\/])?(server\.js|migrate\.mjs|create-host\.mjs|move-photos-to-storage\.mjs)\b/.test(cmd) ||
-  /\bnpm(\.cmd)?["']?\s([^|;&\n]*\s)?(run|run-script)\s+["']?(server|migrate|create-host|move-photos)\b/.test(cmd);
+  /\bnode(\.exe)?["']?\s+((--?[\w-]+(=\S+)?|(-r|--require|--import|--env-file|--loader)\s+\S+)\s+)*["']?([^\s"']*[\\/])?(server\.js|migrate\.mjs|create-host\.mjs|move-photos-to-storage\.mjs|close-account\.mjs)\b/.test(cmd) ||
+  /\bnpm(\.cmd)?["']?\s([^|;&\n]*\s)?(run|run-script)\s+["']?(server|migrate|create-host|move-photos|close-account)\b/.test(cmd);
