@@ -7,6 +7,7 @@ import { createFakePayPal, fakeWebhookHeaders } from "../lib/payments/fake.js";
 import { DEFAULT_CANCELLATION_POLICY, policyRefund } from "../lib/cancellation.js";
 import { todayInVillaTz } from "../lib/dates.js";
 import { CAPTURE_ANSWER_WAIT_MINUTES } from "../lib/payments/timing.js";
+import { PAYPAL_ORDERS_ACCOUNT } from "../lib/rateLimits.js";
 
 let env;
 let server;
@@ -1245,6 +1246,85 @@ test("checks sent all at once about a capture PayPal is processing share one Pay
   const res = await capture(booking, orderId);
   assert.equal(res.json.outcome, "confirmed", res.text);
   assert.equal(callsOf("getOrderCapture").length, 2);
+});
+
+test("a guest may start only so many PayPal orders in a short time; other guests are not held back (#151)", async () => {
+  const booking = await hold();
+  const ordersBefore = callsOf("createOrder").length;
+  for (let i = 0; i < PAYPAL_ORDERS_ACCOUNT.limit; i += 1) {
+    const made = await order(booking);
+    assert.equal(made.status, 201, made.text);
+  }
+  const refused = await order(booking);
+  assert.equal(refused.status, 429, refused.text);
+  assert.equal(refused.json.code, "TOO_MANY_ORDERS");
+  assert.ok(refused.json.retryAfterSeconds > 0);
+  assert.equal(callsOf("createOrder").length - ordersBefore, PAYPAL_ORDERS_ACCOUNT.limit, "PayPal was not asked for another order");
+  assert.equal((await paymentsOf(booking.id)).length, PAYPAL_ORDERS_ACCOUNT.limit);
+
+  const other = await env.createUser();
+  const theirs = await hold(other);
+  assert.equal((await order(theirs, other)).status, 201);
+});
+
+test("checks of a guest's orders wait their turn in the server, and past a few waiting are told to try again (#151)", async () => {
+  const { CAPTURES_WAITING_PER_GUEST } = await import("../lib/payments/checkout.js");
+  // Orders of an earlier hold of the guest's, which has ended: their checks
+  // wait on the guest's locks as the current booking's do (#151 review).
+  const earlier = await hold();
+  const others = [];
+  for (let i = 0; i <= CAPTURES_WAITING_PER_GUEST; i += 1) others.push((await order(earlier)).json.orderId);
+  await expireHold(earlier.id);
+  const booking = await hold();
+  const first = (await order(booking)).json.orderId;
+
+  // PayPal takes a while with the first; checks of every other order arrive meanwhile.
+  let started;
+  const captureStarted = new Promise((resolve) => (started = resolve));
+  paypal.nextCapture({ delayMs: 3000, onStart: () => started() });
+  const paying = capture(booking, first);
+  await captureStarted;
+  // An order that is none of the booking's is answered at once, without waiting.
+  const unknownAt = Date.now();
+  const unknown = await capture(booking, "NOT-AN-ORDER-OF-OURS");
+  assert.equal(unknown.status, 404, unknown.text);
+  assert.ok(Date.now() - unknownAt < 1500, "not held behind the capture under way");
+
+  const timed = others.map(async (orderId) => {
+    const sentAt = Date.now();
+    const res = await capture(earlier, orderId);
+    return { res, ms: Date.now() - sentAt };
+  });
+  const answers = await Promise.all(timed);
+  assert.equal((await paying).json.outcome, "confirmed");
+
+  const busy = answers.filter(({ res }) => res.status === 503);
+  assert.equal(busy.length, 1, answers.map(({ res }) => `${res.status} ${res.text}`).join("\n"));
+  assert.ok(busy[0].ms < 1500, "told at once to try again");
+  assert.match(busy[0].res.json.error, /try again/i);
+  const waited = answers.filter(({ res }) => res.status !== 503);
+  assert.deepEqual(
+    waited.map(({ res }) => res.json.code),
+    waited.map(() => "HOLD_EXPIRED"),
+    "each waited for its turn, then found its hold ended",
+  );
+  assert.equal(callsOf("captureOrder").length, 1, "only the first order was captured");
+});
+
+test("once the server is stopping, a capture whose turn comes is told to try again, not started (#151)", async () => {
+  const stopping = await import("../services/stopping.js");
+  const booking = await hold();
+  const orderId = (await order(booking)).json.orderId;
+  stopping.beginStopping();
+  try {
+    const res = await capture(booking, orderId);
+    assert.equal(res.status, 503, res.text);
+    assert.match(res.json.error, /try again/i);
+    assert.equal(callsOf("captureOrder").length, 0, "PayPal was not asked to capture");
+  } finally {
+    stopping.resetStoppingForTests();
+  }
+  assert.equal((await capture(booking, orderId)).json.outcome, "confirmed");
 });
 
 test("checks sent all at once take one answer: PayPal not answering fails each, and the next check asks again (#150)", async () => {

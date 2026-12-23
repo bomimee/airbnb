@@ -2,7 +2,7 @@
 // refunds and payment events (P3-2). The webhook has its own router, mounted
 // before the JSON body parser (its signature covers the raw body).
 import express from "express";
-import { getBookingForPayment, getPaymentAttention, getRefundById, getRefundHistory } from "../db.js";
+import { getBookingForPayment, getPaymentAttention, getRefundById, getRefundHistory, takeRateLimitSlot } from "../db.js";
 import { isAnswerError } from "../lib/httpErrors.js";
 import {
   captureOrderForBooking,
@@ -13,6 +13,7 @@ import {
 import { refundCosts } from "../lib/payments/fees.js";
 import { toMinorUnits } from "../lib/payments/money.js";
 import { PaymentProviderError } from "../lib/payments/paypal.js";
+import { PAYPAL_ORDERS_ACCOUNT, TOO_MANY_ORDERS } from "../lib/rateLimits.js";
 import { paypalCaptureSchema, refundRetrySchema } from "../lib/validation.js";
 import { deliverEmailsSoon } from "../services/afterAnswering.js";
 import { authenticate, requireRole } from "../services/auth.js";
@@ -20,7 +21,8 @@ import { finishBeforeExit } from "../services/inFlight.js";
 import { bookingFor, bookingForGuest } from "../services/bookings.js";
 import { amountOf, refundView } from "../services/cancellation.js";
 import { providers } from "../services/providers.js";
-import { validInput, villaIdParam } from "../services/requests.js";
+import { sendTooMany, validInput, villaIdParam } from "../services/requests.js";
+import { stopping } from "../services/stopping.js";
 
 const router = express.Router();
 router.param("villaId", villaIdParam);
@@ -65,12 +67,15 @@ const DATES_TAKEN = { error: "These dates were just booked on another channel. Y
 // Creates a PayPal order for the booking's stored total (PLAN P3-3). Only its
 // guest may pay; anything the client sends about amounts is ignored
 // (invariant 4). 409 when it is not a hold with enough time left to pay, or
-// another channel has taken one of its nights.
+// another channel has taken one of its nights. 429 past the orders one
+// account may start in a short time (#151).
 router.post("/api/bookings/:id/paypal-order", authenticate, finishBeforeExit(async (req, res) => {
   if (!providers.paymentAdapter) return res.status(503).json(PAYMENTS_OFF);
   try {
     const booking = await bookingFor(req, res, { hostToo: false });
     if (!booking) return;
+    const slot = await takeRateLimitSlot({ ...PAYPAL_ORDERS_ACCOUNT, subject: String(req.user.id) });
+    if (!slot.allowed) return sendTooMany(res, slot.retryAfterSeconds, { error: TOO_MANY_ORDERS, code: "TOO_MANY_ORDERS" });
     const result = await createOrderForBooking(providers.paymentAdapter, booking.id);
     if (result.outcome === "not_payable") {
       return res.status(409).json({ error: "This booking is not waiting for payment.", code: "NOT_PAYABLE" });
@@ -147,7 +152,10 @@ router.post("/api/bookings/:id/paypal-capture", authenticate, finishBeforeExit(a
   try {
     const booking = await bookingFor(req, res, { hostToo: false });
     if (!booking) return;
-    const result = await captureOrderForBooking(providers.paymentAdapter, booking.id, input.orderId);
+    const result = await captureOrderForBooking(providers.paymentAdapter, booking.id, input.orderId, {
+      guestId: booking.guest_id,
+      signal: stopping(),
+    });
     const [status, body] = result.outcome === "capture_unconfirmed" && result.confirmable ? CAPTURE_UNCONFIRMED_LIVE : CAPTURE_ANSWERS[result.outcome];
     const current = bookingForGuest(await getBookingForPayment(booking.id));
     const orderToCheck = result.unansweredOrderId ? { orderId: result.unansweredOrderId } : {};
