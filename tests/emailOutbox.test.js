@@ -519,6 +519,80 @@ test("each try sends the email as first drawn up, under the same key; the host's
   }
 });
 
+test("an email the provider took whose sending could not be recorded is not left failed: it is sent again under the same key and recorded (#121)", async () => {
+  server.setMailer(downMailer());
+  const booking = await paidStay(20);
+  server.setMailer(mailer);
+  const [row] = await outboxOf(booking.id);
+  // Its last try: the ones before failed.
+  await env.pool.query("UPDATE email_outbox SET attempts = $2, next_attempt_at = NOW() - INTERVAL '1 second' WHERE id = $1", [
+    row.id,
+    outbox.EMAIL_RETRY_MINUTES.length,
+  ]);
+  // The database is lost as the email is recorded as sent.
+  await env.pool.query(
+    "CREATE FUNCTION test_121_lost() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'connection lost (test)'; END $$",
+  );
+  await env.pool.query(
+    `CREATE TRIGGER test_121_lost BEFORE UPDATE ON email_outbox FOR EACH ROW
+       WHEN (NEW.status = 'sent' AND OLD.id = ${Number(row.id)}) EXECUTE FUNCTION test_121_lost()`,
+  );
+  const logged = [];
+  const consoleError = console.error;
+  console.error = (...args) => logged.push(args.join(" "));
+  let counts;
+  try {
+    counts = await deliver();
+  } finally {
+    console.error = consoleError;
+    await env.pool.query("DROP TRIGGER test_121_lost ON email_outbox");
+    await env.pool.query("DROP FUNCTION test_121_lost()");
+  }
+  // (Other tests' emails may be due too.)
+  assert.ok(counts.retrying >= 1 && counts.failed === 0, JSON.stringify(counts));
+  const key = `sentilow-email-${row.id}`;
+  assert.equal(mailer.sent.filter((mail) => mail.idempotencyKey === key).length, 1, "the provider took it");
+  let kept = (await outboxOf(booking.id)).find((item) => item.id === row.id);
+  assert.deepEqual([kept.status, kept.last_error], ["pending", "the provider is down"], "not failed: the email went");
+  const wait = (new Date(kept.next_attempt_at) - Date.now()) / 60000;
+  assert.ok(wait > outbox.EMAIL_LEASE_MINUTES - 1 && wait < outbox.EMAIL_LEASE_MINUTES + 0.1, `tried again once its lease ends, not in ${wait}`);
+  assert.ok(
+    logged.some((line) => line.includes(`email ${row.id} `) && line.includes("could not be recorded")),
+    logged.join("\n"),
+  );
+
+  // Once the lease ended: sent again under the same key (the provider sends
+  // one email for a key, for a day), and recorded this time.
+  await env.pool.query("UPDATE email_outbox SET next_attempt_at = NOW() - INTERVAL '1 second' WHERE id = $1", [row.id]);
+  await deliver();
+  assert.equal(mailer.sent.filter((mail) => mail.idempotencyKey === key).length, 2, "the same key");
+  kept = (await outboxOf(booking.id)).find((item) => item.id === row.id);
+  assert.deepEqual([kept.status, kept.last_error], ["sent", null]);
+
+  // Lost only for the first try at recording it: the second, at once, records
+  // it, and the email is not sent again.
+  const other = (await outboxOf(booking.id)).find((item) => item.status === "pending");
+  await env.pool.query("UPDATE email_outbox SET next_attempt_at = NOW() - INTERVAL '1 second' WHERE id = $1", [other.id]);
+  await env.pool.query("CREATE SEQUENCE test_121_once");
+  await env.pool.query(
+    `CREATE FUNCTION test_121_once() RETURNS trigger LANGUAGE plpgsql AS $$
+     BEGIN IF nextval('test_121_once') = 1 THEN RAISE EXCEPTION 'connection lost (test)'; END IF; RETURN NEW; END $$`,
+  );
+  await env.pool.query(
+    `CREATE TRIGGER test_121_once BEFORE UPDATE ON email_outbox FOR EACH ROW
+       WHEN (NEW.status = 'sent' AND OLD.id = ${Number(other.id)}) EXECUTE FUNCTION test_121_once()`,
+  );
+  try {
+    await deliver();
+  } finally {
+    await env.pool.query("DROP TRIGGER test_121_once ON email_outbox");
+    await env.pool.query("DROP FUNCTION test_121_once()");
+    await env.pool.query("DROP SEQUENCE test_121_once");
+  }
+  assert.equal(mailer.sent.filter((mail) => mail.idempotencyKey === `sentilow-email-${other.id}`).length, 1);
+  assert.equal((await outboxOf(booking.id)).find((item) => item.id === other.id).status, "sent");
+});
+
 test("check-in reminders: once per stay, the day before check-in, not right after the confirmation, and not if cancelled before sending", async () => {
   // Each in its own villa: active stays of one villa never share a night.
   const seed = async (inDays, bookingStatus = "confirmed") =>
