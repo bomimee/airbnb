@@ -386,3 +386,69 @@ test("a guest sees prices roughly in a currency they pick, and is charged in USD
     await expect(page.getByRole("combobox", { name: "Show approximate prices in" })).toHaveValue("USD");
   });
 });
+
+test("a payment with no clear answer is checked, not paid again (#141)", async ({ page }) => {
+  const checkIn = addDays(todayInVillaTz(), 90);
+  const checkOut = addDays(checkIn, 2);
+
+  await test.step("hold a stay and give who is coming", async () => {
+    await page.goto("/");
+    await searchFor(page, checkIn, checkOut);
+    await expect(villaCard(page).getByText("Available for your dates")).toBeVisible();
+    await villaCard(page).getByRole("button", { name: "Book Now" }).click();
+    await page.getByRole("button", { name: "Sign In to Book" }).click();
+    const signIn = page.locator("form").filter({ has: page.getByLabel("Password", { exact: true }) });
+    await signIn.getByLabel("Email", { exact: true }).fill(GUEST.email);
+    await signIn.getByLabel("Password", { exact: true }).fill(GUEST.password);
+    await signIn.getByRole("button", { name: "Sign In", exact: true }).click();
+    await expect(signIn).toBeHidden();
+    await page.getByRole("button", { name: "Proceed to Payment" }).click();
+    await expect(page).toHaveURL(/\/checkout\/\d+$/);
+    await page.getByLabel("Lead guest's full name").fill("E2E Unsure Guest");
+    await page.getByLabel("Phone / WhatsApp").fill("+62 812 3456 7890");
+    await page.getByLabel("Nationality").selectOption("ID");
+    await page.getByRole("button", { name: "Continue to payment" }).click();
+  });
+
+  // The capture call, answered here instead of by the server. The API is
+  // another origin: its CORS preflight still goes to the server.
+  const CAPTURE = "**/api/bookings/*/paypal-capture";
+  const answerCapture = (answer) =>
+    page.route(CAPTURE, async (route) => {
+      if (route.request().method() === "OPTIONS") return route.continue();
+      return answer(route);
+    });
+  const payButton = page.getByRole("button", { name: "Pay with the PayPal stand-in" });
+
+  await test.step("the capture gets no clear answer: only checking is offered", async () => {
+    // The server's answer when PayPal did not answer (the capture is not sent).
+    await answerCapture((route) =>
+      route.fulfill({
+        status: 502,
+        headers: { "access-control-allow-origin": route.request().headers().origin },
+        contentType: "application/json",
+        body: JSON.stringify({ error: "We could not get an answer from PayPal.", code: "PAYMENT_PROVIDER_ERROR" }),
+      }),
+    );
+    await payButton.click();
+    await expect(page.getByText("We could not get an answer from PayPal. Please do not pay again: check the payment instead.")).toBeVisible();
+    await expect(payButton).toBeHidden();
+  });
+
+  await test.step("while the check waits for its answer, PayPal stays hidden; then the booking is confirmed", async () => {
+    await page.unroute(CAPTURE);
+    let release;
+    const released = new Promise((resolve) => {
+      release = resolve;
+    });
+    await answerCapture(async (route) => {
+      await released;
+      await route.continue();
+    });
+    await page.getByRole("button", { name: "Check the payment" }).click();
+    await expect(page.getByText("Confirming your payment… please keep this page open.")).toBeVisible();
+    await expect(payButton).toBeHidden();
+    release();
+    await expect(page.getByRole("heading", { name: "Booking confirmed" })).toBeVisible();
+  });
+});

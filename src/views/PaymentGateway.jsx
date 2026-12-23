@@ -121,7 +121,7 @@ export default function PaymentGateway() {
   const givenBreakdown = location.state?.priceBreakdown ?? null;
 
   // loading → missing | closed | confirmed | off | ready → paying → confirmed | processing | uncertain | failed
-  // (unavailable: the dates could not be held again)
+  // (unavailable: the dates could not be held again; uncertain → checking → as paying)
   const [phase, setPhase] = useState("loading");
   const [paypalConfig, setPaypalConfig] = useState(null);
   const [booking, setBooking] = useState(null);
@@ -303,7 +303,7 @@ export default function PaymentGateway() {
   // go of it once the booking is paid or the payment was declined.
   useEffect(() => {
     if (!shownBookingId) return;
-    if (["processing", "uncertain", "paying"].includes(phase) && lastOrderRef.current) {
+    if (["processing", "uncertain", "paying", "checking"].includes(phase) && lastOrderRef.current) {
       sessionStorage.setItem(unsettledKey(shownBookingId), JSON.stringify({ orderId: lastOrderRef.current }));
     } else if (["confirmed", "ready", "closed"].includes(phase)) {
       sessionStorage.removeItem(unsettledKey(shownBookingId));
@@ -548,8 +548,10 @@ export default function PaymentGateway() {
     return () => clearInterval(timer);
   }, [phase, bookingId, apiRequest, capture, settle, refreshMyBookings]);
 
+  // Asks about the payment again. Its own phase: the PayPal buttons stay
+  // hidden while the answer is awaited (#141).
   const checkAgain = async () => {
-    setPhase("paying");
+    setPhase("checking");
     settle(await capture(lastOrderRef.current), null);
   };
 
@@ -627,15 +629,23 @@ export default function PaymentGateway() {
 
   const holdSecondsLeft = booking?.hold_seconds_left != null ? booking.hold_seconds_left - (now - holdSeenAt) / 1000 : null;
   const holdEnded = phase === "ready" && holdSecondsLeft !== null && holdSecondsLeft <= 0;
-  const showButtons = paypalConfig && hasHold && detailsGiven && !["unavailable", "failed"].includes(phase) && !holdEnded;
+  // Not while a payment's outcome is open: the guest checks it instead of
+  // paying again (#141). Dimmed and out of reach (inert) while one is being
+  // taken.
+  const showButtons =
+    paypalConfig &&
+    hasHold &&
+    detailsGiven &&
+    !["unavailable", "failed", "processing", "uncertain", "checking"].includes(phase) &&
+    !holdEnded;
   // Who is coming: asked for while the hold can be paid, shown while it is.
-  const showDetails = paypalConfig && hasHold && ["ready", "paying", "processing", "uncertain"].includes(phase) && !holdEnded;
+  const showDetails = paypalConfig && hasHold && ["ready", "paying", "checking", "processing", "uncertain"].includes(phase) && !holdEnded;
   const detailsFormOpen = phase === "ready" && (!detailsGiven || editingDetails);
 
   // While a payment is being taken or its outcome is unknown, the guest stays
   // here: picking dates again would replace this hold, and money already taken
   // for it would then only be refunded (PLAN #50).
-  const paymentUnderway = ["paying", "processing", "uncertain"].includes(phase);
+  const paymentUnderway = ["paying", "checking", "processing", "uncertain"].includes(phase);
   // A long-stay discount (PLAN P2-3), from the hold's quote.
   const discount = quote?.discount ?? null;
 
@@ -701,7 +711,9 @@ export default function PaymentGateway() {
 
           {error && <p style={{ ...errorStyle, marginBottom: "16px" }}>{error}</p>}
 
-          {phase === "paying" && <p style={{ ...noteStyle, marginBottom: "16px" }}>Confirming your payment… please keep this page open.</p>}
+          {["paying", "checking"].includes(phase) && (
+            <p style={{ ...noteStyle, marginBottom: "16px" }}>Confirming your payment… please keep this page open.</p>
+          )}
 
           {phase === "processing" && <p style={{ ...noteStyle, marginBottom: "16px" }}>{message}</p>}
 
@@ -767,6 +779,7 @@ export default function PaymentGateway() {
             <div
               ref={containerRef}
               aria-busy={phase === "paying"}
+              inert={phase !== "ready"}
               style={{
                 display: showButtons ? "block" : "none",
                 opacity: phase === "ready" ? 1 : 0.4,
