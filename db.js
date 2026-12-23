@@ -23,6 +23,7 @@ import { PAYPAL_ACTOR, STATUS_REASONS, SYSTEM_ACTOR } from "./lib/bookingStatus.
 import { newBookingNumber } from "./lib/bookingNumber.js";
 import { CAPTURE_ANSWER_WAIT_MINUTES, UNANSWERED_CAPTURE_RECHECK_HOURS } from "./lib/payments/timing.js";
 import { isClosedAccountEmail } from "./lib/accountClose.js";
+import { EMAIL_ADDRESS_PATTERN } from "./lib/redact.js";
 
 dotenv.config();
 
@@ -532,7 +533,11 @@ export const closeGuestAccountRow = ({ userId, email, today, closedName, closedE
       "UPDATE email_outbox SET status = 'skipped', last_error = 'account closed' WHERE lower(recipient) = lower($1) AND status = 'pending'",
       [user.email],
     );
-    await client.query("UPDATE email_outbox SET recipient = $2 WHERE lower(recipient) = lower($1)", [user.email, closedEmail]);
+    // An error kept from before #169 may name the old address too.
+    await client.query(
+      "UPDATE email_outbox SET recipient = $2, last_error = regexp_replace(last_error, $3, '[address]', 'g') WHERE lower(recipient) = lower($1)",
+      [user.email, closedEmail, EMAIL_ADDRESS_PATTERN],
+    );
     // Reviews keep a copy of the name, shown on the villa's page.
     const reviews = await client.query("UPDATE villa_reviews SET guest_name = $2, updated_at = NOW() WHERE guest_id = $1", [userId, closedName]);
     return { outcome: "closed", bookings: counts.bookings, linksDeleted, emailsSkipped: skipped.rowCount, reviewsRenamed: reviews.rowCount };

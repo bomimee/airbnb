@@ -403,6 +403,45 @@ test("a send that fails is tried again later, then failed for the host, who can 
   assert.ok(!(await env.api("/api/email-outbox/attention", { token: host.token })).json.emails.some((email) => email.id === confirmation.id));
 });
 
+test("a refusal that names an address is kept for the host, and logged, without the address (#169)", async () => {
+  const { hideEmailAddresses } = await import("../lib/redact.js");
+  assert.equal(hideEmailAddresses("to guest@example.com failed"), "to [address] failed");
+  assert.equal(hideEmailAddresses('{"to":["Jane.O+stay@mail.example.co.uk"]}'), '{"to":["[address]"]}');
+  assert.equal(hideEmailAddresses("Sentilow <bookings@sentilow.test>, a@b.co"), "Sentilow <[address]>, [address]");
+  assert.equal(hideEmailAddresses("Resend refused the email (HTTP 503): try later"), "Resend refused the email (HTTP 503): try later");
+  assert.equal(hideEmailAddresses(""), "");
+  // What Resend answers is kept (up to 300 characters, lib/mailer/resend.js),
+  // and it may name who the email was for.
+  const refusing = {
+    provider: "refusing",
+    send: async (mail) => {
+      throw new Error(`Resend refused the email (HTTP 422): {"message":"${mail.to} is on the suppression list (from Sentilow <bookings@sentilow.test>)"}`);
+    },
+  };
+  server.setMailer(refusing);
+  const logged = [];
+  const consoleError = console.error;
+  console.error = (...args) => logged.push(args.join(" "));
+  let booking;
+  try {
+    booking = await paidStay(20);
+  } finally {
+    console.error = consoleError;
+    server.setMailer(mailer);
+  }
+  const queued = await outboxOf(booking.id);
+  assert.equal(queued.length, 4);
+  for (const row of queued) {
+    assert.deepEqual(
+      [row.status, row.attempts, row.last_error],
+      ["pending", 1, 'Resend refused the email (HTTP 422): {"message":"[address] is on the suppression list (from Sentilow <[address]>)"}'],
+    );
+  }
+  const lines = logged.filter((line) => line.includes("was not sent") && queued.some((row) => line.includes(`email ${row.id} `)));
+  assert.equal(lines.length, 4, logged.join("\n"));
+  for (const line of lines) assert.ok(!line.includes("@") && line.includes("[address] is on the suppression list"), line);
+});
+
 test("two deliveries at once send each email once", async () => {
   server.setMailer(downMailer());
   const first = await paidStay(20);

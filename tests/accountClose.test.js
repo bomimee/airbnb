@@ -145,6 +145,24 @@ test("an email that would go to a closed account is never sent", async () => {
   assert.deepEqual(late, { status: "skipped", last_error: "account closed" });
 });
 
+test("an email row's kept error does not keep the closed account's address (#169)", async () => {
+  const guest = await env.createUser();
+  const other = await env.createUser();
+  const booking = await env.seedBooking({ villaId, guestId: guest.id, checkIn: daysFromNow(-60), checkOut: daysFromNow(-58), bookingStatus: "completed" });
+  // Kept from a refusal before addresses were taken out of it (#169).
+  const refusal = (address) => `Resend refused the email (HTTP 422): {"message":"${address} is on the suppression list"}`;
+  await env.pool.query(
+    `INSERT INTO email_outbox (kind, booking_id, recipient, status, attempts, last_error, dedupe_key)
+     VALUES ('booking_confirmed', $1, $2, 'failed', 4, $3, $4), ('booking_confirmed', $1, $5, 'failed', 4, $6, $7)`,
+    [booking, guest.email.toUpperCase(), refusal(guest.email), `test-169-guest:${booking}`, other.email, refusal(other.email), `test-169-other:${booking}`],
+  );
+  const { closedEmail } = await close.closeGuestAccount({ email: guest.email, userId: guest.id });
+  const kept = await row("SELECT recipient, status, last_error FROM email_outbox WHERE dedupe_key = $1", [`test-169-guest:${booking}`]);
+  assert.deepEqual(kept, { recipient: closedEmail, status: "failed", last_error: refusal("[address]") });
+  const untouched = await row("SELECT recipient, last_error FROM email_outbox WHERE dedupe_key = $1", [`test-169-other:${booking}`]);
+  assert.deepEqual(untouched, { recipient: other.email, last_error: refusal(other.email) }, "another account's rows are not changed");
+});
+
 test("an account is not closed while it has a stay to come, money on its way, or is not a guest's", async () => {
   const problemOf = async (email) => (await close.accountCloseReport({ email })).problem?.code ?? null;
   const refused = (email, userId, code) => assert.rejects(close.closeGuestAccount({ email, userId }), { code });
