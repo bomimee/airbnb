@@ -930,6 +930,27 @@ test("\"not charged\" after a hold ended rests on PayPal's answer under the lock
   assert.equal(callsOf("getOrderCapture").length - before, 2);
 });
 
+test("asking for the stay again near the hold's end replaces a hold whose capture call just got no answer (#148)", async () => {
+  const booking = await hold();
+  const orderId = (await order(booking)).json.orderId;
+  paypal.nextCapture({ error: { kind: "unknown" } });
+  assert.equal((await capture(booking, orderId)).status, 502);
+  // Less time left than a new order needs. The guest gets a fresh hold they
+  // can pay for; keeping the old one would leave them waiting on a call that
+  // may never be answered. Money the old call took is refunded in full
+  // (PLAN #148(3)).
+  await env.pool.query("UPDATE bookings SET hold_expires_at = NOW() + INTERVAL '1 minute' WHERE id = $1", [booking.id]);
+  const again = await env.api("/api/bookings", {
+    token: guest.token,
+    body: { villaId, checkInDate: booking.check_in_date, checkOutDate: booking.check_out_date, guests: 2 },
+  });
+  assert.equal(again.status, 201, again.text);
+  assert.notEqual(again.json.booking.id, booking.id, "a fresh hold");
+  assert.equal(again.json.booking.booking_status, "pending");
+  assert.equal((await bookingRow(booking.id)).booking_status, "cancelled");
+  assert.equal((await order(again.json.booking)).status, 201);
+});
+
 test("checks sent all at once about a capture PayPal is processing share one PayPal lookup (#150)", async () => {
   const booking = await hold();
   const orderId = (await order(booking)).json.orderId;

@@ -4,8 +4,10 @@ import { useAuth } from "../context/contexts";
 
 // What needs the host about payments (PLAN P3-2, #46): refunds the site could
 // not finish (failed, or still waiting for PayPal's answer), with a button to
-// send them again, and PayPal events kept for a person (a refund made in
-// PayPal's dashboard, a dispute, a capture that could not be read). Host only
+// send them again, PayPal events kept for a person (a refund made in
+// PayPal's dashboard, a dispute, a capture that could not be read), and
+// payments PayPal never answered about in a day after a capture call that got
+// no answer (#148): the money may have been taken. Host only
 // (HostDashboard). `reloadKey` changes after a cancel, to show its refund. A
 // failed refund shows what a retry would send: less what was refunded in
 // PayPal since, and gone once that covers it.
@@ -37,7 +39,7 @@ const formatTime = (value) => (value ? new Date(value).toLocaleString() : "");
 
 export default function PaymentAttention({ reloadKey = 0 }) {
   const { apiRequest } = useAuth();
-  const [found, setFound] = useState({ refunds: [], events: [] });
+  const [found, setFound] = useState({ refunds: [], events: [], unansweredCaptures: [] });
   const [reloads, setReloads] = useState(0);
   const [busy, setBusy] = useState(null); // the refund id being sent again
   const [message, setMessage] = useState(null); // { kind: "ok" | "error", text }
@@ -45,7 +47,8 @@ export default function PaymentAttention({ reloadKey = 0 }) {
   useEffect(() => {
     let current = true;
     apiRequest("/api/payments/attention").then((res) => {
-      if (current && res.ok) setFound({ refunds: res.data.refunds || [], events: res.data.events || [] });
+      if (current && res.ok)
+        setFound({ refunds: res.data.refunds || [], events: res.data.events || [], unansweredCaptures: res.data.unansweredCaptures || [] });
     });
     return () => {
       current = false;
@@ -77,8 +80,8 @@ export default function PaymentAttention({ reloadKey = 0 }) {
     setReloads((n) => n + 1);
   };
 
-  const { refunds, events } = found;
-  if (refunds.length === 0 && events.length === 0 && !message) return null;
+  const { refunds, events, unansweredCaptures } = found;
+  if (refunds.length === 0 && events.length === 0 && unansweredCaptures.length === 0 && !message) return null;
   return (
     <div style={{ marginBottom: "24px" }}>
       {message && (
@@ -123,6 +126,25 @@ export default function PaymentAttention({ reloadKey = 0 }) {
               </li>
             ))}
           </ul>
+        </div>
+      )}
+      {unansweredCaptures.length > 0 && (
+        <div style={warningBox} role="alert">
+          <strong style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "6px" }}>
+            <AlertTriangle size={16} /> PayPal의 답을 받지 못한 결제
+          </strong>
+          <ul style={{ margin: 0, paddingLeft: "20px" }}>
+            {unansweredCaptures.map((payment) => (
+              <li key={payment.paymentId}>
+                예약 {payment.bookingNumber} · PayPal 주문 {payment.orderId} · {money(payment.amount, payment.currency)}
+                <span style={{ color: "var(--gray-500)" }}> · {formatTime(payment.unansweredAt)}</span>
+              </li>
+            ))}
+          </ul>
+          <div style={{ marginTop: "6px" }}>
+            결제 요청에 PayPal이 답하지 않았고, 하루 동안 다시 물어도 답을 받지 못했습니다. 이 사이트는 더 묻지 않습니다. PayPal에서
+            이 주문에 돈이 잡혔는지 확인해 주세요. 잡혔다면 PayPal에서 환불하거나 게스트에게 연락해 주세요.
+          </div>
         </div>
       )}
       {events.length > 0 && (

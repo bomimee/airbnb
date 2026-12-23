@@ -21,6 +21,7 @@ import {
 } from "./lib/validation.js";
 import { PAYPAL_ACTOR, STATUS_REASONS, SYSTEM_ACTOR } from "./lib/bookingStatus.js";
 import { newBookingNumber } from "./lib/bookingNumber.js";
+import { UNANSWERED_CAPTURE_RECHECK_HOURS } from "./lib/payments/timing.js";
 
 dotenv.config();
 
@@ -2340,7 +2341,7 @@ export const ATTENTION_EVENT_OUTCOMES = [
   "capture_status_unexpected",
   "capture_amount_unreadable",
 ];
-export const getPaymentAttention = async () => {
+export const getPaymentAttention = async ({ unansweredCaptureHours = UNANSWERED_CAPTURE_RECHECK_HOURS } = {}) => {
   const refunds = await pool.query(
     `SELECT * FROM (
        SELECT r.id, r.booking_id, b.booking_number, b.villa_id, r.kind, r.provider, r.amount_minor, r.currency,
@@ -2365,7 +2366,17 @@ export const getPaymentAttention = async () => {
       LIMIT 100`,
     [ATTENTION_EVENT_OUTCOMES],
   );
-  return { refunds: refunds.rows, events: events.rows };
+  // Capture calls PayPal never answered about (#148), in the last 90 days.
+  const captures = await pool.query(
+    `SELECT p.id, p.booking_id, b.booking_number, b.villa_id, p.provider_reference AS order_id, p.amount_minor, p.currency,
+            (p.metadata->>'capture_unanswered_at')::timestamptz AS unanswered_at
+       FROM payments p JOIN bookings b ON b.id = p.booking_id
+      WHERE ${NEVER_ANSWERED_CAPTURE}
+        AND (p.metadata->>'capture_unanswered_at')::timestamptz > NOW() - INTERVAL '90 days'
+      ORDER BY unanswered_at DESC, p.id DESC`,
+    [unansweredCaptureHours],
+  );
+  return { refunds: refunds.rows, events: events.rows, captures: captures.rows };
 };
 
 // Stores a webhook event once. Returns the new row's id, or null when this
@@ -2576,7 +2587,7 @@ export const pendingCapturesOlderThan = async (minutes) => {
 // after that call: the recheck job asks PayPal about them (#144).
 export const unansweredCapturesOlderThan = async (minutes, withinHours) => {
   const result = await pool.query(
-    `SELECT id, booking_id, provider_reference AS order_id FROM payments
+    `SELECT id, booking_id, provider_reference AS order_id, metadata->>'capture_unanswered_at' AS unanswered_at FROM payments
       WHERE provider = 'paypal' AND provider_capture_id IS NULL AND status = 'pending'
         AND (metadata->>'capture_unanswered_at')::timestamptz > NOW() - make_interval(hours => $2)
         AND updated_at <= NOW() - make_interval(mins => $1)
@@ -2585,6 +2596,47 @@ export const unansweredCapturesOlderThan = async (minutes, withinHours) => {
   );
   return result.rows;
 };
+// A capture call PayPal never answered about, not even once when asked again
+// for `hours` after it (#148): no capture recorded, and no answer since the
+// call (capture_unanswered_checked_at, noteUnansweredCaptureChecked). $1 is
+// `hours`.
+const NEVER_ANSWERED_CAPTURE = `p.provider = 'paypal' AND p.provider_capture_id IS NULL AND p.status = 'pending'
+  AND (p.metadata->>'capture_unanswered_at')::timestamptz <= NOW() - make_interval(hours => $1)
+  AND COALESCE((p.metadata->>'capture_unanswered_checked_at')::timestamptz < (p.metadata->>'capture_unanswered_at')::timestamptz, TRUE)`;
+
+// PayPal answered about a capture call that got none: no capture (#148).
+// Kept only if that call (`unansweredAt`, as unansweredCapturesOlderThan read
+// it) is still the latest: an answer about an older call says nothing about a
+// newer one made while PayPal was being asked. updated_at is left as it was:
+// it paces the rechecks.
+export const noteUnansweredCaptureChecked = async (paymentId, unansweredAt) => {
+  await pool.query(
+    `UPDATE payments SET metadata = metadata || jsonb_build_object('capture_unanswered_checked_at', clock_timestamp())
+      WHERE id = $1 AND status = 'pending' AND provider_capture_id IS NULL
+        AND metadata->>'capture_unanswered_at' = $2`,
+    [paymentId, unansweredAt],
+  );
+};
+
+// Payments whose capture call PayPal never answered about in `hours`, not yet
+// reported (noteUnansweredCaptureReported), with their booking number.
+export const unansweredCapturesNeverAnswered = async (hours) => {
+  const result = await pool.query(
+    `SELECT p.id, p.booking_id, b.booking_number, p.provider_reference AS order_id
+       FROM payments p JOIN bookings b ON b.id = p.booking_id
+      WHERE ${NEVER_ANSWERED_CAPTURE} AND NOT p.metadata ? 'capture_unanswered_reported_at'
+      ORDER BY p.id`,
+    [hours],
+  );
+  return result.rows;
+};
+export const noteUnansweredCaptureReported = async (paymentId) => {
+  await pool.query(
+    "UPDATE payments SET metadata = metadata || jsonb_build_object('capture_unanswered_reported_at', clock_timestamp()) WHERE id = $1",
+    [paymentId],
+  );
+};
+
 export const pendingRefundIdsOlderThan = async (minutes) => {
   const result = await pool.query(
     `SELECT id FROM refunds

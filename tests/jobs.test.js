@@ -359,6 +359,110 @@ test("PayPal recheck: a capture call PayPal did not take is asked about for a da
   assert.equal(callsOf("getOrderCapture").length, 2);
 });
 
+test("PayPal recheck: a capture call PayPal never answered about in a day is said once and listed for the host (#148)", async () => {
+  const { id, payment } = await unansweredCapture(false);
+  const { booking_number: bookingNumber } = await bookingRow(id);
+  const errors = console.error;
+  const said = [];
+  const listen = () => {
+    said.length = 0;
+    console.error = (...args) => said.push(args.join(" "));
+  };
+  const reportsOf = (paymentId) => said.filter((line) => line.includes(`payment ${paymentId} `) && line.includes("never answered"));
+
+  // Within the day, PayPal cannot be asked: nothing is said yet.
+  await age("payments", payment.id, 11);
+  paypal.nextGetOrderCapture({ error: { kind: "unknown" } });
+  listen();
+  try {
+    assert.deepEqual(await jobs.runPayPalRecheck({ adapter: paypal }), { captures: 0, refunds: 0 });
+  } finally {
+    console.error = errors;
+  }
+  assert.equal(callsOf("getOrderCapture").length, 1);
+  assert.equal(reportsOf(payment.id).length, 0, said.join("\n"));
+
+  // A day has gone by without PayPal answering once (it could not be asked).
+  await env.pool.query(
+    `UPDATE payments SET metadata = metadata || jsonb_build_object('capture_unanswered_at', NOW() - make_interval(hours => $2))
+      WHERE id = $1`,
+    [payment.id, jobs.UNANSWERED_CAPTURE_RECHECK_HOURS],
+  );
+  await age("payments", payment.id, 11);
+  listen();
+  try {
+    assert.deepEqual(await jobs.runPayPalRecheck({ adapter: paypal }), { captures: 0, refunds: 0 });
+    assert.deepEqual(await jobs.runPayPalRecheck({ adapter: paypal }), { captures: 0, refunds: 0 });
+  } finally {
+    console.error = errors;
+  }
+  const reports = reportsOf(payment.id);
+  assert.equal(reports.length, 1, said.join("\n"));
+  assert.ok(reports[0].includes(bookingNumber) && reports[0].includes(payment.provider_reference), reports[0]);
+  const listed = async () => (await env.api("/api/payments/attention", { token: host.token })).json.unansweredCaptures;
+  assert.deepEqual(
+    (await listed()).filter((item) => item.paymentId === payment.id).map((item) => [item.bookingNumber, item.orderId, item.amount, item.currency]),
+    [[bookingNumber, payment.provider_reference, 274, "USD"]],
+  );
+  assert.equal((await env.api("/api/payments/attention", { token: guest.token })).status, 403);
+
+  // One PayPal answered about during the day (no capture) is neither.
+  const someone = await env.createUser();
+  const otherId = await hold(someone, 40);
+  const otherOrder = await order(someone, otherId);
+  paypal.nextCapture({ error: { kind: "unknown" } });
+  assert.equal((await capture(someone, otherId, otherOrder)).status, 502);
+  const other = await paymentOf(otherId);
+  await age("payments", other.id, 11);
+  assert.deepEqual(await jobs.runPayPalRecheck({ adapter: paypal }), { captures: 1, refunds: 0 });
+  await env.pool.query(
+    `UPDATE payments SET metadata = metadata || jsonb_build_object('capture_unanswered_at', NOW() - make_interval(hours => $2))
+      WHERE id = $1`,
+    [other.id, jobs.UNANSWERED_CAPTURE_RECHECK_HOURS],
+  );
+  await age("payments", other.id, 11);
+  listen();
+  try {
+    assert.deepEqual(await jobs.runPayPalRecheck({ adapter: paypal }), { captures: 0, refunds: 0 });
+  } finally {
+    console.error = errors;
+  }
+  assert.equal(reportsOf(other.id).length, 0, said.join("\n"));
+  assert.equal((await listed()).filter((item) => item.paymentId === other.id).length, 0);
+
+  // PayPal's answer is about the call the job asked after: a newer capture
+  // call that got no answer while PayPal was being asked is not answered by it.
+  const third = await env.createUser();
+  const thirdId = await hold(third, 60);
+  const thirdOrder = await order(third, thirdId);
+  paypal.nextCapture({ error: { kind: "unknown" } });
+  assert.equal((await capture(third, thirdId, thirdOrder)).status, 502);
+  const late = await paymentOf(thirdId);
+  await age("payments", late.id, 11);
+  paypal.nextGetOrderCapture({
+    onStart: () =>
+      env.pool.query(
+        `UPDATE payments SET metadata = metadata || jsonb_build_object('capture_unanswered_at', clock_timestamp())
+          WHERE id = $1`,
+        [late.id],
+      ),
+  });
+  assert.deepEqual(await jobs.runPayPalRecheck({ adapter: paypal }), { captures: 1, refunds: 0 });
+  assert.equal((await paymentOf(thirdId)).metadata.capture_unanswered_checked_at, undefined, "not the answer to the newer call");
+  await env.pool.query(
+    `UPDATE payments SET metadata = metadata || jsonb_build_object('capture_unanswered_at', NOW() - make_interval(hours => $2))
+      WHERE id = $1`,
+    [late.id, jobs.UNANSWERED_CAPTURE_RECHECK_HOURS],
+  );
+  listen();
+  try {
+    assert.deepEqual(await jobs.runPayPalRecheck({ adapter: paypal }), { captures: 0, refunds: 0 });
+  } finally {
+    console.error = errors;
+  }
+  assert.equal(reportsOf(late.id).length, 1, said.join("\n"));
+});
+
 test("PayPal recheck: when PayPal cannot be asked, the refund stays pending and the job goes on to the next", async () => {
   const first = await paidStay(20);
   paypal.nextRefund({ status: "PENDING" });

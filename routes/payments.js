@@ -159,11 +159,12 @@ router.post("/api/bookings/:id/paypal-capture", authenticate, finishBeforeExit(a
 }));
 
 // What needs the host (PLAN P3-2, #46): refunds still pending or failed, with
-// whether the retry below can send them, and payment events filed for a
-// person in the last 90 days. Booking numbers only, no guest details.
+// whether the retry below can send them, payment events filed for a person in
+// the last 90 days, and capture calls PayPal never answered about in a day
+// (#148). Booking numbers only, no guest details.
 router.get("/api/payments/attention", authenticate, requireRole("host", "admin"), async (req, res) => {
   try {
-    const { refunds, events } = await getPaymentAttention();
+    const { refunds, events, captures } = await getPaymentAttention();
     res.json({
       refunds: refunds.map((refund) => ({
         id: refund.id,
@@ -198,6 +199,16 @@ router.get("/api/payments/attention", authenticate, requireRole("host", "admin")
         bookingId: event.booking_id,
         bookingNumber: event.booking_number,
         receivedAt: event.received_at,
+      })),
+      unansweredCaptures: captures.map((payment) => ({
+        paymentId: payment.id,
+        bookingId: payment.booking_id,
+        bookingNumber: payment.booking_number,
+        villaId: payment.villa_id,
+        orderId: payment.order_id,
+        amount: amountOf(Number(payment.amount_minor), payment.currency),
+        currency: payment.currency,
+        unansweredAt: payment.unanswered_at,
       })),
     });
   } catch (error) {

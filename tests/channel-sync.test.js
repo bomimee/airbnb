@@ -515,6 +515,36 @@ test("a live hold on nights another channel took gets no PayPal order (#147)", a
   }
 });
 
+test("the sync lets go of a hold even right after its capture call got no answer: no double booking (#148)", async () => {
+  const paypal = createFakePayPal();
+  server.setPaymentAdapter(paypal);
+  try {
+    const villaId = await env.seedVilla();
+    const url = feedUrl();
+    feeds.set(url, ics());
+    const calendarId = (await addCalendar(villaId, url)).json.calendar.id;
+    const payer = await env.createUser();
+    const held = (await book(payer.token, villaId, daysFromNow(260), daysFromNow(262))).json.booking;
+    const order = await env.api(`/api/bookings/${held.id}/paypal-order`, { token: payer.token, body: {} });
+    assert.equal(order.status, 201, order.text);
+    paypal.nextCapture({ error: { kind: "unknown" } });
+    const lost = await env.api(`/api/bookings/${held.id}/paypal-capture`, { token: payer.token, body: { orderId: order.json.orderId } });
+    assert.equal(lost.status, 502, lost.text);
+
+    // Another channel takes a night while PayPal may still be taking the
+    // money. Keeping the hold would let that money confirm a stay the other
+    // channel has sold too, so the hold goes now: money PayPal took is then
+    // refunded in full (decided for zero double bookings; owner to confirm,
+    // PLAN #148(3)).
+    feeds.set(url, ics(vevent("sold-148", daysFromNow(261), daysFromNow(263))));
+    assert.equal((await syncNow(villaId, calendarId)).json.result.holdsCancelled, 1);
+    const row = (await env.pool.query("SELECT booking_status FROM bookings WHERE id = $1", [held.id])).rows[0];
+    assert.equal(row.booking_status, "cancelled");
+  } finally {
+    server.setPaymentAdapter(null);
+  }
+});
+
 test("money PayPal already took for a live hold is never refused for an imported night: confirmed, and shown as a clash", async () => {
   const paypal = createFakePayPal();
   server.setPaymentAdapter(paypal);
