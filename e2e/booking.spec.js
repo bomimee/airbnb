@@ -702,3 +702,52 @@ test("a check that never gets its answer is given up, and checking is offered (#
     await expect(page.getByRole("heading", { name: "Booking confirmed" })).toBeVisible();
   });
 });
+
+// A booking page loaded for one account is not shown to the next one signed
+// in on this tab while their page loads (#137). Another tab signs in as the
+// host; the host's page of the booking is held back here, to look meanwhile.
+test("a booking page is not shown to the next account signed in while theirs loads (#137)", async ({ page }) => {
+  const checkIn = addDays(todayInVillaTz(), 150);
+  const checkOut = addDays(checkIn, 2);
+  const API = "http://localhost:4100";
+  const continueToPayment = page.getByRole("link", { name: "Continue to payment" });
+
+  let bookingNumber = null;
+  await test.step("the guest holds a stay and opens its page", async () => {
+    await holdWithDetails(page, checkIn, checkOut, "E2E Private Guest");
+    const bookingId = new URL(page.url()).pathname.split("/").pop();
+    const guestToken = await page.evaluate(() => localStorage.getItem("sentilow_auth_token"));
+    const held = await page.request.get(`${API}/api/bookings/${bookingId}`, { headers: { authorization: `Bearer ${guestToken}` } });
+    bookingNumber = (await held.json()).booking.booking_number;
+    await page.goto(`/bookings/${bookingNumber}`);
+    await expect(continueToPayment).toBeVisible();
+  });
+
+  let release;
+  const released = new Promise((resolve) => {
+    release = resolve;
+  });
+  await test.step("another tab signs in as the host: the guest's page is gone while the host's loads", async () => {
+    await page.route("**/api/bookings/by-number/**", async (route) => {
+      if (route.request().method() !== "OPTIONS") await released;
+      return route.continue();
+    });
+    const signedIn = await page.request.post(`${API}/api/auth/login`, { data: HOST });
+    const hostToken = (await signedIn.json()).token;
+    expect(hostToken).toBeTruthy();
+    const other = await page.context().newPage();
+    // A file of the site, not the app: the token is stored for this origin.
+    await other.goto("/favicon.svg");
+    await other.evaluate((token) => localStorage.setItem("sentilow_auth_token", token), hostToken);
+    await expect(page.getByText("Loading your booking…")).toBeVisible();
+    await expect(continueToPayment).toBeHidden();
+    await other.close();
+  });
+
+  await test.step("the host's page of it then shows, without the guest's payment", async () => {
+    release();
+    await expect(page.getByText("E2E Private Guest")).toBeVisible();
+    await expect(continueToPayment).toBeHidden();
+    await page.unroute("**/api/bookings/by-number/**");
+  });
+});
