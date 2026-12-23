@@ -266,6 +266,110 @@ test("PayPal recheck: a capture call PayPal took without answering confirms the 
   assert.deepEqual(await jobs.runPayPalRecheck({ adapter: paypal }), { captures: 0, refunds: 0 });
 });
 
+test("PayPal recheck: a payment PayPal refused once and captured again without an answer is asked about too (#159)", async () => {
+  const refuse = { error: { issue: "UNPROCESSABLE_ENTITY", status: 422, kind: "rejected" } };
+  const id = await hold(guest, 20);
+  const orderId = await order(guest, id);
+  paypal.nextCapture(refuse);
+  assert.equal((await capture(guest, id, orderId)).status, 422);
+  assert.equal((await paymentOf(id)).status, "failed");
+  // The guest tries again; PayPal takes the money, and its answer is lost.
+  paypal.nextCapture({ error: { kind: "unknown" }, afterEffect: true });
+  assert.equal((await capture(guest, id, orderId)).status, 502);
+  const payment = await paymentOf(id);
+  assert.equal(payment.status, "pending", "waiting on PayPal again");
+  assert.ok(payment.metadata.capture_unanswered_at);
+  // The booking's page says it is being checked.
+  const page = await env.api(`/api/bookings/by-number/${(await bookingRow(id)).booking_number}`, { token: guest.token });
+  assert.equal(page.json.booking.paymentBeingChecked, true, page.text);
+
+  await age("payments", payment.id, 11);
+  await jobs.runPayPalRecheck({ adapter: paypal });
+  const booking = await bookingRow(id);
+  assert.deepEqual([booking.booking_status, booking.payment_status], ["confirmed", "paid"]);
+  assert.equal((await paymentOf(id)).status, "succeeded");
+  assert.equal((await refundsOf(id)).length, 0);
+  assert.equal(callsOf("captureOrder").length, 2, "never captured by the job");
+
+  // Refused, then declined on the next try: failed again, for the decline.
+  const again = await hold(guest, 25);
+  const againOrder = await order(guest, again);
+  paypal.nextCapture(refuse);
+  assert.equal((await capture(guest, again, againOrder)).status, 422);
+  paypal.nextCapture({ error: { issue: "PAYMENT_DENIED", status: 422, kind: "declined" } });
+  assert.equal((await capture(guest, again, againOrder)).json.code, "PAYMENT_DECLINED");
+  const declined = await paymentOf(again);
+  assert.equal(declined.status, "failed");
+  assert.equal(declined.metadata.failure, "PAYMENT_DENIED");
+});
+
+test("a payment PayPal refused once is followed up whenever PayPal takes its money after all (#159)", async () => {
+  const refuse = () => paypal.nextCapture({ error: { issue: "UNPROCESSABLE_ENTITY", status: 422, kind: "rejected" } });
+  const refusedOnce = async (inDays) => {
+    const id = await hold(guest, inDays);
+    const orderId = await order(guest, id);
+    refuse();
+    assert.equal((await capture(guest, id, orderId)).status, 422);
+    assert.equal((await paymentOf(id)).status, "failed");
+    return { id, orderId };
+  };
+  const settledByRecheck = async (id) => {
+    await age("payments", (await paymentOf(id)).id, 11);
+    await jobs.runPayPalRecheck({ adapter: paypal });
+    const booking = await bookingRow(id);
+    assert.deepEqual([booking.booking_status, booking.payment_status], ["confirmed", "paid"]);
+    assert.equal((await paymentOf(id)).status, "succeeded");
+    assert.equal((await refundsOf(id)).length, 0);
+  };
+
+  // PayPal took it anyway, and its webhook says the capture is pending.
+  const late = await refusedOnce(20);
+  paypal.captureBehindTheScenes(late.orderId);
+  paypal.orders.get(late.orderId).capture.status = "PENDING";
+  const pendingEvent = JSON.parse(paypal.captureEvent(late.orderId, { type: "PAYMENT.CAPTURE.PENDING" }));
+  assert.equal((await webhook(pendingEvent)).status, 200);
+  const recorded = await paymentOf(late.id);
+  assert.deepEqual([recorded.status, recorded.metadata.capture_status], ["pending", "PENDING"]);
+  assert.ok(recorded.provider_capture_id);
+  paypal.orders.get(late.orderId).capture.status = "COMPLETED";
+  await settledByRecheck(late.id);
+
+  // Captured again, PayPal says it was captured already and then cannot be
+  // asked what: a call with no answer.
+  const claimed = await refusedOnce(24);
+  paypal.nextCapture({ error: { status: 422, issue: "ORDER_ALREADY_CAPTURED", kind: "rejected" } });
+  paypal.nextGetOrderCapture({ error: { kind: "unknown" } });
+  assert.equal((await capture(guest, claimed.id, claimed.orderId)).status, 502);
+  const unanswered = await paymentOf(claimed.id);
+  assert.equal(unanswered.status, "pending");
+  assert.ok(unanswered.metadata.capture_unanswered_at);
+  paypal.captureBehindTheScenes(claimed.orderId);
+  await settledByRecheck(claimed.id);
+
+  // Refused again, and PayPal cannot be asked whether it took it: nothing
+  // changes, not even the reopening.
+  const refusedTwice = await refusedOnce(28);
+  const attempt = (await paymentOf(refusedTwice.id)).metadata.capture_attempt;
+  refuse();
+  paypal.nextGetOrderCapture({ error: { kind: "unknown" } });
+  assert.equal((await capture(guest, refusedTwice.id, refusedTwice.orderId)).status, 502);
+  const unchanged = await paymentOf(refusedTwice.id);
+  assert.equal(unchanged.status, "failed");
+  assert.equal(unchanged.metadata.capture_attempt, attempt);
+  assert.equal(unchanged.metadata.capture_unanswered_at, undefined);
+
+  // Captured again, and PayPal is processing it: in progress, as a first
+  // capture would be. No second payment starts.
+  const processing = await refusedOnce(32);
+  paypal.nextCapture({ status: "PENDING" });
+  assert.equal((await capture(guest, processing.id, processing.orderId)).status, 202);
+  const inProgress = await paymentOf(processing.id);
+  assert.equal(inProgress.status, "pending");
+  assert.ok(inProgress.provider_capture_id);
+  const another = await env.api(`/api/bookings/${processing.id}/paypal-order`, { token: guest.token, body: {} });
+  assert.equal(another.json.code, "PAYMENT_IN_PROGRESS", another.text);
+});
+
 test("PayPal recheck: a capture call PayPal took without answering, found after the hold ran out, is refunded in full once (#144)", async () => {
   const { id, payment } = await unansweredCapture(true);
   await lapse(id);

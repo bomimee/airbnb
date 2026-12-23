@@ -1139,11 +1139,11 @@ const CAPTURE_IN_PROGRESS =
 // A booking (as `bookings`) whose payment PayPal may still be taking: a
 // capture it is processing, or, with no capture recorded, a capture call it did
 // not answer in the last `minutes` (the parameter that holds
-// CAPTURE_ANSWER_WAIT_MINUTES, #140). A payment PayPal refused once (failed)
-// may be captured again, and that call too may get no answer.
+// CAPTURE_ANSWER_WAIT_MINUTES, #140). A payment PayPal refused once is pending
+// again while it is captured again (reopenFailedPayment, #159).
 const PAYMENT_MAY_BE_TAKEN = (minutes) =>
   `(${CAPTURE_IN_PROGRESS} OR EXISTS (SELECT 1 FROM payments p WHERE p.booking_id = bookings.id` +
-  ` AND p.provider_capture_id IS NULL AND p.status IN ('pending', 'failed')` +
+  ` AND p.provider_capture_id IS NULL AND p.status = 'pending'` +
   ` AND (p.metadata->>'capture_unanswered_at')::timestamptz > clock_timestamp() - make_interval(mins => ${minutes})))`;
 
 const BOOKING_COLUMNS =
@@ -2057,6 +2057,19 @@ export const setPaymentOrder = async (paymentId, orderId, invoiceId) => {
   return result.rows[0] || null;
 };
 
+// A payment PayPal refused (failed) whose order is captured again: pending
+// again while the call is made, as a new payment is (#159). A call that gets
+// no answer then leaves it as every other unanswered one: asked about again by
+// the recheck job, shown being checked, counted as in progress. A definite no
+// makes it failed again (markPaymentFailed), with that answer's reason.
+export const reopenFailedPayment = async (client, paymentId) => {
+  await client.query(
+    `UPDATE payments SET status = 'pending', updated_at = NOW()
+      WHERE id = $1 AND status = 'failed' AND provider_capture_id IS NULL`,
+    [paymentId],
+  );
+};
+
 // No money moved: the order was not created, or PayPal declined the capture.
 export const markPaymentFailed = async (paymentId, reason, db = pool) => {
   await db.query(
@@ -2105,7 +2118,10 @@ export const findPayPalPayment = async ({ orderId = null, captureId = null, invo
 };
 
 // Writes what PayPal said about the capture onto the payment row. `status` is
-// the payment's new status, or null to leave it (a capture still pending).
+// the payment's new status, or null to leave it (a capture still pending). A
+// payment PayPal refused before (failed) is pending again once it has a
+// capture: PayPal is taking its money after all (a webhook, or an answer about
+// an earlier call), and it is followed up as any capture in progress (#159).
 // PayPal's fee (P3-7) is kept from a COMPLETED capture in the payment's
 // currency (a PENDING one's breakdown may not be final); a later answer
 // without it leaves the one known.
@@ -2113,7 +2129,7 @@ export const recordCapture = async (client, paymentId, capture, status) => {
   await client.query(
     `UPDATE payments
         SET provider_capture_id = $2,
-            status = COALESCE($3, status),
+            status = COALESCE($3, CASE WHEN status = 'failed' THEN 'pending' ELSE status END),
             metadata = metadata || jsonb_build_object('capture_status', $4::text),
             provider_fee_minor = CASE WHEN $4::text = 'COMPLETED' AND $6::text = currency
                                       THEN COALESCE($5::bigint, provider_fee_minor) ELSE provider_fee_minor END,

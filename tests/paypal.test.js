@@ -1017,7 +1017,7 @@ test("a guest whose payment PayPal may still be taking holds no other stay until
   assert.equal((await capture(unanswered, unansweredOrder)).status, 422);
   paypal.nextCapture({ error: { kind: "unknown" } });
   assert.equal((await capture(unanswered, unansweredOrder)).status, 502);
-  assert.equal((await paymentsOf(unanswered.id))[0].status, "failed");
+  assert.equal((await paymentsOf(unanswered.id))[0].status, "pending", "waiting on PayPal again (#159)");
   await refused(nextDay, nextDay + 2);
   await env.pool.query(
     `UPDATE payments
