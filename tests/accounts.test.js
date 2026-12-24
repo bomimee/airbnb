@@ -326,40 +326,75 @@ test("without email a reset cannot be sent, and the answer says so", async () =>
   }
 });
 
-test("a sign-up that fails logs what failed, not the address that pg's detail quotes (#173)", async () => {
-  const email = newEmail("race");
-  // Two sign-ups with one address at once: the other commits first. A
-  // test-only trigger adds the same address (in capitals) just before this
-  // insert, so the insert hits the unique index as the real race would.
-  await env.pool.query(`
-    CREATE FUNCTION test_173_race() RETURNS trigger LANGUAGE plpgsql AS $$
-    BEGIN
-      IF pg_trigger_depth() = 1 THEN
-        INSERT INTO users (name, email, password_hash) VALUES ('Other', upper(NEW.email), NEW.password_hash);
-      END IF;
-      RETURN NEW;
-    END $$`);
-  await env.pool.query("CREATE TRIGGER test_173_race BEFORE INSERT ON users FOR EACH ROW EXECUTE FUNCTION test_173_race()");
+// A test-only trigger on users that runs `body` before each insert (not the
+// inserts it makes itself), then `run`, then drops it, whatever failed.
+const withUserInsertTrigger = async (body, run) => {
+  try {
+    await env.pool.query(`
+      CREATE FUNCTION test_user_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF pg_trigger_depth() = 1 THEN
+          ${body}
+        END IF;
+        RETURN NEW;
+      END $$`);
+    await env.pool.query("CREATE TRIGGER test_user_insert BEFORE INSERT ON users FOR EACH ROW EXECUTE FUNCTION test_user_insert()");
+    return await run();
+  } finally {
+    await env.pool.query("DROP TRIGGER IF EXISTS test_user_insert ON users; DROP FUNCTION IF EXISTS test_user_insert()");
+  }
+};
+const capturingErrors = async (run) => {
   const logged = [];
   const errors = console.error;
   // As the console prints it: a whole error object would show pg's detail.
   console.error = (...args) => logged.push(format(...args));
   try {
-    const res = await env.api("/api/auth/register", from(env.newClientAddress(), { body: { name: "Ana", email, password: GOOD_PASSWORD } }));
-    assert.equal(res.status, 500, res.text);
-    assert.equal(res.json.error, "Registration failed");
+    return { result: await run(), logged };
   } finally {
     console.error = errors;
-    await env.pool.query("DROP TRIGGER test_173_race ON users");
-    await env.pool.query("DROP FUNCTION test_173_race()");
   }
+};
+
+test("a sign-up that fails logs what failed, not the address that pg's detail quotes (#173)", async () => {
+  const email = newEmail("refused");
+  // A constraint that refuses the row, its detail quoting the row (the
+  // address) as pg's does.
+  const { result: res, logged } = await capturingErrors(() =>
+    withUserInsertTrigger(
+      `RAISE EXCEPTION 'new row for relation "users" violates check constraint "test_173_check"'
+         USING ERRCODE = 'check_violation', CONSTRAINT = 'test_173_check', DETAIL = 'Failing row contains (' || NEW.email || ').';`,
+      () => env.api("/api/auth/register", from(env.newClientAddress(), { body: { name: "Ana", email, password: GOOD_PASSWORD } })),
+    ),
+  );
+  assert.equal(res.status, 500, res.text);
+  assert.equal(res.json.error, "Registration failed");
   const line = logged.find((text) => text.startsWith("Registration failed:"));
   assert.ok(line, logged.join("\n"));
-  assert.match(line, /duplicate key value violates unique constraint "users_email_lower"/);
-  assert.match(line, /code=23505 constraint=users_email_lower/);
+  assert.match(line, /violates check constraint "test_173_check"/);
+  assert.match(line, /code=23514 constraint=test_173_check/);
   assert.ok(!line.toLowerCase().includes(email.toLowerCase()), line);
-  assert.doesNotMatch(line, /Key \(|already exists/);
+  assert.doesNotMatch(line, /Failing row/);
   assert.equal((await env.pool.query("SELECT 1 FROM users WHERE lower(email) = lower($1)", [email])).rowCount, 0, "the statement made no account");
+});
+
+test("two sign-ups with one address at once: the one that loses is told the address is taken, not that sign-up failed (#175)", async () => {
+  // The other commits between this one's check and its insert. The trigger
+  // adds the address just before this insert, so the insert hits the unique
+  // index as the real race would: in other capitals (users_email_lower) or
+  // as typed (users_email_key, 001).
+  for (const other of ["upper(NEW.email)", "NEW.email"]) {
+    const email = newEmail("race");
+    const { result: res, logged } = await capturingErrors(() =>
+      withUserInsertTrigger(`INSERT INTO users (name, email, password_hash) VALUES ('Other', ${other}, NEW.password_hash);`, () =>
+        env.api("/api/auth/register", from(env.newClientAddress(), { body: { name: "Ana", email, password: GOOD_PASSWORD } })),
+      ),
+    );
+    assert.equal(res.status, 409, `${other}: ${res.text}`);
+    assert.equal(res.json.error, "Email already registered");
+    assert.equal(res.json.token, undefined);
+    assert.ok(!logged.some((text) => text.startsWith("Registration failed")), logged.join("\n"));
+  }
 });
 
 test("a sign-in check the database cannot answer is a 503, not a 401 that signs the page out (P6-1)", async () => {
