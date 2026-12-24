@@ -397,6 +397,31 @@ test("two sign-ups with one address at once: the one that loses is told the addr
   }
 });
 
+test("two sign-ups with one address at the same moment make one account, and the one that lost gives its sign-up slot back (#178)", async () => {
+  const email = newEmail("together");
+  const signupSlots = async () => Number((await env.pool.query("SELECT count(*) FROM rate_limit_events WHERE bucket = 'signup-ip'")).rows[0].count);
+  const before = await signupSlots();
+  // Each insert waits a second before it is made: both sign-ups find no
+  // account first, then one insert waits for the other and fails. A sequence
+  // counts the inserts tried (it is not undone with the one that failed).
+  await env.pool.query("CREATE SEQUENCE test_178_tries");
+  try {
+    const answers = await withUserInsertTrigger("PERFORM nextval('test_178_tries'); PERFORM pg_sleep(1);", () =>
+      Promise.all(
+        [env.newClientAddress(), env.newClientAddress()].map((address) =>
+          env.api("/api/auth/register", from(address, { body: { name: "Ana", email, password: GOOD_PASSWORD } })),
+        ),
+      ),
+    );
+    assert.equal(Number((await env.pool.query("SELECT last_value FROM test_178_tries")).rows[0].last_value), 2, "both tried to make the account");
+    assert.deepEqual(answers.map((res) => res.status).sort(), [200, 409], answers.map((res) => res.text).join("\n"));
+  } finally {
+    await env.pool.query("DROP SEQUENCE IF EXISTS test_178_tries");
+  }
+  assert.equal((await env.pool.query("SELECT 1 FROM users WHERE lower(email) = lower($1)", [email])).rowCount, 1);
+  assert.equal(await signupSlots(), before + 1, "one account, one slot");
+});
+
 test("a sign-in check the database cannot answer is a 503, not a 401 that signs the page out (P6-1)", async () => {
   const account = await signUp();
   const errors = console.error;

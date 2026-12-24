@@ -315,6 +315,72 @@ test("two trades of one code at once: exactly one signs in", async () => {
   assert.deepEqual(answers.map((a) => a.status).sort(), [200, 400, 400]);
 });
 
+// Runs `run` while each insert into users waits `seconds` (an SQL expression
+// of NEW) before it is made, so requests made together all find no account
+// first: one insert then waits for the other and fails, as in a real race.
+// Gives what `run` gave and how many inserts were tried (a sequence counts
+// them: it is not undone with the one that failed).
+const withSlowAccountInserts = async (seconds, run) => {
+  try {
+    await env.pool.query("CREATE SEQUENCE test_178_tries");
+    await env.pool.query(`
+      CREATE FUNCTION test_178_slow() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        PERFORM nextval('test_178_tries');
+        PERFORM pg_sleep(${seconds});
+        RETURN NEW;
+      END $$`);
+    await env.pool.query("CREATE TRIGGER test_178_slow BEFORE INSERT ON users FOR EACH ROW EXECUTE FUNCTION test_178_slow()");
+    const result = await run();
+    const tries = Number((await env.pool.query("SELECT last_value FROM test_178_tries")).rows[0].last_value);
+    return { result, tries };
+  } finally {
+    await env.pool.query("DROP TRIGGER IF EXISTS test_178_slow ON users; DROP FUNCTION IF EXISTS test_178_slow(); DROP SEQUENCE IF EXISTS test_178_tries");
+  }
+};
+const signupSlots = async () => Number((await env.pool.query("SELECT count(*) FROM rate_limit_events WHERE bucket = 'signup-ip'")).rows[0].count);
+
+test("two sign-ins of one new Google account at the same moment make one account and both sign in to it; the one that lost gives its sign-up slot back (#178)", async () => {
+  const sub = `google-${randomUUID()}`;
+  const email = `together-${randomUUID()}@gmail.test`;
+  const before = await signupSlots();
+  const { result: signIns, tries } = await withSlowAccountInserts("1", () => Promise.all([signInWithGoogle({ sub, email }), signInWithGoogle({ sub, email })]));
+  assert.equal(tries, 2, "both tried to make the account");
+  const ids = [];
+  for (const { outcome, verifier } of signIns) {
+    assert.ok(outcome.code, JSON.stringify(outcome));
+    const traded = await exchange(outcome.code, verifier);
+    assert.equal(traded.status, 200, traded.text);
+    ids.push(traded.json.user.id);
+  }
+  assert.equal(ids[0], ids[1], "the same account");
+  assert.equal(await usersWithEmail(email), 1);
+  assert.equal((await userRow(ids[0])).google_id, sub);
+  assert.equal(await signupSlots(), before + 1, "one account, one slot");
+});
+
+test("a Google sign-in that loses to a password sign-up with its address at the same moment is refused, as if the account had been there first (#178)", async () => {
+  const email = `together-${randomUUID()}@gmail.test`;
+  const before = await signupSlots();
+  // Both find no account; the sign-up's insert is made first.
+  const { result, tries } = await withSlowAccountInserts("CASE WHEN NEW.google_id IS NULL THEN 0.5 ELSE 1.5 END", () =>
+    Promise.all([
+      env.api("/api/auth/register", {
+        body: { name: "Ana", email, password: "plumeria-sunset-42" },
+        headers: { "X-Forwarded-For": env.newClientAddress() },
+      }),
+      signInWithGoogle({ sub: `google-${randomUUID()}`, email }),
+    ]),
+  );
+  const [signUp, signIn] = result;
+  assert.equal(tries, 2, "both tried to make the account");
+  assert.equal(signUp.status, 200, signUp.text);
+  assert.deepEqual(signIn.outcome, { error: "GOOGLE_PASSWORD_ACCOUNT" });
+  assert.equal(await usersWithEmail(email), 1);
+  assert.equal((await userRow(signUp.json.user.id)).google_id, null, "never linked to an account with a password");
+  assert.equal(await signupSlots(), before + 1, "one account, one slot");
+});
+
 test("Google's answer must be about this site's client and come from Google", async () => {
   const email = `aud-${randomUUID()}@gmail.test`;
   for (const [what, claims] of [

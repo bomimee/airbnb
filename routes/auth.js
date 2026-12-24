@@ -74,7 +74,7 @@ import { providers } from "../services/providers.js";
 import {
   limitRequests,
   sendTooMany,
-  signupRefusedFor,
+  takeSignupSlot,
   TOO_MANY_SIGNUPS,
   validInput,
   villaIdParam,
@@ -86,6 +86,32 @@ router.param("villaId", villaIdParam);
 // The unique indexes on an account's address: as typed (001) and in any
 // letter case (028, #90).
 const EMAIL_TAKEN_CONSTRAINTS = ["users_email_key", "users_email_lower"];
+// The account was made meanwhile by another request (#175, #178): a sign-up
+// with the address, or a sign-in with the same Google account (001's unique
+// google_id).
+const accountMadeMeanwhile = (error, constraints = EMAIL_TAKEN_CONSTRAINTS) =>
+  error?.code === "23505" && constraints.includes(error.constraint);
+
+const GOOGLE_ACCOUNT_TAKEN_CONSTRAINTS = [...EMAIL_TAKEN_CONSTRAINTS, "users_google_id_key"];
+
+// Which account a Google sign-in with `claims` reaches, as the accounts are
+// now (googleSignInDecision), and the account linked to the Google account.
+const googleDecisionFor = async (claims) => {
+  const byGoogleId = typeof claims?.sub === "string" && claims.sub ? await getUserByGoogleId(claims.sub) : null;
+  const byEmail = !byGoogleId && typeof claims?.email === "string" && claims.email ? await getUserByEmail(claims.email) : null;
+  return { byGoogleId, decision: googleSignInDecision({ claims, clientId: GOOGLE_CLIENT_ID, byGoogleId, byEmail }) };
+};
+
+// A sign-up that made no account gives its slot back (#178): the request
+// that made it counted.
+const giveBackSignupSlot = async (slotId) => {
+  if (!slotId) return;
+  try {
+    await releaseRateLimitSlot(slotId);
+  } catch (error) {
+    console.error("[limits] a sign-up's slot could not be given back:", error.message);
+  }
+};
 
 router.post("/api/auth/register", limitRequests(LIMITS.register), async (req, res) => {
   // The site emails this address (P4-7): one plain address only.
@@ -94,15 +120,17 @@ router.post("/api/auth/register", limitRequests(LIMITS.register), async (req, re
   const weak = passwordProblem(checked.password, { email: checked.email });
   if (weak) return res.status(400).json({ error: weak, code: "WEAK_PASSWORD" });
 
+  let signupSlotId = null;
   try {
     const existing = await getUserByEmail(checked.email);
     if (existing) {
       return res.status(409).json({ error: "Email already registered" });
     }
-    const retryAfterSeconds = await signupRefusedFor(req);
-    if (retryAfterSeconds) {
-      return sendTooMany(res, retryAfterSeconds, { error: TOO_MANY_SIGNUPS, code: "TOO_MANY_SIGNUPS" });
+    const signup = await takeSignupSlot(req);
+    if (signup.refusedFor) {
+      return sendTooMany(res, signup.refusedFor, { error: TOO_MANY_SIGNUPS, code: "TOO_MANY_SIGNUPS" });
     }
+    signupSlotId = signup.slotId;
 
     const passwordHash = await bcrypt.hash(checked.password, SALT_ROUNDS);
     const user = await createUser({ name: checked.name, email: checked.email, password_hash: passwordHash });
@@ -112,8 +140,9 @@ router.post("/api/auth/register", limitRequests(LIMITS.register), async (req, re
     res.json({ user: accountView(user), token, verificationEmailSent });
   } catch (error) {
     // Two sign-ups with one address at once: the other made the account
-    // between the check above and this insert (#175).
-    if (error?.code === "23505" && EMAIL_TAKEN_CONSTRAINTS.includes(error.constraint)) {
+    // between the check above and this insert (#175), and keeps the slot.
+    if (accountMadeMeanwhile(error)) {
+      await giveBackSignupSlot(signupSlotId);
       return res.status(409).json({ error: "Email already registered" });
     }
     console.error("Registration failed:", errorForLog(error));
@@ -249,23 +278,34 @@ router.get("/auth/google/callback", googleSignInLimit, async (req, res) => {
     const infoRes = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(tokenJson.id_token)}`);
     const claims = infoRes.ok ? await infoRes.json().catch(() => null) : null;
 
-    const byGoogleId = typeof claims?.sub === "string" && claims.sub ? await getUserByGoogleId(claims.sub) : null;
-    const byEmail = !byGoogleId && typeof claims?.email === "string" && claims.email ? await getUserByEmail(claims.email) : null;
-    const decision = googleSignInDecision({ claims, clientId: GOOGLE_CLIENT_ID, byGoogleId, byEmail });
+    let { byGoogleId, decision } = await googleDecisionFor(claims);
     if (decision.refused) {
       if (decision.refused === "GOOGLE_FAILED") console.error("Google sign-in: Google's answer about the id token was not usable");
       return googleSignInEnded(res, { error: decision.refused });
     }
 
     let user = decision.user;
+    if (decision.create) {
+      const signup = await takeSignupSlot(req);
+      if (signup.refusedFor) return googleSignInEnded(res, { error: "TOO_MANY_SIGNUPS" });
+      try {
+        // Kept in lower case, as sign-up keeps addresses (P5-3, #90).
+        user = await createUser({ name: claims.name || claims.email, email: claims.email.trim().toLowerCase(), google_id: claims.sub });
+      } catch (error) {
+        if (!accountMadeMeanwhile(error, GOOGLE_ACCOUNT_TAKEN_CONSTRAINTS)) throw error;
+        // Made meanwhile (#178): by another sign-in with this Google account,
+        // or a sign-up with its address. Decided again on the account there
+        // now, as if it had been there first; never made twice.
+        await giveBackSignupSlot(signup.slotId);
+        ({ byGoogleId, decision } = await googleDecisionFor(claims));
+        if (decision.create) console.error("Google sign-in: the account made meanwhile was not found again");
+        if (decision.refused || decision.create) return googleSignInEnded(res, { error: decision.refused ?? "GOOGLE_FAILED" });
+        user = decision.user;
+      }
+    }
     if (decision.link) {
       user = await linkGoogleAccount(user.id, claims.sub, user.email);
       if (!user) return googleSignInEnded(res, { error: "GOOGLE_FAILED" });
-    }
-    if (decision.create) {
-      if (await signupRefusedFor(req)) return googleSignInEnded(res, { error: "TOO_MANY_SIGNUPS" });
-      // Kept in lower case, as sign-up keeps addresses (P5-3, #90).
-      user = await createUser({ name: claims.name || claims.email, email: claims.email.trim().toLowerCase(), google_id: claims.sub });
     }
     // An address Google says it verified needs no link (P4-7).
     if (googleSignInConfirms(claims, decision.user ?? user, { foundByGoogleId: Boolean(byGoogleId) })) {
