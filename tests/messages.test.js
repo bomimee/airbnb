@@ -235,6 +235,75 @@ test("the guest's own booking list counts the host's messages they have not read
   assert.ok(hostList.json.bookings.every((booking) => !("unread_messages" in booking)));
 });
 
+test("opening a conversation longer than the screen shows reads the other side's messages it can never show, and nothing else (#176)", async () => {
+  const otherBooking = await env.seedBooking({ villaId, guestId: stranger.id, checkIn: daysFromNow(50), checkOut: daysFromNow(52) });
+  const say = (booking, sender, body, read = false) =>
+    rows(
+      `INSERT INTO booking_messages (booking_id, sender, sender_id, body, read_at)
+       VALUES ($1, $2, $3, $4, CASE WHEN $5 THEN NOW() END) RETURNING id`,
+      [booking, sender, sender === "guest" ? guest.id : null, body, read],
+    );
+  await say(otherBooking, "host", "Another stay's, older");
+  await say(bookingId, "host", "Old one");
+  await say(bookingId, "host", "Old two");
+  await say(bookingId, "guest", "Old question");
+  // The 500 the screen shows: the host's first, the guest's, read, then the
+  // host's newest. Another stay's conversation goes on after.
+  await say(bookingId, "host", "Edge");
+  await env.pool.query(
+    `INSERT INTO booking_messages (booking_id, sender, sender_id, body, read_at)
+     SELECT $1, 'guest', $2, 'Message ' || g, NOW() FROM generate_series(1, 498) g`,
+    [bookingId, guest.id],
+  );
+  const [newest] = await say(bookingId, "host", "Newest");
+  await say(otherBooking, "host", "Another stay's, newer");
+  const unreadBy = async (sender, booking = bookingId) =>
+    (await rows("SELECT body FROM booking_messages WHERE booking_id = $1 AND sender = $2 AND read_at IS NULL ORDER BY id", [booking, sender])).map(
+      (row) => row.body,
+    );
+  const guestCount = async () =>
+    (await env.api("/api/bookings/me", { token: guest.token })).json.bookings.find((booking) => booking.id === bookingId).unread_messages;
+  assert.equal(await guestCount(), 4);
+  assert.equal((await thread(stranger)).status, 403);
+  assert.deepEqual(await unreadBy("host"), ["Old one", "Old two", "Edge", "Newest"], "someone else's look reads nothing");
+  assert.deepEqual(await unreadBy("guest"), ["Old question"]);
+
+  const opened = await thread(guest);
+  assert.equal(opened.status, 200, opened.text);
+  assert.equal(opened.json.messages.length, 500);
+  assert.equal(opened.json.messages.at(-1).id, newest.id);
+  assert.equal(opened.json.messages[0].body, "Edge");
+  assert.ok(!opened.json.messages.some((message) => message.body.startsWith("Old")), "older than the screen");
+  assert.deepEqual(await unreadBy("host"), ["Edge", "Newest"], "those on the screen wait until they are in front of the guest");
+  assert.deepEqual(await unreadBy("guest"), ["Old question"], "the guest's own stays as it was");
+  assert.equal(await guestCount(), 2);
+  assert.deepEqual(await unreadBy("host", otherBooking), ["Another stay's, older", "Another stay's, newer"], "another booking's stay unread");
+
+  const conversation = async () => (await inbox(host)).json.conversations.find((c) => c.bookingId === bookingId);
+  assert.equal((await conversation()).unread, 1);
+  assert.equal((await thread(host)).status, 200);
+  assert.deepEqual(await unreadBy("guest"), []);
+  assert.equal((await conversation()).unread, 0);
+  assert.deepEqual(await unreadBy("host"), ["Edge", "Newest"], "the host's look reads only the guest's");
+
+  // Marking them is not worth failing to show the conversation: a test-only
+  // trigger refuses every update of the messages.
+  const logged = [];
+  const errors = console.error;
+  try {
+    await env.pool.query("CREATE FUNCTION test_176_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$");
+    await env.pool.query("CREATE TRIGGER test_176_refuse BEFORE UPDATE ON booking_messages FOR EACH STATEMENT EXECUTE FUNCTION test_176_refuse()");
+    console.error = (...args) => logged.push(args.join(" "));
+    const shown = await thread(guest);
+    assert.equal(shown.status, 200, shown.text);
+    assert.equal(shown.json.messages.length, 500);
+  } finally {
+    console.error = errors;
+    await env.pool.query("DROP TRIGGER IF EXISTS test_176_refuse ON booking_messages; DROP FUNCTION IF EXISTS test_176_refuse()");
+  }
+  assert.ok(logged.some((line) => line.startsWith("Failed to mark unshown messages read:")), logged.join("\n"));
+});
+
 test("newMessagesNote: what the guest's screens say about unread messages from the host (#92)", () => {
   assert.equal(newMessagesNote(0), null);
   assert.equal(newMessagesNote(undefined), null);

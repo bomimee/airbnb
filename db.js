@@ -24,6 +24,7 @@ import { newBookingNumber } from "./lib/bookingNumber.js";
 import { CAPTURE_ANSWER_WAIT_MINUTES, UNANSWERED_CAPTURE_RECHECK_HOURS } from "./lib/payments/timing.js";
 import { isClosedAccountEmail } from "./lib/accountClose.js";
 import { EMAIL_ADDRESS_PATTERN } from "./lib/redact.js";
+import { MESSAGES_SHOWN } from "./lib/messages.js";
 
 dotenv.config();
 
@@ -1533,6 +1534,49 @@ export const getLatestGuestDetails = async (guestId) => {
   return guestDetailsOf(result.rows[0]);
 };
 
+// How long an ended hold keeps its guest details after a capture call PayPal
+// never answered about: as long as the host's payment list shows the call
+// (getPaymentAttention), so the host can still reach the guest if PayPal
+// shows money was taken. The host marking it checked does not shorten it.
+const UNANSWERED_CAPTURE_DETAILS_DAYS = 90;
+
+// Deletes the guest details (P4-5) of payment holds that ended unpaid (#94,
+// D14): holds that lapsed, were let go, or were replaced by a fresh hold
+// (which keeps its own copy). A cancelled booking stays cancelled (019), and
+// money taken late for an ended hold is refunded in full, so these details
+// are not needed again. Kept while money may have been taken:
+//   - a payment succeeded or was refunded, or PayPal is processing a capture
+//     (pending with a capture recorded). A payment PayPal refused (failed,
+//     even with the declined capture kept, #161) took nothing.
+//   - PayPal did not answer a capture call: while the call is still being
+//     asked about (`unansweredCaptureHours` after it, lib/payments/timing.js),
+//     and after that, if PayPal never answered, for
+//     UNANSWERED_CAPTURE_DETAILS_DAYS (#148).
+// A booking marked paid with no payment record (from before online payment,
+// #158) keeps them too. Returns how many were deleted. The hold-expiry job
+// runs it.
+export const deleteEndedHoldGuestDetails = async ({ unansweredCaptureHours = UNANSWERED_CAPTURE_RECHECK_HOURS } = {}) => {
+  const result = await pool.query(
+    `DELETE FROM booking_guest_details d
+      USING bookings
+      WHERE bookings.id = d.booking_id
+        AND bookings.booking_status = 'cancelled' AND bookings.payment_status = 'pending'
+        AND NOT EXISTS (
+          SELECT 1 FROM payments p
+           WHERE p.booking_id = bookings.id
+             AND (p.status IN ('succeeded', 'refunded') OR (p.status = 'pending' AND p.provider_capture_id IS NOT NULL)))
+        AND NOT EXISTS (
+          SELECT 1 FROM payments p
+           WHERE p.booking_id = bookings.id AND p.metadata ? 'capture_unanswered_at'
+             AND p.provider_capture_id IS NULL AND p.status = 'pending'
+             AND ((p.metadata->>'capture_unanswered_at')::timestamptz > NOW() - make_interval(hours => $1)
+                  OR (${NEVER_ANSWERED_CAPTURE}
+                      AND (p.metadata->>'capture_unanswered_at')::timestamptz > NOW() - make_interval(days => $2))))`,
+    [unansweredCaptureHours, UNANSWERED_CAPTURE_DETAILS_DAYS],
+  );
+  return result.rowCount;
+};
+
 // ───────────── Booking emails (PLAN P4-3) ─────────────
 
 // Whether booking events queue emails: only while the server can send them
@@ -1914,15 +1958,29 @@ export const addBookingMessage = ({ bookingId, sender, senderId, body, emailInMi
     return message;
   });
 
-// A booking's conversation, oldest first (its last 500 messages).
+// A booking's conversation, oldest first (its last MESSAGES_SHOWN messages).
 export const getBookingMessages = async (bookingId) => {
   const result = await pool.query(
     `SELECT * FROM (
-       SELECT id, sender, body, read_at, created_at FROM booking_messages WHERE booking_id = $1 ORDER BY id DESC LIMIT 500
+       SELECT id, sender, body, read_at, created_at FROM booking_messages WHERE booking_id = $1 ORDER BY id DESC LIMIT ${MESSAGES_SHOWN}
      ) latest ORDER BY id`,
     [bookingId],
   );
   return result.rows;
+};
+
+// The other side's unread messages older than `oldestShownId`, the first of
+// those the conversation showed `reader` ("guest" or "host", getBookingMessages),
+// are read (#176): no screen ever puts them in front of anyone, so nothing
+// else would read them, and the unread counts (the host's inbox, the guest's
+// bookings) would never come down to 0. Returns how many were marked.
+export const markUnshownMessagesRead = async (bookingId, reader, oldestShownId) => {
+  const result = await pool.query(
+    `UPDATE booking_messages SET read_at = NOW()
+      WHERE booking_id = $1 AND sender <> $2 AND read_at IS NULL AND id < $3`,
+    [bookingId, reader, oldestShownId],
+  );
+  return result.rowCount;
 };
 
 // The `reader` side ("guest" or "host") was shown messages `ids`: those of

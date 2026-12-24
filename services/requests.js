@@ -86,10 +86,11 @@ export const limitRequests = (rule, refuse = tooManyJson, { waitCap = true } = {
 };
 
 // One account created from this request's address (P1-8). Taken just before
-// the account is made, so a refused or mistaken sign-up uses no slot; null
-// when allowed, else the seconds until it would be.
-export const signupRefusedFor = async (req) => {
+// the account is made, so a refused or mistaken sign-up uses no slot:
+// { slotId } when allowed (given back if the account was not made after all,
+// #178), else { refusedFor }, the seconds until it would be.
+export const takeSignupSlot = async (req) => {
   const slot = await takeAddressSlot(req, LIMITS.signup);
-  return slot.allowed ? null : slot.retryAfterSeconds;
+  return slot.allowed ? { slotId: slot.id, refusedFor: null } : { slotId: null, refusedFor: slot.retryAfterSeconds };
 };
 export const TOO_MANY_SIGNUPS = "Too many accounts were created from your network in the last hour. Please try again later.";

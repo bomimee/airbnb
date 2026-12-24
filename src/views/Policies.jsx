@@ -267,6 +267,10 @@ export function PrivacyPage() {
       <ul style={list}>
         <li>Booking and payment records: as long as the law requires for tax and accounting.</li>
         <li>Your account: while you have it. To close it, write to us; we keep the booking and payment records above.</li>
+        <li>
+          The lead guest&rsquo;s details given for a booking that was never paid: deleted soon after its payment hold
+          ends, unless a payment for it is still being checked with PayPal.
+        </li>
         <li>Sign-in links and codes (address checks, password resets): deleted about a week after they stop working.</li>
         <li>Security records: a short time, normally about a day.</li>
       </ul>

@@ -424,6 +424,89 @@ test("webhooks: other events are stored once and alerts are kept for the host", 
   assert.equal((await bookingRow(pending.id)).booking_status, "pending");
 });
 
+test("a webhook event is stored as what the site read from it, never with the buyer PayPal names in it (#172)", async () => {
+  const booking = await hold();
+  const orderId = (await order(booking)).json.orderId;
+  assert.equal((await capture(booking, orderId)).json.outcome, "confirmed");
+  const captured = paypal.orders.get(orderId).capture;
+  // Who the buyer is, as PayPal's messages may say it.
+  const buyer = { name: { given_name: "Jane", surname: "Buyer" }, email_address: "jane.buyer@example.com" };
+  const address = { address_line_1: "1 Example Street", admin_area_2: "Springfield", postal_code: "12345" };
+  const stored = async (eventId) => (await row("SELECT payload FROM webhook_events WHERE event_id = $1", [eventId]))[0].payload;
+  const noBuyer = (payload) => {
+    const text = JSON.stringify(payload);
+    for (const part of ["Jane", "Buyer", "example.com", "Example Street", "Springfield", "12345"]) assert.ok(!text.includes(part), `${part} in ${text}`);
+  };
+
+  const captureEvent = JSON.parse(paypal.captureEvent(orderId, { eventId: "WH-172-CAPTURE" }));
+  captureEvent.resource.payer = buyer;
+  captureEvent.resource.shipping = { address };
+  assert.equal((await webhook(JSON.stringify(captureEvent))).json.outcome, "already_recorded");
+  const capturePayload = await stored("WH-172-CAPTURE");
+  noBuyer(capturePayload);
+  assert.deepEqual(capturePayload, {
+    id: "WH-172-CAPTURE",
+    event_type: "PAYMENT.CAPTURE.COMPLETED",
+    kind: "capture",
+    capture: {
+      id: captured.id,
+      status: "COMPLETED",
+      amountMinor: captured.amountMinor,
+      currency: "USD",
+      orderId,
+      invoiceId: captureEvent.resource.invoice_id,
+      customId: String(booking.id),
+      feeMinor: captured.feeMinor ?? null,
+    },
+  });
+
+  const refundEvent = {
+    id: "WH-172-REFUND",
+    event_type: "PAYMENT.CAPTURE.REFUNDED",
+    resource: {
+      id: "REFUND-172",
+      status: "COMPLETED",
+      amount: { currency_code: "USD", value: "10.00" },
+      note_to_payer: "Sorry, Jane Buyer",
+      payer: buyer,
+      links: [{ rel: "up", href: "https://api.sandbox.paypal.com/v2/payments/captures/NOT-OURS-172" }],
+    },
+  };
+  assert.equal((await webhook(JSON.stringify(refundEvent))).json.outcome, "refund_not_ours");
+  const refundPayload = await stored("WH-172-REFUND");
+  noBuyer(refundPayload);
+  assert.deepEqual(refundPayload, {
+    id: "WH-172-REFUND",
+    event_type: "PAYMENT.CAPTURE.REFUNDED",
+    kind: "refund",
+    refund: { id: "REFUND-172", status: "COMPLETED", amountMinor: 1000, currency: "USD", captureId: "NOT-OURS-172", feeReturnedMinor: null },
+  });
+
+  // A dispute names the buyer, and what they wrote; the host finds it in PayPal by its id.
+  const disputeEvent = {
+    id: "WH-172-DISPUTE",
+    event_type: "CUSTOMER.DISPUTE.CREATED",
+    summary: "A new dispute opened by Jane Buyer",
+    resource: {
+      dispute_id: "PP-D-172",
+      status: "OPEN",
+      reason: "MERCHANDISE_OR_SERVICE_NOT_RECEIVED",
+      dispute_amount: { currency_code: "USD", value: "274.00" },
+      disputed_transactions: [{ seller_transaction_id: captured.id, buyer: { name: "Jane Buyer", email: "jane.buyer@example.com" } }],
+      messages: [{ posted_by: "BUYER", content: "I live at 1 Example Street, Springfield 12345" }],
+    },
+  };
+  assert.equal((await webhook(JSON.stringify(disputeEvent))).json.outcome, "needs_host_attention");
+  const disputePayload = await stored("WH-172-DISPUTE");
+  noBuyer(disputePayload);
+  assert.deepEqual(disputePayload, { id: "WH-172-DISPUTE", event_type: "CUSTOMER.DISPUTE.CREATED", kind: "alert", dispute: { id: "PP-D-172" } });
+
+  // An event the site does not handle keeps nothing of its resource.
+  const approved = { id: "WH-172-OTHER", event_type: "CHECKOUT.ORDER.APPROVED", resource: { id: orderId, payer: buyer, purchase_units: [{ shipping: { address } }] } };
+  assert.equal((await webhook(JSON.stringify(approved))).json.outcome, "ignored");
+  assert.deepEqual(await stored("WH-172-OTHER"), { id: "WH-172-OTHER", event_type: "CHECKOUT.ORDER.APPROVED", kind: "other" });
+});
+
 test("only the booking's guest pays; ids and order ids are checked", async () => {
   const booking = await hold();
   const stranger = await env.createUser();

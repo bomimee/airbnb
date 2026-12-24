@@ -108,7 +108,7 @@ test("hold expiry: lapsed holds become cancelled once, even with two runs at onc
     assert.equal((await eventsOf(id)).filter(([, to]) => to === "cancelled").length, 1);
   }
   assert.equal((await bookingRow(live)).booking_status, "pending");
-  assert.deepEqual(await jobs.runHoldExpiry(), { cancelled: 0 });
+  assert.deepEqual(await jobs.runHoldExpiry(), { cancelled: 0, guestDetailsDeleted: 0 });
   const after = (await env.api("/api/bookings/me", { token: guest.token })).json.bookings;
   assert.deepEqual(after.map((b) => [b.booking_status, b.hold_lapsed]), [["cancelled", false]]);
 });

@@ -914,7 +914,7 @@ export default function HostDashboard() {
                             </div>
                           ) : (
                             <div style={{ fontSize: "12.5px", color: "var(--gray-500)", marginTop: "2px" }}>
-                              No guest details yet
+                              {booking.status === "Cancelled" ? "No guest details" : "No guest details yet"}
                             </div>
                           )}
 
