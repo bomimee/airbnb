@@ -107,6 +107,7 @@ test("every kind renders; guest emails open with the host's paragraph or the def
     booking_cancelled: { by: "guest", refundMinor: 27400, currency: "USD", refundHow: "online" },
     host_booking_cancelled: { by: "guest", refundMinor: 0, currency: "USD", refundHow: "none" },
     refund_sent: { refundId: 3, kind: "cancellation", amountMinor: 27400, currency: "USD" },
+    host_payment_attention: { item: "event", eventType: "CUSTOMER.DISPUTE.CREATED", outcome: "needs_host_attention" },
   };
   for (const kind of EMAIL_KINDS) {
     const mail = render(kind, { details: details[kind] ?? {} });
@@ -161,6 +162,40 @@ test("a full refund of a payment that confirmed nothing says whether the booking
   }
   const cancellation = render("refund_sent", { booking: { ...booking, bookingStatus: "cancelled" }, details: { ...details, kind: "cancellation" } }).text;
   assert.ok(cancellation.includes("$274.00 for booking BK-ABCDEFGHJKMN has been refunded to the account you paid with."));
+});
+
+test("a payment that needs the host (#91): a refused refund, an unanswered capture, an event PayPal sent; each links to the dashboard and says nothing of the stay", () => {
+  const attention = (details) => render("host_payment_attention", { booking: null, villa: null, details });
+  const refund = attention({ item: "refund_failed", bookingNumber: "BK-ABCDEFGHJKMN", amountMinor: 16200, currency: "USD", refundKind: "cancellation" });
+  assert.equal(refund.subject, "A refund for booking BK-ABCDEFGHJKMN failed");
+  assert.ok(refund.text.includes("PayPal did not complete the refund of $162.00 for booking BK-ABCDEFGHJKMN."));
+  assert.ok(!refund.text.includes("did not confirm the booking"));
+  const leftover = attention({ item: "refund_failed", bookingNumber: "BK-ABCDEFGHJKMN", amountMinor: 27400, currency: "USD", refundKind: "unconfirmed_payment" });
+  assert.ok(leftover.text.includes("It gives back a payment that did not confirm the booking."));
+
+  const capture = attention({ item: "unanswered_capture", bookingNumber: "BK-ABCDEFGHJKMN", amountMinor: 27400, currency: "USD", orderId: "ORDER-9" });
+  assert.equal(capture.subject, "Check PayPal: no answer about a payment for booking BK-ABCDEFGHJKMN");
+  assert.ok(capture.text.includes("take $274.00 for booking BK-ABCDEFGHJKMN (PayPal order ORDER-9)"));
+  assert.ok(capture.text.includes("The money may have been taken."));
+
+  const event = (eventType, outcome, bookingNumber = null) => attention({ item: "event", eventType, outcome, bookingNumber });
+  assert.equal(event("CUSTOMER.DISPUTE.CREATED", "needs_host_attention").subject, "Check PayPal: a dispute");
+  assert.equal(event("PAYMENT.CAPTURE.REVERSED", "needs_host_attention", "BK-ABCDEFGHJKMN").subject, "Check PayPal: a payment for booking BK-ABCDEFGHJKMN was reversed");
+  assert.equal(event("PAYMENT.CAPTURE.REFUNDED", "refund_not_ours", "BK-ABCDEFGHJKMN").subject, "Check PayPal: a refund made in PayPal for booking BK-ABCDEFGHJKMN");
+  assert.equal(event("PAYMENT.CAPTURE.COMPLETED", "payment_not_found").subject, "Check PayPal: a payment that matches no booking");
+  assert.equal(event("PAYMENT.CAPTURE.COMPLETED", "booking_mismatch", "BK-ABCDEFGHJKMN").subject, "Check PayPal: a payment for booking BK-ABCDEFGHJKMN that names another booking");
+  assert.equal(event("PAYMENT.CAPTURE.COMPLETED", "capture_status_unexpected").subject, "Check PayPal: a payment in a state the site does not expect");
+  assert.equal(event("PAYMENT.CAPTURE.COMPLETED", "capture_amount_unreadable").subject, "Check PayPal: a payment whose amount could not be read");
+  assert.equal(event("SOMETHING.NEW", "needs_host_attention").subject, "Check PayPal: an event from PayPal");
+  const dispute = event("CUSTOMER.DISPUTE.CREATED", "needs_host_attention");
+  assert.ok(dispute.text.includes("PayPal sent an event the site could not settle on its own: CUSTOMER.DISPUTE.CREATED."));
+  assert.ok(event("PAYMENT.CAPTURE.REVERSED", "needs_host_attention", "BK-ABCDEFGHJKMN").text.includes(": PAYMENT.CAPTURE.REVERSED for booking BK-ABCDEFGHJKMN."));
+
+  for (const mail of [refund, leftover, capture, dispute]) {
+    assert.ok(mail.html.includes('href="https://stay.example/host"') && mail.text.includes("https://stay.example/host"));
+    assert.ok(!/undefined|null|NaN/.test(mail.text), mail.subject);
+    assert.ok(mail.text.endsWith("Sentilow"));
+  }
 });
 
 test("the HTML escapes what the host and villa wrote; the subject stays one line", () => {

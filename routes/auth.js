@@ -83,6 +83,10 @@ import {
 const router = express.Router();
 router.param("villaId", villaIdParam);
 
+// The unique indexes on an account's address: as typed (001) and in any
+// letter case (028, #90).
+const EMAIL_TAKEN_CONSTRAINTS = ["users_email_key", "users_email_lower"];
+
 router.post("/api/auth/register", limitRequests(LIMITS.register), async (req, res) => {
   // The site emails this address (P4-7): one plain address only.
   const checked = validInput(res, registrationSchema, req.body);
@@ -107,6 +111,11 @@ router.post("/api/auth/register", limitRequests(LIMITS.register), async (req, re
     const verificationEmailSent = await sendEmailConfirmation(user);
     res.json({ user: accountView(user), token, verificationEmailSent });
   } catch (error) {
+    // Two sign-ups with one address at once: the other made the account
+    // between the check above and this insert (#175).
+    if (error?.code === "23505" && EMAIL_TAKEN_CONSTRAINTS.includes(error.constraint)) {
+      return res.status(409).json({ error: "Email already registered" });
+    }
     console.error("Registration failed:", errorForLog(error));
     res.status(500).json({ error: "Registration failed" });
   }
