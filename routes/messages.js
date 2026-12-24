@@ -9,6 +9,7 @@ import {
   getMessageTemplates,
   getVillaConfig,
   markBookingMessagesRead,
+  markUnshownMessagesRead,
   takeRateLimitSlot,
   updateMessageTemplate,
 } from "../db.js";
@@ -17,6 +18,7 @@ import {
   GUEST_MESSAGES_PER_HOUR,
   MESSAGE_EMAIL_DELAY_MINUTES,
   MESSAGE_MAX,
+  MESSAGES_SHOWN,
   messageSideOf,
   previewOf,
   readMessageBody,
@@ -55,12 +57,19 @@ const deliverEmailsLater = () => {
   timer.unref?.();
 };
 
-// The booking's conversation, oldest first. `you`: the caller's side.
+// The booking's conversation, oldest first. `you`: the caller's side. A
+// conversation longer than it shows reads what it cannot show, older than
+// what it showed (#176); if that fails, the conversation is still shown.
 router.get("/api/bookings/:id/messages", authenticate, async (req, res) => {
   try {
     const conversation = await conversationFor(req, res);
     if (!conversation) return;
     const messages = await getBookingMessages(conversation.booking.id);
+    if (messages.length >= MESSAGES_SHOWN) {
+      await markUnshownMessagesRead(conversation.booking.id, conversation.side, messages[0].id).catch((error) => {
+        console.error("Failed to mark unshown messages read:", errorForLog(error));
+      });
+    }
     res.json({ messages: messages.map(messageView), you: conversation.side, maxLength: MESSAGE_MAX });
   } catch (error) {
     console.error("Failed to read messages:", errorForLog(error));

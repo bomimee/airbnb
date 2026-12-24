@@ -24,6 +24,7 @@ import { newBookingNumber } from "./lib/bookingNumber.js";
 import { CAPTURE_ANSWER_WAIT_MINUTES, UNANSWERED_CAPTURE_RECHECK_HOURS } from "./lib/payments/timing.js";
 import { isClosedAccountEmail } from "./lib/accountClose.js";
 import { EMAIL_ADDRESS_PATTERN } from "./lib/redact.js";
+import { MESSAGES_SHOWN } from "./lib/messages.js";
 
 dotenv.config();
 
@@ -1914,15 +1915,29 @@ export const addBookingMessage = ({ bookingId, sender, senderId, body, emailInMi
     return message;
   });
 
-// A booking's conversation, oldest first (its last 500 messages).
+// A booking's conversation, oldest first (its last MESSAGES_SHOWN messages).
 export const getBookingMessages = async (bookingId) => {
   const result = await pool.query(
     `SELECT * FROM (
-       SELECT id, sender, body, read_at, created_at FROM booking_messages WHERE booking_id = $1 ORDER BY id DESC LIMIT 500
+       SELECT id, sender, body, read_at, created_at FROM booking_messages WHERE booking_id = $1 ORDER BY id DESC LIMIT ${MESSAGES_SHOWN}
      ) latest ORDER BY id`,
     [bookingId],
   );
   return result.rows;
+};
+
+// The other side's unread messages older than `oldestShownId`, the first of
+// those the conversation showed `reader` ("guest" or "host", getBookingMessages),
+// are read (#176): no screen ever puts them in front of anyone, so nothing
+// else would read them, and the unread counts (the host's inbox, the guest's
+// bookings) would never come down to 0. Returns how many were marked.
+export const markUnshownMessagesRead = async (bookingId, reader, oldestShownId) => {
+  const result = await pool.query(
+    `UPDATE booking_messages SET read_at = NOW()
+      WHERE booking_id = $1 AND sender <> $2 AND read_at IS NULL AND id < $3`,
+    [bookingId, reader, oldestShownId],
+  );
+  return result.rowCount;
 };
 
 // The `reader` side ("guest" or "host") was shown messages `ids`: those of
