@@ -248,7 +248,13 @@ export function GuestDetailsCard({ booking, yours, apiRequest, onSaved, accountN
       ) : details ? (
         <GuestDetailsSummary details={details} forHost={!yours} />
       ) : (
-        <p style={muted}>{yours ? "No guest details were given for this booking." : "The guest has not given their details yet."}</p>
+        <p style={muted}>
+          {booking.bookingStatus === "cancelled" && booking.paymentStatus === "pending"
+            ? "Guest details are not kept once a hold ends unpaid."
+            : yours
+              ? "No guest details were given for this booking."
+              : "The guest has not given their details yet."}
+        </p>
       )}
     </div>
   );

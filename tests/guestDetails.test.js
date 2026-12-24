@@ -20,6 +20,7 @@ import {
 let env;
 let server;
 let db;
+let jobs;
 let mailer;
 let villaId;
 let host;
@@ -30,6 +31,7 @@ before(async () => {
   env = await startTestEnv();
   server = await import("../server.js");
   db = await import("../db.js");
+  jobs = await import("../lib/jobs.js");
   mailer = createFakeMailer();
   server.setMailer(mailer);
   host = await env.createUser({ role: "host" });
@@ -387,4 +389,123 @@ test("guest details are never written to the logs, nor in a database error passe
     assert.ok(!error.message.includes("0812"), error.message);
     return true;
   });
+});
+
+test("an unpaid hold's details are deleted once it has ended (lapsed, replaced or let go), never a paid booking's, nor while PayPal may still be taking money (#94)", async () => {
+  // Holds that ended each way a hold ends, each a guest's own (a guest's new
+  // hold lets their other holds go). The first lapses below, after the last
+  // hold: a new hold of the villa would cancel it first.
+  const lapsed = (await hold(guest, { guestDetails: DETAILS })).json.booking.id;
+  const replacing = await env.createUser();
+  const nights = stay();
+  const replaced = (await hold(replacing, { ...nights, guestDetails: DETAILS })).json.booking.id;
+  await env.pool.query("UPDATE bookings SET hold_expires_at = NOW() + INTERVAL '60 seconds' WHERE id = $1", [replaced]);
+  const fresh = (await hold(replacing, { ...nights, guestDetails: DETAILS })).json.booking.id;
+  assert.notEqual(fresh, replaced, "a fresh hold in its place");
+  const letting = await env.createUser();
+  const letGo = (await hold(letting, { guestDetails: DETAILS })).json.booking.id;
+  const released = await env.api(`/api/bookings/${letGo}/cancel`, { token: letting.token, body: {} });
+  assert.equal(released.status, 200, released.text);
+  const live = (await hold(stranger, { guestDetails: DETAILS })).json.booking.id;
+  await env.pool.query("UPDATE bookings SET hold_expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1", [lapsed]);
+
+  // Ended holds and bookings in the states the payment may be in.
+  const ended = async ({ paymentStatus = "pending", bookingStatus = "cancelled" } = {}) => {
+    const id = await env.seedBooking({
+      villaId, guestId: guest.id, checkIn: daysFromNow(500), checkOut: daysFromNow(502), bookingStatus, paymentStatus,
+    });
+    await db.saveGuestDetails(env.pool, id, readGuestDetails(DETAILS).details);
+    return id;
+  };
+  let order = 0;
+  const pay = (bookingId, { status = "pending", captureId = null } = {}) =>
+    env.pool.query(
+      `INSERT INTO payments (booking_id, provider, provider_reference, amount_minor, currency, status, provider_capture_id)
+       VALUES ($1, 'paypal', $2, 20000, 'USD', $3, $4)`,
+      [bookingId, `ORDER-94-${(order += 1)}`, status, captureId],
+    );
+  // A capture call PayPal did not answer, `hoursAgo`; answered since (no
+  // capture), or checked by the host in PayPal (which keeps them all the same).
+  const unanswered = async (bookingId, { hoursAgo, answered = false, dismissed = false }) => {
+    await env.pool.query(
+      `INSERT INTO payments (booking_id, provider, provider_reference, amount_minor, currency, status, metadata)
+       VALUES ($1, 'paypal', $2, 20000, 'USD', 'pending',
+               jsonb_build_object('capture_unanswered_at', NOW() - make_interval(hours => $3)))`,
+      [bookingId, `ORDER-94-${(order += 1)}`, hoursAgo],
+    );
+    if (answered) {
+      await env.pool.query(
+        `UPDATE payments SET metadata = metadata || jsonb_build_object('capture_unanswered_checked_at',
+           (metadata->>'capture_unanswered_at')::timestamptz + INTERVAL '10 minutes') WHERE booking_id = $1`,
+        [bookingId],
+      );
+    }
+    if (dismissed) {
+      await env.pool.query(
+        `UPDATE payments SET metadata = metadata || jsonb_build_object('capture_unanswered_dismissed_for', metadata->>'capture_unanswered_at')
+          WHERE booking_id = $1`,
+        [bookingId],
+      );
+    }
+  };
+
+  const neverPaid = await ended(); // PayPal opened, nothing paid
+  await pay(neverPaid);
+  const declined = await ended();
+  await pay(declined, { status: "failed" });
+  const noPayment = await ended();
+  const answeredLongAgo = await ended();
+  await unanswered(answeredLongAgo, { hoursAgo: 30, answered: true });
+  const neverAnsweredLongAgo = await ended(); // gone from the host's list
+  await unanswered(neverAnsweredLongAgo, { hoursAgo: 91 * 24 });
+  const declinedAfterPending = await ended(); // PayPal said PENDING, then declined it
+  await pay(declinedAfterPending, { status: "failed", captureId: "CAPTURE-94-D" });
+
+  const capturing = await ended(); // PayPal is processing a capture
+  await pay(capturing, { captureId: "CAPTURE-94-A" });
+  const capturedLate = await ended(); // taken after the hold ended (refunded)
+  await pay(capturedLate, { status: "succeeded", captureId: "CAPTURE-94-B" });
+  const refundedLate = await ended();
+  await pay(refundedLate, { status: "refunded", captureId: "CAPTURE-94-C" });
+  const unansweredNow = await ended(); // PayPal is still asked about it
+  await unanswered(unansweredNow, { hoursAgo: 1 });
+  const answeredNow = await ended(); // asked again until the hours are over
+  await unanswered(answeredNow, { hoursAgo: 1, answered: true });
+  const neverAnswered = await ended(); // on the host's list to check in PayPal
+  await unanswered(neverAnswered, { hoursAgo: 30 });
+  const checkedByHost = await ended(); // the host found nothing taken, or took it up with the guest
+  await unanswered(checkedByHost, { hoursAgo: 30, dismissed: true });
+  const neverAnsweredSince = await ended(); // an earlier call answered, a newer one not
+  await unanswered(neverAnsweredSince, { hoursAgo: 60, answered: true });
+  await env.pool.query(
+    `UPDATE payments SET metadata = metadata || jsonb_build_object('capture_unanswered_at', NOW() - INTERVAL '30 hours') WHERE booking_id = $1`,
+    [neverAnsweredSince],
+  );
+  const paidBefore = await ended({ paymentStatus: "paid" }); // from before online payment
+  const confirmed = await ended({ bookingStatus: "confirmed", paymentStatus: "paid" });
+
+  const deleted = { lapsed, replaced, letGo, neverPaid, declined, noPayment, answeredLongAgo, neverAnsweredLongAgo, declinedAfterPending };
+  const kept = {
+    fresh, live, capturing, capturedLate, refundedLate, unansweredNow, answeredNow, neverAnswered, checkedByHost, neverAnsweredSince,
+    paidBefore, confirmed,
+  };
+  for (const [name, id] of Object.entries({ ...deleted, ...kept })) assert.ok(await stored(id), `${name} has details before`);
+
+  // Two runs at once delete each once (earlier tests' ended holds too).
+  const count = async () => Number((await env.pool.query("SELECT COUNT(*) FROM booking_guest_details")).rows[0].count);
+  const before = await count();
+  const runs = await Promise.all([jobs.runHoldExpiry(), jobs.runHoldExpiry()]);
+  for (const [name, id] of Object.entries(deleted)) assert.equal(await stored(id), undefined, `${name}: deleted`);
+  for (const [name, id] of Object.entries(kept)) assert.equal((await stored(id))?.phone, DETAILS.phone, `${name}: kept`);
+  assert.equal(runs[0].cancelled + runs[1].cancelled, 1, JSON.stringify(runs));
+  assert.equal(runs[0].guestDetailsDeleted + runs[1].guestDetailsDeleted, before - (await count()), JSON.stringify(runs));
+  assert.deepEqual(await jobs.runHoldExpiry(), { cancelled: 0, guestDetailsDeleted: 0 });
+
+  // The bookings stay; the host's list shows no details for them.
+  const statuses = (await env.pool.query("SELECT id, booking_status FROM bookings WHERE id = ANY($1::bigint[])", [Object.values(deleted)])).rows;
+  assert.deepEqual([...new Set(statuses.map((row) => row.booking_status))], ["cancelled"]);
+  assert.equal(statuses.length, Object.keys(deleted).length);
+  const listed = (await env.api("/api/bookings", { token: host.token })).json.bookings;
+  assert.equal(listed.find((b) => b.id === lapsed).guest_details, null);
+  assert.equal(listed.find((b) => b.id === fresh).guest_details.phone, DETAILS.phone);
 });
