@@ -1761,7 +1761,8 @@ export const getEmailAttention = async () => {
     `SELECT o.id, o.kind, o.booking_id, b.booking_number, b.booking_status, o.recipient, o.status, o.attempts, o.last_error,
             o.created_at, o.next_attempt_at
        FROM email_outbox o
-       JOIN bookings b ON b.id = o.booking_id
+       -- A payment email to the host may name no booking (#91).
+       LEFT JOIN bookings b ON b.id = o.booking_id
       WHERE (o.status = 'failed' OR (o.status = 'pending' AND o.last_error IS NOT NULL))
         AND o.created_at > NOW() - INTERVAL '90 days'
       ORDER BY o.created_at DESC, o.id DESC
@@ -2777,6 +2778,101 @@ export const getPaymentAttention = async ({ unansweredCaptureHours = UNANSWERED_
     captures: captures.rows.slice(0, limit),
     capturesTruncated: captures.rows.length > limit,
   };
+};
+
+// What the host accounts are emailed about (PLAN #91): what getPaymentAttention
+// lists, each told once to each host account (not an admin), by key:
+//   - a refund PayPal refused, once per attempt (a retry that fails again is
+//     told again), while some of it is still owed: not one the host has since
+//     made in PayPal (as the dashboard and retryRefund count it), nor one
+//     still pending (PayPal is working on it), nor while a refund made in
+//     PayPal since is still pending there (the dashboard says to wait for it).
+//     PayPal's only: the email tells the host to look in PayPal;
+//   - a PayPal event the site could not settle, but a refund of ours PayPal
+//     refused (`refund_failed`): its refund tells it. A dispute names no
+//     booking, so its email has none;
+//   - a capture call PayPal never answered in `unansweredCaptureHours` that
+//     the host has not checked, once per call.
+// Only those of the last `days` days: older ones are on the dashboard, and
+// email turned on later does not tell of last month. Returns how many were
+// queued (none while email is off). Each is asked again when its email is
+// sent (paymentAttentionNow).
+export const PAYMENT_ATTENTION_EMAIL_OUTCOMES = ATTENTION_EVENT_OUTCOMES.filter((outcome) => outcome !== "refund_failed");
+export const queuePaymentAttentionEmails = async (days, { unansweredCaptureHours = UNANSWERED_CAPTURE_RECHECK_HOURS } = {}) => {
+  if (!emailQueueOn) return 0;
+  const result = await pool.query(
+    `WITH items (item, booking_id, details, at) AS (
+       SELECT 'refund:' || r.id || ':' || r.attempt, r.booking_id,
+              jsonb_build_object('item', 'refund_failed', 'refundId', r.id, 'attempt', r.attempt, 'bookingNumber', b.booking_number,
+                                 'amountMinor', r.amount_minor - (${EXTERNAL_SINCE("succeeded")} - r.deducted_external_minor),
+                                 'currency', r.currency, 'refundKind', r.kind),
+              r.updated_at
+         FROM refunds r JOIN bookings b ON b.id = r.booking_id
+        WHERE r.status = 'failed' AND r.kind <> 'external' AND r.provider = 'paypal'
+          AND r.amount_minor - (${EXTERNAL_SINCE("succeeded")} - r.deducted_external_minor) > 0
+          AND ${EXTERNAL_SINCE("pending")} = 0
+          AND r.updated_at > NOW() - make_interval(days => $2)
+       UNION ALL
+       SELECT 'event:' || w.id, w.booking_id,
+              jsonb_build_object('item', 'event', 'eventId', w.id, 'eventType', w.event_type, 'outcome', w.outcome,
+                                 'bookingNumber', b.booking_number),
+              w.received_at
+         FROM webhook_events w LEFT JOIN bookings b ON b.id = w.booking_id
+        WHERE w.outcome = ANY($3::text[]) AND w.received_at > NOW() - make_interval(days => $2)
+       UNION ALL
+       SELECT 'capture:' || p.id || ':' || (p.metadata->>'capture_unanswered_at'), p.booking_id,
+              jsonb_build_object('item', 'unanswered_capture', 'paymentId', p.id, 'unansweredAt', p.metadata->>'capture_unanswered_at',
+                                 'bookingNumber', b.booking_number, 'orderId', p.provider_reference,
+                                 'amountMinor', p.amount_minor, 'currency', p.currency),
+              (p.metadata->>'capture_unanswered_at')::timestamptz
+         FROM payments p JOIN bookings b ON b.id = p.booking_id
+        WHERE ${NEVER_ANSWERED_CAPTURE}
+          AND (p.metadata->>'capture_unanswered_at')::timestamptz > NOW() - make_interval(days => $2)
+          AND p.metadata->>'capture_unanswered_dismissed_for' IS DISTINCT FROM p.metadata->>'capture_unanswered_at'
+     )
+     INSERT INTO email_outbox (kind, booking_id, recipient, dedupe_key, details)
+     SELECT 'host_payment_attention', i.booking_id, u.email, 'host_payment_attention:' || i.item || ':' || lower(u.email), i.details
+       FROM items i CROSS JOIN users u
+      WHERE u.role = 'host' AND position('@' IN u.email) > 1
+      ORDER BY i.at, i.item, u.id
+     ON CONFLICT (dedupe_key) DO NOTHING`,
+    [unansweredCaptureHours, days, PAYMENT_ATTENTION_EMAIL_OUTCOMES],
+  );
+  return result.rowCount;
+};
+
+// What a payment email to the host (queuePaymentAttentionEmails) tells, as it
+// stands when the email is sent, or null when it no longer needs the host:
+// the queue job and the sending run 15 minutes apart, a failed send is tried
+// again for hours, and the host may send it again days later (#91 review).
+//   - a refund: still refused at the same attempt, some of it still owed and
+//     no refund made in PayPal since still pending there. Gives
+//     { amountMinor }, what is owed now: a host may have refunded part of it
+//     in PayPal since;
+//   - a capture call: the same call, still unanswered and not checked;
+//   - an event: nothing on the site settles it. Always told.
+export const paymentAttentionNow = async (details, { unansweredCaptureHours = UNANSWERED_CAPTURE_RECHECK_HOURS } = {}) => {
+  if (details.item === "refund_failed") {
+    const result = await pool.query(
+      `SELECT r.amount_minor - (${EXTERNAL_SINCE("succeeded")} - r.deducted_external_minor) AS still_owed_minor
+         FROM refunds r
+        WHERE r.id = $1 AND r.status = 'failed' AND r.attempt = $2 AND ${EXTERNAL_SINCE("pending")} = 0`,
+      [details.refundId, details.attempt],
+    );
+    const owed = Number(result.rows[0]?.still_owed_minor ?? 0);
+    return owed > 0 ? { amountMinor: owed } : null;
+  }
+  if (details.item === "unanswered_capture") {
+    const result = await pool.query(
+      `SELECT 1 FROM payments p
+        WHERE p.id = $2 AND ${NEVER_ANSWERED_CAPTURE}
+          AND p.metadata->>'capture_unanswered_at' = $3
+          AND p.metadata->>'capture_unanswered_dismissed_for' IS DISTINCT FROM p.metadata->>'capture_unanswered_at'`,
+      [unansweredCaptureHours, details.paymentId, details.unansweredAt],
+    );
+    return result.rowCount > 0 ? {} : null;
+  }
+  return {};
 };
 
 // Stores a webhook event once. Returns the new row's id, or null when this

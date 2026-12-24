@@ -44,7 +44,7 @@ export default function EmailAttention({ reloadKey = 0 }) {
     setBusy(null);
     setMessage(
       res.ok
-        ? { kind: "ok", text: `${email.bookingNumber}: ${EMAIL_KIND_NAMES[email.kind] || email.kind}을(를) 다시 보내는 중입니다. 잠시 뒤 이 목록에서 사라지면 보냈거나(취소된 예약의 확정 메일은) 건너뛴 것입니다.` }
+        ? { kind: "ok", text: `${email.bookingNumber ?? "예약 없음"}: ${EMAIL_KIND_NAMES[email.kind] || email.kind}을(를) 다시 보내는 중입니다. 잠시 뒤 이 목록에서 사라지면 보냈거나(취소된 예약의 확정 메일은) 건너뛴 것입니다.` }
         : { kind: "error", text: `다시 보내지 못했습니다: ${res.data.error || "서버에 연결하지 못했습니다."}` },
     );
     // The send runs after the answer: look again once it has had a moment.
@@ -67,7 +67,9 @@ export default function EmailAttention({ reloadKey = 0 }) {
           <ul style={{ margin: 0, paddingLeft: "20px", display: "flex", flexDirection: "column", gap: "6px" }}>
             {emails.map((email) => (
               <li key={email.id}>
-                예약 {email.bookingNumber} · {EMAIL_KIND_NAMES[email.kind] || email.kind} → {email.recipient}
+                {/* A payment email to the host may name no booking (a dispute, #91). */}
+                {email.bookingNumber ? `예약 ${email.bookingNumber}` : "예약 없음"} · {EMAIL_KIND_NAMES[email.kind] || email.kind} →{" "}
+                {email.recipient}
                 {email.toHost ? " (호스트)" : ""}
                 {email.bookingStatus === "cancelled" ? " · 예약 취소됨" : ""} ·{" "}
                 {email.status === "failed" ? `실패 (${email.attempts}번 시도)` : `다시 시도 예정 ${formatTime(email.nextAttemptAt)}`}

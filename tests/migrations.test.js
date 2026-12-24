@@ -1914,6 +1914,43 @@ test("035: channel_recordings starts from the calendars' nights_recorded_from, c
   });
 });
 
+test("036: the outbox takes payment emails to the host, which alone may name no booking; no existing value changes (#91)", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("035"), ...quiet });
+    const guestId = (await pool.query(`INSERT INTO users (email, name, role) VALUES ('g@example.test', 'G', 'guest') RETURNING id`)).rows[0].id;
+    await pool.query("INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('v', 'V', 180, 4)");
+    const bookingId = (
+      await pool.query(
+        `INSERT INTO bookings (booking_number, villa_id, guest_id, check_in_date, check_out_date, nights,
+           price_per_night, total_amount, payment_status, booking_status)
+         VALUES ('BK-1', 'v', $1, '2031-07-01', '2031-07-03', 2, 180, 360, 'paid', 'confirmed') RETURNING id`,
+        [guestId],
+      )
+    ).rows[0].id;
+    const queue = (kind, key, booking = bookingId) =>
+      pool.query("INSERT INTO email_outbox (kind, booking_id, recipient, dedupe_key) VALUES ($1, $2, 'h@example.test', $3)", [kind, booking, key]);
+    for (const kind of ["booking_confirmed", "host_new_booking", "message_to_host", "pre_arrival"]) await queue(kind, `${kind}:1`);
+    const refused = (error) => error.code === "23514";
+    await assert.rejects(queue("host_payment_attention", "early"), refused, "not before 036");
+    await assert.rejects(queue("booking_confirmed", "no booking", null), (error) => error.code === "23502", "a booking before 036");
+    const before = await snapshot(pool);
+
+    assert.deepEqual((await runMigrations(pool, { dir: await migrationsUpTo("036"), ...quiet })).applied, ["036_payment_attention_email.sql"]);
+    const after = await snapshot(pool);
+    for (const table of Object.keys(before)) {
+      assert.deepEqual(sameColumnsAs(after[table], before[table]), before[table], `${table}: no earlier value changes`);
+    }
+
+    await queue("host_payment_attention", "host_payment_attention:refund:1:0:h@example.test");
+    await queue("host_payment_attention", "host_payment_attention:event:1:h@example.test", null);
+    for (const kind of ["booking_confirmed", "host_new_booking", "message_to_guest", "refund_sent"]) {
+      await assert.rejects(queue(kind, `${kind}:none`, null), refused, `${kind} names its booking`);
+    }
+    await assert.rejects(queue("newsletter", "n"), refused, "booking and payment emails only");
+    await queue("message_to_guest", "message_to_guest:1");
+  });
+});
+
 test("028 stops, changing nothing, when two accounts differ only in letter case (#90)", async () => {
   await withDatabase(async (pool) => {
     await runMigrations(pool, { dir: await migrationsUpTo("027"), ...quiet });
@@ -1966,6 +2003,7 @@ const PINNED_CHECKSUMS = {
   "033_exchange_rates.sql": "a3ae9ba0b5f3e44bc8aa04ac43d48dbae50a02c1734491319c40accce5f283bf",
   "034_channel_nights.sql": "e632450250bf57b39dbc6fcc378b3b7f7a5cfb0ef5946f4fa1874027ac8842ae",
   "035_channel_coverage.sql": "c0364799acb11c511889fa127f63b6de1193aa8e9b6670aaaea67f2f4b9a3148",
+  "036_payment_attention_email.sql": "314deca9e98aa81d84cfbca335c64608eef16e0138c36cae8b563c891c136e44",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {
