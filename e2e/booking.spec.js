@@ -266,6 +266,42 @@ test("a search when the villa list could not load says so", async ({ page }) => 
   await expect(page.getByText(/Our villas sleep up to/)).toHaveCount(0);
 });
 
+// On a phone the search form kept its four columns side by side, so the heading
+// and the check-in date ran off the screen (#185). Stacked, the form is taller:
+// the photo behind it has to grow with it.
+test("the home page's search fits a phone's screen (#185)", async ({ page }) => {
+  const hero = page.locator("section").first();
+  const form = searchForm(page);
+  const parts = {
+    heading: hero.getByRole("heading", { level: 1 }),
+    form,
+    "check in": form.locator('input[type="date"]').nth(0),
+    "check out": form.locator('input[type="date"]').nth(1),
+    guests: form.locator("select"),
+    check: form.getByRole("button", { name: "Check", exact: true }),
+  };
+  for (const [width, height] of [[360, 640], [390, 844], [768, 1024]]) {
+    await page.setViewportSize({ width, height });
+    await page.goto("/");
+    await expect(parts.check).toBeEnabled();
+    for (const [name, part] of Object.entries(parts)) {
+      const box = await part.boundingBox();
+      expect(box.x, `${name} starts on a ${width}px screen`).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width, `${name} ends on a ${width}px screen`).toBeLessThanOrEqual(width);
+    }
+    const heroBox = await hero.boundingBox();
+    const badgeBox = await hero.getByText("Twin Sanctuary").boundingBox();
+    const formBox = await form.boundingBox();
+    expect(badgeBox.y, `the text starts on the photo at ${width}px`).toBeGreaterThanOrEqual(heroBox.y);
+    expect(formBox.y + formBox.height, `the form ends on the photo at ${width}px`).toBeLessThanOrEqual(heroBox.y + heroBox.height);
+  }
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  const checkIn = addDays(todayInVillaTz(), 60);
+  await searchFor(page, checkIn, addDays(checkIn, 2));
+  await expect(villaCard(page).getByText("Available for your dates")).toBeVisible();
+});
+
 // The footer's phone number and Instagram and Facebook links come from the
 // host's settings (#128): none until the host gives them, then on every page,
 // and none again once emptied.
