@@ -306,6 +306,8 @@ test("the host gives the footer's phone number and social pages", async ({ page 
   await page.goto("/");
   await expect(phoneLink).toHaveText("+62 812-3456-7890");
   await expect(phoneLink).toHaveAttribute("href", "tel:+6281234567890");
+  // With the contact details, by the account's name (#181).
+  await expect(footer.getByRole("listitem").filter({ has: page.getByRole("link", { name: "Instagram" }) })).toHaveText("@sentilow.bali");
   await expect(instagram).toHaveAttribute("href", "https://www.instagram.com/sentilow.bali");
   await expect(instagram).toHaveAttribute("target", "_blank");
   await expect(facebook).toHaveAttribute("href", "https://www.facebook.com/sentilowbali");

@@ -5,7 +5,7 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { startTestEnv } from "./helpers/testEnv.js";
-import { DEFAULT_CONTACT_EMAIL, HOUSE_RULES_MAX, HOUSE_RULE_MAX_LENGTH } from "../lib/site.js";
+import { DEFAULT_CONTACT_EMAIL, HOUSE_RULES_MAX, HOUSE_RULE_MAX_LENGTH, instagramHandle } from "../lib/site.js";
 
 let env;
 let host;
@@ -166,4 +166,24 @@ test("the settings come back if their row is gone", async () => {
   assert.equal(saved.status, 200, saved.text);
   assert.deepEqual((await read()).json, { contactEmail: "stay@example.test", houseRules: ["No pets."], ...NO_LINKS });
   assert.equal((await env.pool.query("SELECT count(*)::int AS n FROM site_settings")).rows[0].n, 1);
+});
+
+// The footer's Contact list names the Instagram account (#181).
+test("the Instagram account's name is read from the address the host gave", () => {
+  for (const [url, handle] of [
+    ["https://www.instagram.com/villasentilow", "@villasentilow"],
+    ["https://instagram.com/villasentilow/", "@villasentilow"],
+    // As the app's share button copies it.
+    ["https://www.instagram.com/villasentilow?igsh=abc123&utm_source=qr", "@villasentilow"],
+    ["https://www.instagram.com/sentilow.bali_2", "@sentilow.bali_2"],
+    // No account to name: the site's own page, a post, not a user name.
+    ["https://www.instagram.com/", null],
+    ["https://www.instagram.com/p/Cxyz123/", null],
+    ["https://www.instagram.com/villa%20sentilow", null],
+    [`https://www.instagram.com/${"a".repeat(31)}`, null],
+    ["", null],
+    ["not a page", null],
+  ]) {
+    assert.equal(instagramHandle(url), handle, url);
+  }
 });
