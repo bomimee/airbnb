@@ -19,6 +19,9 @@ test("commands that use the database in .env are recognised, quoted or not (#125
     'node "scripts/migrate.mjs"',
     "node --env-file=.env scripts/create-host.mjs",
     "node.exe C:/app/scripts/move-photos-to-storage.mjs --apply",
+    "npm run copy-photos",
+    'npm run "copy-photos"',
+    "node scripts/copy-photos-to-local.mjs",
     "npm run close-account -- --email guest@example.test",
     'npm run "close-account" -- --email guest@example.test --apply',
     "node scripts/close-account.mjs --email guest@example.test",
@@ -34,6 +37,7 @@ test("commands that use the database in .env are recognised, quoted or not (#125
     "git add scripts/create-host.mjs",
     "node --test tests/accountClose.test.js",
     "npx eslint scripts/close-account.mjs",
+    "npx eslint scripts/copy-photos-to-local.mjs",
   ]) {
     assert.equal(touchesEnvDb(cmd), false, cmd);
   }
