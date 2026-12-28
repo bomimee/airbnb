@@ -306,6 +306,8 @@ test("the host gives the footer's phone number and social pages", async ({ page 
   await page.goto("/");
   await expect(phoneLink).toHaveText("+62 812-3456-7890");
   await expect(phoneLink).toHaveAttribute("href", "tel:+6281234567890");
+  // With the contact details, by the account's name (#181).
+  await expect(footer.getByRole("listitem").filter({ has: page.getByRole("link", { name: "Instagram" }) })).toHaveText("@sentilow.bali");
   await expect(instagram).toHaveAttribute("href", "https://www.instagram.com/sentilow.bali");
   await expect(instagram).toHaveAttribute("target", "_blank");
   await expect(facebook).toHaveAttribute("href", "https://www.facebook.com/sentilowbali");
@@ -323,6 +325,74 @@ test("the host gives the footer's phone number and social pages", async ({ page 
   await expect(phoneLink).toHaveCount(0);
   await expect(instagram).toHaveCount(0);
   await expect(facebook).toHaveCount(0);
+});
+
+// The host's booking list (#183): this site's bookings and other channels'
+// stays, by check-in date, narrowed to a booking site and to dates. Both
+// answers are set here, so other tests' bookings do not change the list.
+test("the host narrows the booking list to a site and dates", async ({ page }) => {
+  const direct = (id, checkIn, checkOut, status) => ({
+    id,
+    booking_number: `BK-LIST${id}`,
+    villa_id: "sunrise",
+    check_in_date: checkIn,
+    check_out_date: checkOut,
+    guests: 2,
+    total_amount: "300.00",
+    guest_email: `guest${id}@example.test`,
+    guest_details: null,
+    booking_status: status,
+    hold_lapsed: false,
+  });
+  const answerWith = (json) => async (route) => {
+    if (route.request().method() !== "GET") return route.fallback();
+    return route.fulfill({ response: await route.fetch(), json });
+  };
+  await page.route("**/api/bookings", answerWith({
+    bookings: [direct(1, "2027-03-10", "2027-03-12", "confirmed"), direct(2, "2027-01-05", "2027-01-08", "cancelled")],
+  }));
+  await page.route("**/api/host/channel-stays", answerWith({
+    stays: [
+      { villaId: "sunset", site: "airbnb", channel: "Airbnb Sunset", checkIn: "2027-02-01", checkOut: "2027-02-04" },
+      { villaId: "sunrise", site: "booking", channel: "Booking.com", checkIn: "2027-01-30", checkOut: "2027-02-02" },
+    ],
+  }));
+
+  await page.goto("/");
+  await page.getByRole("button", { name: "Sign In", exact: true }).first().click();
+  const signIn = page.locator("form").filter({ has: page.getByLabel("Password", { exact: true }) });
+  await signIn.getByLabel("Email", { exact: true }).fill(HOST.email);
+  await signIn.getByLabel("Password", { exact: true }).fill(HOST.password);
+  await signIn.getByRole("button", { name: "Sign In", exact: true }).click();
+  await expect(signIn).toBeHidden();
+  await page.goto("/host");
+
+  const list = page.getByRole("region", { name: "All Platform Bookings" });
+  const stays = list.getByRole("listitem");
+  const [march, january] = [/2027-03-10 to 2027-03-12/, /2027-01-05 to 2027-01-08/];
+  const [airbnb, booking] = [/Airbnb[^]*2027-02-01 to 2027-02-04/, /Booking\.com[^]*2027-01-30 to 2027-02-02/];
+  await expect(stays).toHaveText([january, booking, airbnb, march]);
+  await list.getByLabel("Order").selectOption("latest");
+  await expect(stays).toHaveText([march, airbnb, booking, january]);
+  await list.getByLabel("Order").selectOption("earliest");
+
+  await list.getByRole("button", { name: "Airbnb" }).click();
+  await expect(stays).toHaveText([airbnb]);
+  await list.getByRole("button", { name: "Booking.com" }).click();
+  await expect(stays).toHaveText([booking]);
+  await list.getByRole("button", { name: "Villa website" }).click();
+  await expect(stays).toHaveText([january, march]);
+  await list.getByRole("button", { name: "All sites" }).click();
+
+  // February: a stay from the end of January has a night in it.
+  await list.getByLabel("Staying from").fill("2027-02-01");
+  await list.getByLabel("to", { exact: true }).fill("2027-02-28");
+  await expect(stays).toHaveText([booking, airbnb]);
+  await expect(list.getByText("2 of 4 bookings")).toBeVisible();
+  await list.getByRole("button", { name: "Villa website" }).click();
+  await expect(list.getByText("No bookings match these filters.")).toBeVisible();
+  await list.getByRole("button", { name: "Clear filters" }).click();
+  await expect(stays).toHaveCount(4);
 });
 
 test("the host reads the revenue report and downloads it as a CSV", async ({ page }) => {

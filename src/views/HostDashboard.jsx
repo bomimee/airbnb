@@ -8,6 +8,7 @@ import PaymentAttention from "../components/PaymentAttention";
 import EmailAttention from "../components/EmailAttention";
 import ProxyCheck from "../components/ProxyCheck";
 import MessageInbox from "../components/MessageInbox";
+import PlatformBookings from "../components/PlatformBookings";
 import RefundHistory from "../components/RefundHistory";
 import RevenueReport from "../components/RevenueReport";
 import {
@@ -16,15 +17,11 @@ import {
   DollarSign,
   Calendar,
   Sliders,
-  Ban,
   LayoutDashboard,
   Edit3,
 } from "lucide-react";
 import { dayOfMonth, firstOfMonth, monthGrid, monthParts, todayInVillaTz } from "../../lib/dates.js";
-import { countryName, whatsappLink } from "../../lib/guestDetails.js";
-import { previewOf } from "../../lib/messages.js";
 import { occupancyPercent } from "../../lib/revenueReport.js";
-import { bookingPath } from "../utils/paths";
 import { formatUsd } from "../utils/villaHelpers";
 
 export default function HostDashboard() {
@@ -32,7 +29,6 @@ export default function HostDashboard() {
   const { villaIds, villaConfigs } = useVillas();
   const {
     bookings,
-    bookingsStatus,
     blockedDates,
     importedDates,
     blockedDatesLoading,
@@ -173,25 +169,6 @@ export default function HostDashboard() {
   );
   const totalBookingsCount = paidBookings.length;
   const pendingCount = bookings.filter((b) => b.status === "Pending").length;
-
-  const statusStyles = {
-    Confirmed: {
-      backgroundColor: "rgba(19, 46, 39, 0.1)",
-      color: "var(--primary)",
-    },
-    Pending: {
-      backgroundColor: "rgba(37, 99, 235, 0.1)",
-      color: "#2563EB",
-    },
-    Completed: {
-      backgroundColor: "rgba(19, 46, 39, 0.1)",
-      color: "var(--secondary)",
-    },
-    Cancelled: {
-      backgroundColor: "rgba(231, 111, 81, 0.1)",
-      color: "var(--accent)",
-    },
-  };
 
   // Custom calendar days generation
   const monthNames = [
@@ -795,192 +772,7 @@ export default function HostDashboard() {
             </div>
 
             {/* Guest Reservations List */}
-            <div className="card" style={{ gridColumn: "span 2" }}>
-              <h3
-                style={{
-                  fontSize: "20px",
-                  marginBottom: "24px",
-                  borderBottom: "1px solid var(--gray-200)",
-                  paddingBottom: "12px",
-                }}
-              >
-                All Platform Bookings
-              </h3>
-
-              <div
-                style={{
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "16px",
-                }}
-              >
-                {bookings.length === 0 ? (
-                  <p
-                    style={{
-                      color: "var(--gray-500)",
-                      textAlign: "center",
-                      padding: "20px",
-                    }}
-                  >
-                    {bookingsStatus === "error"
-                      ? "Could not load bookings. Please refresh the page."
-                      : bookingsStatus === "ready"
-                        ? "No bookings on the platform."
-                        : "Loading bookings..."}
-                  </p>
-                ) : (
-                  bookings.map((booking) => {
-                    const isConfirmed = booking.status === "Confirmed";
-                    const badgeStyle =
-                      statusStyles[booking.status] || statusStyles.Cancelled;
-
-                    return (
-                      <div
-                        key={booking.id}
-                        style={{
-                          padding: "16px 20px",
-                          border: "1px solid var(--gray-200)",
-                          borderRadius: "var(--border-radius-md)",
-                          backgroundColor: "var(--neutral-white)",
-                          display: "flex",
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                        }}
-                      >
-                        <div>
-                          <div
-                            className="flex align-center gap-2"
-                            style={{ marginBottom: "6px" }}
-                          >
-                            <span
-                              style={{
-                                padding: "2px 8px",
-                                borderRadius: "10px",
-                                fontSize: "10.5px",
-                                fontWeight: "bold",
-                                ...badgeStyle,
-                              }}
-                            >
-                              {booking.status}
-                            </span>
-                            <Link
-                              to={bookingPath(booking.bookingNumber)}
-                              style={{
-                                fontSize: "12px",
-                                color: "var(--gray-500)",
-                              }}
-                            >
-                              {booking.bookingNumber}
-                            </Link>
-                          </div>
-
-                          <strong
-                            style={{
-                              fontSize: "16px",
-                              color: "var(--primary)",
-                              display: "block",
-                            }}
-                          >
-                            {booking.villaName}
-                          </strong>
-
-                          <div
-                            style={{
-                              fontSize: "13px",
-                              color: "var(--gray-800)",
-                              marginTop: "4px",
-                            }}
-                          >
-                            Guest Email: <strong>{booking.userEmail}</strong>
-                          </div>
-
-                          {/* Who is coming (PLAN P4-5), as the guest gave it. */}
-                          {booking.guestDetails ? (
-                            <div style={{ fontSize: "13px", color: "var(--gray-800)", marginTop: "4px", lineHeight: 1.6 }}>
-                              Lead guest: <strong>{booking.guestDetails.leadGuestName}</strong> ·{" "}
-                              {countryName(booking.guestDetails.nationality)}
-                              <br />
-                              Phone:{" "}
-                              <a href={`tel:${booking.guestDetails.phone.replace(/[^+\d]/g, "")}`}>{booking.guestDetails.phone}</a> ·{" "}
-                              <a href={whatsappLink(booking.guestDetails.phone)} target="_blank" rel="noopener noreferrer">
-                                WhatsApp
-                              </a>
-                              {" · "}Arrival: {booking.guestDetails.arrivalTime ? `${booking.guestDetails.arrivalTime} (Bali time)` : "not given"}
-                              {booking.guestDetails.specialRequests && (
-                                <div style={{ color: "var(--gray-600)", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
-                                  Requests: {previewOf(booking.guestDetails.specialRequests)}
-                                </div>
-                              )}
-                            </div>
-                          ) : (
-                            <div style={{ fontSize: "12.5px", color: "var(--gray-500)", marginTop: "2px" }}>
-                              {booking.status === "Cancelled" ? "No guest details" : "No guest details yet"}
-                            </div>
-                          )}
-
-                          <div
-                            style={{
-                              fontSize: "12.5px",
-                              color: "var(--gray-500)",
-                              marginTop: "2px",
-                            }}
-                          >
-                            Dates: {booking.checkIn} to {booking.checkOut}
-                          </div>
-                        </div>
-
-                        <div
-                          style={{
-                            textAlign: "right",
-                            display: "flex",
-                            flexDirection: "column",
-                            gap: "10px",
-                            alignItems: "flex-end",
-                          }}
-                        >
-                          <div>
-                            <span
-                              style={{
-                                fontSize: "11px",
-                                color: "var(--gray-500)",
-                                display: "block",
-                              }}
-                            >
-                              REVENUE
-                            </span>
-                            <strong
-                              style={{
-                                fontSize: "18px",
-                                color: "var(--primary)",
-                              }}
-                            >
-                              ${booking.totalPrice}
-                            </strong>
-                          </div>
-
-                          {isConfirmed && (
-                            <button
-                              className="btn btn-danger"
-                              onClick={() => confirmHostCancel(booking)}
-                              style={{
-                                padding: "6px 12px",
-                                fontSize: "11px",
-                                display: "flex",
-                                alignItems: "center",
-                                gap: "4px",
-                                borderRadius: "6px",
-                              }}
-                            >
-                              <Ban size={12} /> Cancel Booking
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            </div>
+            <PlatformBookings onCancel={confirmHostCancel} />
           </div>
 
           <ChannelCalendars villaId={activeVillaTab} villaName={villaNames[activeVillaTab] || activeVillaTab} />

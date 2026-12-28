@@ -117,8 +117,8 @@ function SiteSettingsForm({ saved, onSave, onEdit }) {
           }}
         />
         <p style={help}>
-          푸터의 Instagram 아이콘이 이 주소를 새 탭으로 엽니다. 브라우저 주소창의 주소를 붙여 넣으세요. 비워 두면 아이콘이
-          나오지 않습니다.
+          푸터의 Contact에 계정 이름(@...)으로 나오고, 누르면 이 주소가 새 탭으로 열립니다. 브라우저 주소창의 주소를 붙여
+          넣으세요. 비워 두면 나오지 않습니다.
         </p>
       </div>
       <div className="form-group">
