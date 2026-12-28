@@ -628,6 +628,26 @@ export const getAllBookings = async () => {
   }));
 };
 
+// What channel calendars have given, for the host's booking list (PLAN #183,
+// lib/hostBookingList.js channelStays): the nights they block, those recorded
+// as passed, and the calendars. One statement, so a sync in between is seen
+// whole or not at all. A calendar's address is a secret of the host's: it is
+// read here to tell which site it is, and not sent on.
+export const getChannelStayRows = async () => {
+  const result = await pool.query(
+    `SELECT
+       (SELECT COALESCE(json_agg(json_build_object('villa_id', villa_id, 'source', source, 'external_uid', external_uid,
+                                                   'start_date', start_date, 'end_date', end_date) ORDER BY id), '[]')
+          FROM availability_blocks WHERE source LIKE 'ical:%') AS blocks,
+       (SELECT COALESCE(json_agg(json_build_object('villa_id', villa_id, 'source', source, 'external_uid', external_uid,
+                                                   'night', night) ORDER BY villa_id, source, night), '[]')
+          FROM channel_nights) AS nights,
+       (SELECT COALESCE(json_agg(json_build_object('id', id, 'name', name, 'url', url) ORDER BY id), '[]')
+          FROM external_calendars) AS calendars`,
+  );
+  return result.rows[0];
+};
+
 // The bookings that hold their nights; the one place this is defined.
 // Confirmed bookings, and pending ones while their payment hold lasts (P1-4).
 // A pending row whose hold lapsed is free here even before cancelHoldsThatLapsed

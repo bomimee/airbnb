@@ -8,6 +8,7 @@ import {
   deleteExternalCalendar,
   ensureIcalExportToken,
   getAllBlockedDates,
+  getChannelStayRows,
   getExportRanges,
   getExternalCalendar,
   getHostCalendarHolds,
@@ -24,6 +25,7 @@ import {
 import { calendarDays } from "../lib/availability.js";
 import { EMPTY_FEED_HELD, SYNC_INTERVAL_MINUTES, syncExternalCalendar } from "../lib/channelSync.js";
 import { todayInVillaTz } from "../lib/dates.js";
+import { channelStays } from "../lib/hostBookingList.js";
 import { hostCalendarDays } from "../lib/hostCalendar.js";
 import { isAnswerError } from "../lib/httpErrors.js";
 import { buildCalendar, exportUid, icalTimestamp } from "../lib/ical.js";
@@ -344,6 +346,18 @@ router.get("/api/properties/:villaId/calendar", async (req, res) => {
     }
     console.error("Calendar failed:", errorForLog(error));
     res.status(500).json({ error: "Failed to load calendar" });
+  }
+});
+
+// The stays read from other channels' calendars, for the host's booking list
+// next to this site's bookings (PLAN #183): the villa, the booking site, the
+// calendar's name and the dates, all a calendar tells. Hosts and admins only.
+router.get("/api/host/channel-stays", authenticate, requireRole("host", "admin"), async (req, res) => {
+  try {
+    res.json({ stays: channelStays(await getChannelStayRows()) });
+  } catch (error) {
+    console.error("Failed to load channel stays:", errorForLog(error));
+    res.status(500).json({ error: "Failed to load other channels' stays" });
   }
 });
 
