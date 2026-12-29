@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import { createPortal } from "react-dom";
 import { useNavigate, useParams } from "react-router";
 import { useAuth, useBookings, useVillas } from "../context/contexts";
 import { bookingCalendarPath } from "../utils/paths";
@@ -367,7 +368,9 @@ export default function VillaDetails({ onOpenAuth }) {
       </div>
 
       {/* 모달 */}
-      {showPhotoModal && (
+      {/* On the body: inside the page's container, which keeps a transform from
+          its entrance animation, it would cover the container only (#189). */}
+      {showPhotoModal && createPortal(
         <div
           className="villa-photo-modal"
           role="dialog"
@@ -383,6 +386,8 @@ export default function VillaDetails({ onOpenAuth }) {
             zIndex: 1000,
             display: "flex",
             flexDirection: "column",
+            alignItems: "stretch",
+            padding: 0,
             overflow: "hidden", // 사진 영역 스크롤을 위해 차단
           }}
         >
@@ -522,7 +527,8 @@ export default function VillaDetails({ onOpenAuth }) {
               </div>
             ))}
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
 
       {/* Space Sections */}

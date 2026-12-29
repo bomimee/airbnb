@@ -404,6 +404,33 @@ test("the villa's photos are downloaded as the guest gets to them (#188)", async
   }
 });
 
+// The window with all the villa's photos opened inside the page's own width,
+// under the site's header, with its close button in the middle (#189).
+test("the window with all the villa's photos covers the screen (#189)", async ({ page }) => {
+  await givePhotos(page, { inNoSpace: [11, 12, 13, 14, 15], inSpaces: { Pool: [21, 22, 23] } });
+  for (const [width, height] of [[1600, 900], [390, 844]]) {
+    await page.setViewportSize({ width, height });
+    await page.goto("/villas/sunrise");
+    await page.getByText("Show all 9 photos", { exact: true }).click();
+    const all = page.getByRole("dialog");
+    await expect(all.getByText("9 photos", { exact: true })).toBeVisible();
+    expect(await all.boundingBox(), `at ${width}px`).toEqual({ x: 0, y: 0, width, height });
+    // Over the site's header too: what is at the top of the screen is the window.
+    expect(await page.evaluate(() => Boolean(document.elementFromPoint(20, 20)?.closest('[role="dialog"]')))).toBe(true);
+
+    const count = await all.getByText("9 photos", { exact: true }).boundingBox();
+    expect(count.x, `the count is on the left at ${width}px`).toBeLessThan(40);
+    const close = all.getByRole("button", { name: "Close photo viewer" });
+    const box = await close.boundingBox();
+    expect(width - (box.x + box.width), `the close button is on the right at ${width}px`).toBeGreaterThanOrEqual(0);
+    expect(width - (box.x + box.width), `the close button is on the right at ${width}px`).toBeLessThan(40);
+    await close.click();
+    await expect(all).toBeHidden();
+    await page.unrouteAll({ behavior: "wait" });
+    await givePhotos(page, { inNoSpace: [11, 12, 13, 14, 15], inSpaces: { Pool: [21, 22, 23] } });
+  }
+});
+
 // The footer's phone number and Instagram and Facebook links come from the
 // host's settings (#128): none until the host gives them, then on every page,
 // and none again once emptied.
