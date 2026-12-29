@@ -216,7 +216,7 @@ test("on a database the old boot code built, the runner succeeds, keeps every ro
     await pool.query(`INSERT INTO property_sections (property_id, section_key, section_name) VALUES ($1, 'pool', 'Pool')`, [
       property.rows[0].id,
     ]);
-    await pool.query(`INSERT INTO property_photos (property_id, image_url, is_cover) VALUES ($1, 'data:image/png;base64,AA', TRUE)`, [
+    await pool.query(`INSERT INTO property_photos (property_id, image_url, is_cover) VALUES ($1, 'https://photos.example.test/a.jpg', TRUE)`, [
       property.rows[0].id,
     ]);
     const booking = await pool.query(
@@ -1951,6 +1951,37 @@ test("036: the outbox takes payment emails to the host, which alone may name no 
   });
 });
 
+test("037: property_photos keeps addresses only; it stops, changing nothing, while a photo is held in the database (#112)", async () => {
+  await withDatabase(async (pool) => {
+    await runMigrations(pool, { dir: await migrationsUpTo("036"), ...quiet });
+    const propertyId = (
+      await pool.query(`INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ('sunrise', 'Sunrise', 180, 4) RETURNING id`)
+    ).rows[0].id;
+    const add = async (url) =>
+      (await pool.query("INSERT INTO property_photos (property_id, image_url) VALUES ($1, $2) RETURNING id", [propertyId, url])).rows[0].id;
+    await add("https://res.cloudinary.com/c/image/upload/v1/sentilow/a.jpg");
+    const held = await add("data:image/png;base64,AA");
+    const before = await snapshot(pool);
+
+    const dir = await migrationsUpTo("037");
+    await assert.rejects(runMigrations(pool, { dir, ...quiet }), /1 photo\(s\)[\s\S]*npm run move-photos[\s\S]*Nothing was changed/);
+    assert.deepEqual(await snapshot(pool), before);
+    assert.equal((await appliedVersions(pool)).at(-1), "036");
+
+    await pool.query("UPDATE property_photos SET image_url = $2 WHERE id = $1", [held, "https://res.cloudinary.com/c/image/upload/v1/sentilow/b.png"]);
+    const moved = await snapshot(pool);
+    assert.deepEqual((await runMigrations(pool, { dir, ...quiet })).applied, ["037_photo_addresses_only.sql"]);
+    assert.deepEqual(await snapshot(pool), moved, "no value changes");
+
+    const refused = (error) => error.code === "23514" && error.constraint === "property_photos_address_only";
+    for (const url of ["data:image/png;base64,AA", "data:,", "DATA:image/png;base64,AA", " \n data:image/png;base64,AA"]) {
+      await assert.rejects(add(url), refused, JSON.stringify(url));
+    }
+    await assert.rejects(pool.query("UPDATE property_photos SET image_url = 'data:image/png;base64,AA' WHERE id = $1", [held]), refused);
+    await add("https://res.cloudinary.com/c/image/upload/v1/sentilow/data:c.jpg");
+  });
+});
+
 test("028 stops, changing nothing, when two accounts differ only in letter case (#90)", async () => {
   await withDatabase(async (pool) => {
     await runMigrations(pool, { dir: await migrationsUpTo("027"), ...quiet });
@@ -2004,6 +2035,7 @@ const PINNED_CHECKSUMS = {
   "034_channel_nights.sql": "e632450250bf57b39dbc6fcc378b3b7f7a5cfb0ef5946f4fa1874027ac8842ae",
   "035_channel_coverage.sql": "c0364799acb11c511889fa127f63b6de1193aa8e9b6670aaaea67f2f4b9a3148",
   "036_payment_attention_email.sql": "314deca9e98aa81d84cfbca335c64608eef16e0138c36cae8b563c891c136e44",
+  "037_photo_addresses_only.sql": "03661fa772cbb1202b7a2568023df90c1180424ab8ce2545a7fcd5e88b8dd99b",
 };
 
 test("migration files match their pinned checksums, and every file is pinned", async () => {

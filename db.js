@@ -3665,6 +3665,11 @@ export const pointPhotoAtStorage = async ({ id, dataUrl, imageUrl, storageKey })
 // Villas in villa_configs but not yet in properties get a properties row, and
 // their photos and space sections from the config (once). Runs on every boot
 // and on POST /api/admin/migrate; `migrated` counts the villas copied now.
+// A photo the config holds itself (a data URL) stays in villa_configs only:
+// property_photos takes addresses (037, PLAN #112), and an insert it refuses
+// here would keep the server from starting.
+const isPhotoAddress = (url) => !/^\s*data:/i.test(url);
+
 export const migrateVillaConfigsToNewTables = async () => {
   const configsResult = await pool.query("SELECT villa_id, config FROM villa_configs");
   const client = await pool.connect();
@@ -3703,8 +3708,14 @@ export const migrateVillaConfigsToNewTables = async () => {
       // added each photo again (property_photos has no unique key, #67).
       if (propertyResult.rows.length === 0) continue;
       const propertyId = propertyResult.rows[0].id;
+      let notCopied = 0;
+      const canCopy = (url) => {
+        if (isPhotoAddress(url)) return true;
+        notCopied += 1;
+        return false;
+      };
 
-      if (config.image) {
+      if (config.image && canCopy(config.image)) {
         await client.query(
           `INSERT INTO property_photos (property_id, image_url, is_cover, sort_order)
            VALUES ($1, $2, TRUE, 0)`,
@@ -3713,7 +3724,7 @@ export const migrateVillaConfigsToNewTables = async () => {
       }
 
       let sortOrder = 1;
-      for (const imgUrl of (config.gallery || [])) {
+      for (const imgUrl of (config.gallery || []).filter(canCopy)) {
         await client.query(
           `INSERT INTO property_photos (property_id, image_url, is_cover, sort_order)
            VALUES ($1, $2, FALSE, $3)`,
@@ -3733,7 +3744,7 @@ export const migrateVillaConfigsToNewTables = async () => {
         const sectionId = sectionResult.rows[0].id;
 
         let photoOrder = 1;
-        for (const photo of (section.photos || [])) {
+        for (const photo of (section.photos || []).filter(canCopy)) {
           await client.query(
             `INSERT INTO property_photos (property_id, section_id, image_url, is_cover, sort_order)
              VALUES ($1, $2, $3, FALSE, $4)`,
@@ -3742,6 +3753,11 @@ export const migrateVillaConfigsToNewTables = async () => {
         }
       }
 
+      if (notCopied > 0) {
+        console.log(
+          `[Migration] ${villa_id}: ${notCopied} photo(s) held in villa_configs were not copied (the site keeps photo addresses only). Add them again on the host's villa content page.`,
+        );
+      }
       migrated++;
     }
 

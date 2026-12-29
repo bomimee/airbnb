@@ -224,7 +224,9 @@ test("a removed photo is removed from Cloudinary too; a failure there leaves the
 
   // A photo from before (no storage id) is only removed from the database.
   const propertyId = await propertyIdOf(villaId);
-  const old = (await env.pool.query("INSERT INTO property_photos (property_id, image_url) VALUES ($1, $2) RETURNING id", [propertyId, jpeg])).rows[0];
+  const old = (
+    await env.pool.query("INSERT INTO property_photos (property_id, image_url) VALUES ($1, 'https://photos.example.test/old.jpg') RETURNING id", [propertyId])
+  ).rows[0];
   const destroyedBefore = cloud.destroyed.length;
   assert.equal((await asHost(`/api/properties/${villaId}/photos/${old.id}`, { method: "DELETE" })).status, 200);
   await server.mailSettled();
@@ -365,7 +367,13 @@ test("villa content: saved field by field, without photos; unknown fields refuse
   assert.equal((await env.api("/api/villa-configs", { method: "PUT", token: guest.token, body: { configs: {} } })).status, 403);
 });
 
-test("moving the photos held in the database to Cloudinary", async () => {
+test("moving the photos held in the database to Cloudinary", async (t) => {
+  // The move runs before 037 (#112), which allows no such photo from then on.
+  await env.pool.query("ALTER TABLE property_photos DROP CONSTRAINT property_photos_address_only");
+  t.after(async () => {
+    await env.pool.query("DELETE FROM property_photos WHERE image_url LIKE 'data:%'");
+    await env.pool.query("ALTER TABLE property_photos ADD CONSTRAINT property_photos_address_only CHECK (image_url !~* '^\\s*data:')");
+  });
   const villa = await env.seedVilla();
   const propertyId = await propertyIdOf(villa);
   const insert = async (imageUrl) =>
