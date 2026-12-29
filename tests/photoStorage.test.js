@@ -7,9 +7,7 @@
 //   - without Cloudinary settings, adding photos is refused (503) and the site
 //     still shows the photos it has;
 //   - the villa content page saves its fields only (checked, under 1 MB, #99):
-//     the old photo fields are ignored, unknown fields refused;
-//   - the photos held as data URLs move to Cloudinary with
-//     scripts/move-photos-to-storage.mjs (lib/photoMove.js).
+//     the old photo fields are ignored, unknown fields refused.
 // Cloudinary is lib/photoStorage/fakeCloudinary.js: no test calls it.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
@@ -17,11 +15,9 @@ import { startTestEnv } from "./helpers/testEnv.js";
 import { createFakeCloudinary } from "../lib/photoStorage/fakeCloudinary.js";
 import { createCloudinaryStorage, signParams, PhotoStorageError } from "../lib/photoStorage/cloudinary.js";
 import { photoStorageSettings, devLocalPhotoStorageEnv, PHOTO_STORAGE_KEY_NAMES } from "../lib/photoStorage/config.js";
-import { movePhotosToStorage, photoMoveReport, oldConfigPhotoCount } from "../lib/photoMove.js";
 
 let env;
 let server;
-let db;
 let host;
 let guest;
 let villaId;
@@ -32,7 +28,6 @@ let deletions;
 before(async () => {
   env = await startTestEnv();
   server = await import("../server.js");
-  db = await import("../db.js");
   deletions = await import("../lib/photoStorage/deletions.js");
   host = await env.createUser({ role: "host" });
   guest = await env.createUser();
@@ -274,6 +269,17 @@ test("a removed photo is removed from Cloudinary too; a failure there leaves the
   assert.equal(cloud.destroyed.length, destroyedNow);
   assert.ok(logged.some((line) => line.includes("not a photo of the folder sentilow-test")), logged.join("\n"));
   await assert.rejects(storage.destroy("sentilow-test/../x"), PhotoStorageError);
+  // Cloudinary out of reach is the storage's failure too.
+  const unreachable = createCloudinaryStorage(cloud.settings, {
+    fetch: async () => {
+      throw new TypeError("fetch failed");
+    },
+    now: cloud.now,
+  });
+  await assert.rejects(
+    unreachable.destroy("sentilow-test/0123456789abcdef01234567"),
+    (error) => error instanceof PhotoStorageError && /could not be reached/.test(error.message),
+  );
   // Its removal stays queued with the reason, and stops after a day of tries.
   const [foreign] = await queued("sentilow/0123456789abcdef01234567");
   assert.match(foreign.last_error, /not a photo of the folder sentilow-test/);
@@ -365,88 +371,6 @@ test("villa content: saved field by field, without photos; unknown fields refuse
   const many = Object.fromEntries(Array.from({ length: 21 }, (_, i) => [`villa-many-${i}`, { name: "x" }]));
   assert.equal((await asHost("/api/villa-configs", { method: "PUT", body: { configs: many } })).status, 400);
   assert.equal((await env.api("/api/villa-configs", { method: "PUT", token: guest.token, body: { configs: {} } })).status, 403);
-});
-
-test("moving the photos held in the database to Cloudinary", async (t) => {
-  // The move runs before 037 (#112), which allows no such photo from then on.
-  await env.pool.query("ALTER TABLE property_photos DROP CONSTRAINT property_photos_address_only");
-  t.after(async () => {
-    await env.pool.query("DELETE FROM property_photos WHERE image_url LIKE 'data:%'");
-    await env.pool.query("ALTER TABLE property_photos ADD CONSTRAINT property_photos_address_only CHECK (image_url !~* '^\\s*data:')");
-  });
-  const villa = await env.seedVilla();
-  const propertyId = await propertyIdOf(villa);
-  const insert = async (imageUrl) =>
-    Number((await env.pool.query("INSERT INTO property_photos (property_id, image_url) VALUES ($1, $2) RETURNING id", [propertyId, imageUrl])).rows[0].id);
-  // Photos of other tests' villas may be held too: count from here.
-  const before = await photoMoveReport(db);
-  const a = await insert(jpeg);
-  const b = await insert(`data:image/png;base64,iVBORw0KGgo${"A".repeat(100)}`);
-  const svg = await insert("data:image/svg+xml;base64,PHN2Zz4=");
-  const elsewhere = await insert("https://photos.example.test/kept.jpg");
-
-  const report = await photoMoveReport(db);
-  assert.equal(report.photos, before.photos + 3);
-  assert.equal(typeof report.megabytes, "number");
-  assert.equal(oldConfigPhotoCount({ v: { image: jpeg, gallery: [jpeg, "https://x.test/a.jpg"], spaceSections: [{ photos: [jpeg] }, null] }, w: null }), 3);
-
-  const lines = [];
-  const first = await movePhotosToStorage({ db, storage, log: (line) => lines.push(line) });
-  assert.ok(first.moved >= 2);
-  assert.deepEqual(first.failed.map((failure) => failure.id), [svg]);
-  assert.match(first.failed[0].reason, /not allowed/);
-  const rows = Object.fromEntries(
-    (await env.pool.query("SELECT id, image_url, storage_key FROM property_photos WHERE property_id = $1", [propertyId])).rows.map((row) => [Number(row.id), row]),
-  );
-  for (const [id, format] of [[a, "jpg"], [b, "png"]]) {
-    assert.match(rows[id].storage_key, /^sentilow-test\/[0-9a-f]{24}$/);
-    assert.equal(rows[id].image_url, `https://res.cloudinary.com/fake-cloud/image/upload/v${cloud.photos.get(rows[id].storage_key).version}/${rows[id].storage_key}.${format}`);
-  }
-  assert.equal(rows[svg].image_url, "data:image/svg+xml;base64,PHN2Zz4=", "a refused photo stays where it was");
-  assert.equal(rows[svg].storage_key, null);
-  assert.equal(rows[elsewhere].image_url, "https://photos.example.test/kept.jpg");
-  assert.equal(rows[elsewhere].storage_key, null);
-  assert.ok(lines.some((line) => line.includes(`photo ${a}: moved`)));
-
-  // Again: only what is left (the refused one).
-  const second = await movePhotosToStorage({ db, storage });
-  assert.equal(second.moved, 0);
-  assert.equal(second.failed.length, 1);
-
-  // A photo changed while it uploaded keeps its change; the upload goes again.
-  const changing = await insert(jpeg);
-  const racing = {
-    ...storage,
-    uploadDataUrl: async (dataUrl) => {
-      const result = await storage.uploadDataUrl(dataUrl);
-      await env.pool.query("UPDATE property_photos SET image_url = $2 WHERE id = $1", [changing, "https://photos.example.test/replaced.jpg"]);
-      return result;
-    },
-  };
-  const destroyedBefore = cloud.destroyed.length;
-  const third = await movePhotosToStorage({ db, storage: racing });
-  assert.equal(third.moved, 0);
-  assert.equal(third.unchanged, 1);
-  assert.equal(cloud.destroyed.length, destroyedBefore + 1);
-  const changed = (await env.pool.query("SELECT image_url, storage_key FROM property_photos WHERE id = $1", [changing])).rows[0];
-  assert.deepEqual(changed, { image_url: "https://photos.example.test/replaced.jpg", storage_key: null });
-
-  // Cloudinary out of reach: reported, nothing changed.
-  const unreachable = createCloudinaryStorage(cloud.settings, {
-    fetch: async () => {
-      throw new TypeError("fetch failed");
-    },
-    now: cloud.now,
-  });
-  await assert.rejects(unreachable.destroy("x"), PhotoStorageError);
-  const fourth = await movePhotosToStorage({ db, storage: unreachable });
-  assert.equal(fourth.moved, 0);
-  assert.ok(fourth.failed.every((failure) => /could not be reached/.test(failure.reason)));
-  // Anything other than the storage failing stops the move.
-  await assert.rejects(
-    movePhotosToStorage({ db, storage: { ...storage, uploadDataUrl: async () => { throw new Error("bug"); } } }),
-    /bug/,
-  );
 });
 
 test("photo removals stop between photos once the server is stopping, and the next run goes on (#127)", async () => {

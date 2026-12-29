@@ -62,7 +62,7 @@ API 서버 설정:
 | `RESEND_API_KEY` | Resend의 API 키 |
 | `MAIL_FROM` | 예: `Sentilow <bookings@도메인>`. Resend에서 확인을 마친 도메인이어야 한다 |
 | `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` | Cloudinary 콘솔 → Settings → API Keys |
-| `CLOUDINARY_FOLDER` | 미리 `sentilow`로 들어가 있다. `move-photos`를 실행할 때 `.env`에 쓴 값과 같아야 한다. 다르면 옮긴 사진을 지우지 못한다 |
+| `CLOUDINARY_FOLDER` | 미리 `sentilow`로 들어가 있다. 지금 사진이 모두 이 폴더에 있으니 바꾸지 않는다. 다르면 그 사진을 Cloudinary에서 지우지 못한다 |
 | `ANTHROPIC_API_KEY` | 선택. 비워 두면 가격 비교 요약 버튼이 꺼진다 |
 | `NODE_ENV` | 미리 `production`으로 들어가 있다. 요청 로그를 켠다 |
 
@@ -127,7 +127,7 @@ API 서버 설정:
 ## 로컬 `.env`와 운영 DB
 
 - 출시 전에는 `.env`가 운영 DB를 가리킨다(D1). **출시 뒤에는 `.env`를 Neon의 dev 브랜치 연결 문자열로 바꾼다.**
-- 운영 DB에 하는 명령(마이그레이션, `create-host`, `move-photos`, 출시 전 초기화)은 그 터미널에만 운영 연결 문자열을 넣고 실행한다. 이 값은 `.env`보다 우선하고, 터미널을 닫으면 사라진다:
+- 운영 DB에 하는 명령(마이그레이션, `create-host`, 출시 전 초기화)은 그 터미널에만 운영 연결 문자열을 넣고 실행한다. 이 값은 `.env`보다 우선하고, 터미널을 닫으면 사라진다:
   ```powershell
   $env:DATABASE_URL = "<운영 연결 문자열>"
   npm run migrate -- --status
@@ -163,7 +163,7 @@ API 서버 설정:
 ## 백업과 복구 (Neon)
 
 - **자동**: Neon은 정해진 기간 동안 모든 변경 기록을 보관한다. 보관 기간은 요금제마다 다르므로 콘솔 → Settings에서 확인한다. 그 기간 안의 아무 시점으로 되돌릴 수 있다.
-- **위험한 작업 전**: 운영 DB를 바꾸는 작업(마이그레이션, `move-photos -- --apply`, `reset-for-launch -- --apply`) 전에는 `main`에서 백업 브랜치를 만든다. 브랜치를 만드는 데는 몇 초면 된다.
+- **위험한 작업 전**: 운영 DB를 바꾸는 작업(마이그레이션, `reset-for-launch -- --apply`) 전에는 `main`에서 백업 브랜치를 만든다. 브랜치를 만드는 데는 몇 초면 된다.
 - **복구 방법**: 두 가지가 있다.
   - Neon 콘솔 → Branches → `main` → **Restore**로 특정 시점이나 백업 브랜치의 상태로 되돌린다.
   - 데이터 일부만 필요하면 그 시점으로 새 브랜치를 만들어 조회한 뒤 필요한 행만 옮긴다.

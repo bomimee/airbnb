@@ -3639,29 +3639,6 @@ export const notePhotoDeletionFailed = async (storageKey, reason) =>
     )
   ).rows[0]?.attempts ?? null;
 
-// ───────────── Moving photos to the photo storage (PLAN P5-4) ─────────────
-// scripts/move-photos-to-storage.mjs (lib/photoMove.js).
-
-// The photos the database still holds as data URLs: [{ id, chars }].
-export const photosHeldAsDataUrls = async () =>
-  (await pool.query("SELECT id, length(image_url) AS chars FROM property_photos WHERE image_url LIKE 'data:%' ORDER BY id")).rows;
-
-// A photo's data URL, or null when it holds one no longer.
-export const photoDataUrlOf = async (id) =>
-  (await pool.query("SELECT image_url FROM property_photos WHERE id = $1 AND image_url LIKE 'data:%'", [id])).rows[0]?.image_url ?? null;
-
-// Points the photo at its copy in the storage, if it still holds `dataUrl`:
-// false (changing nothing) when it was changed or removed meanwhile.
-export const pointPhotoAtStorage = async ({ id, dataUrl, imageUrl, storageKey }) =>
-  (
-    await pool.query("UPDATE property_photos SET image_url = $3, storage_key = $4 WHERE id = $1 AND image_url = $2", [
-      id,
-      dataUrl,
-      imageUrl,
-      storageKey,
-    ])
-  ).rowCount === 1;
-
 // Villas in villa_configs but not yet in properties get a properties row, and
 // their photos and space sections from the config (once). Runs on every boot
 // and on POST /api/admin/migrate; `migrated` counts the villas copied now.
