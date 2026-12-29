@@ -302,6 +302,58 @@ test("the home page's search fits a phone's screen (#185)", async ({ page }) => 
   await expect(villaCard(page).getByText("Available for your dates")).toBeVisible();
 });
 
+// The villa page counted only the photos in no space ("+1 photos" for a villa
+// with 78), and the window with all of them left the host's cover out (#186).
+test("the villa page counts and shows every photo of the villa (#186)", async ({ page }) => {
+  const photo = (id, more = {}) => ({
+    id,
+    image_url: `https://res.cloudinary.com/demo/image/upload/v1/sentilow/${id}.jpg`,
+    is_cover: false,
+    section_id: null,
+    ...more,
+  });
+  // The cover, six photos in no space, and five in two spaces.
+  const spaces = [
+    { id: 901, section_key: "pool", section_name: "Pool", photos: [21, 22, 23].map((id) => photo(id, { section_id: 901 })) },
+    { id: 902, section_key: "bath", section_name: "Bathroom", photos: [31, 32].map((id) => photo(id, { section_id: 902 })) },
+  ];
+  const photos = [photo(1, { is_cover: true }), ...[11, 12, 13, 14, 15, 16].map((id) => photo(id)), ...spaces.flatMap((space) => space.photos)];
+  await page.route("https://res.cloudinary.com/**", (route) =>
+    route.fulfill({ contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="60" height="40"><rect width="60" height="40" fill="teal"/></svg>' }),
+  );
+  await page.route("**/api/properties", async (route) => {
+    const response = await route.fetch();
+    const villas = await response.json();
+    villas.sunrise.photos = photos;
+    await route.fulfill({ response, json: villas });
+  });
+  await page.route("**/api/properties/sunrise/sections", async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: spaces });
+  });
+
+  for (const [width, height] of [[1280, 800], [390, 844]]) {
+    await page.setViewportSize({ width, height });
+    await page.goto("/villas/sunrise");
+    const showAll = page.getByText("Show all 12 photos", { exact: true });
+    await expect(showAll).toBeVisible();
+    const box = await showAll.boundingBox();
+    expect(box.x + box.width, `the button fits a ${width}px screen`).toBeLessThanOrEqual(width);
+
+    // Five are on the page above it; seven more are in the window.
+    await page.getByText("+7 photos", { exact: true }).click();
+    const all = page.getByRole("dialog");
+    await expect(all.getByText("12 photos", { exact: true })).toBeVisible();
+    const sources = await all.locator("img").evaluateAll((images) => images.map((image) => /sentilow\/(\d+)\.jpg$/.exec(image.src)?.[1]));
+    expect(sources).toEqual(["1", "11", "12", "13", "14", "15", "16", "21", "22", "23", "31", "32"]);
+    await all.getByRole("button", { name: "Close photo viewer" }).click();
+    await expect(all).toBeHidden();
+
+    await showAll.click();
+    await expect(all).toBeVisible();
+  }
+});
+
 // The footer's phone number and Instagram and Facebook links come from the
 // host's settings (#128): none until the host gives them, then on every page,
 // and none again once emptied.

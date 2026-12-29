@@ -69,6 +69,19 @@ export const getSpaceSectionsFromPhotos = (sections) => {
   }));
 };
 
+// Every photo of the villa once: the host's cover, those in no space, then
+// each space's (PLAN #186). Empty for a villa with no photo.
+// `sections`: as the server gives them (GET /api/properties/:villaId/sections).
+export const getAllPhotos = (photos, sections) => {
+  const cover = photos.find((p) => p.is_cover);
+  const inNoSpace = photos.filter((p) => !p.is_cover && !p.section_id);
+  const inSpaces = sections.flatMap((section) => section.photos || []).filter((p) => p.id !== cover?.id);
+  return [
+    ...[...(cover ? [cover] : []), ...inNoSpace].map((p) => photoSrc(p.image_url, PHOTO_WIDTH.full)),
+    ...inSpaces.map((p) => photoSrc(p.image_url, PHOTO_WIDTH.card)),
+  ];
+};
+
 // A villa's prices, guest limit and stay rules from its properties row
 // (GET /api/properties, PUT /api/properties/:villaId; PLAN P2-1). The server
 // prices stays with these; screens show them and compute no totals (a stay's
