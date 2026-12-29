@@ -7,6 +7,7 @@ import {
   fallbackHueOf,
   formatUsd,
   taxPercent,
+  getAllPhotos,
   getGalleryFromPhotos,
   getSpaceSectionsFromPhotos,
 } from "../utils/villaHelpers";
@@ -166,10 +167,12 @@ export default function VillaDetails({ onOpenAuth }) {
   const openPhotoModal = () => setShowPhotoModal(true);
   const closePhotoModal = () => setShowPhotoModal(false);
 
-  const allPhotos = [
-    ...gallery,
-    ...spaceSections.flatMap((s) => s.photos || []),
-  ];
+  // The window with all of them, and how many the page says there are (#186).
+  const villaPhotos = getAllPhotos(photos, rawSections);
+  const allPhotos = villaPhotos.length > 0 ? villaPhotos : gallery;
+  const galleryThumbs = gallery.slice(1, 5);
+  const notInGallery = allPhotos.length - 1 - galleryThumbs.length;
+  const photoCount = (count) => `${count} photo${count === 1 ? "" : "s"}`;
 
   const photoGroups = [];
   for (let i = 0; i < allPhotos.length; i += 3) {
@@ -206,14 +209,15 @@ export default function VillaDetails({ onOpenAuth }) {
           aria-label={`Open ${villaName} photos`}
         >
           <img src={gallery[0]} alt={villaName} />
-          <span className="villa-photo-show-all">Show all photos</span>
+          <span className="villa-photo-show-all">
+            Show all {villaPhotos.length > 1 ? photoCount(villaPhotos.length) : "photos"}
+          </span>
         </button>
 
         <div className="villa-gallery-side">
-          {gallery.slice(1, 5).map((img, index) => {
+          {galleryThumbs.map((img, index) => {
             const thumbIndex = index + 1;
-            const remaining = gallery.length - 5;
-            const isLast = index === 3 && remaining > 0;
+            const isLast = index === galleryThumbs.length - 1 && notInGallery > 0;
 
             return (
               <button
@@ -226,7 +230,7 @@ export default function VillaDetails({ onOpenAuth }) {
                 <img src={img} alt={`Gallery ${thumbIndex + 1}`} />
                 {isLast && (
                   <span className="villa-gallery-thumb-overlay">
-                    +{remaining} photos
+                    +{photoCount(notInGallery)}
                   </span>
                 )}
               </button>
@@ -404,7 +408,7 @@ export default function VillaDetails({ onOpenAuth }) {
                 Photos
               </p>
               <strong style={{ fontSize: "18px" }}>
-                {allPhotos.length} photos
+                {photoCount(allPhotos.length)}
               </strong>
             </div>
             <button
