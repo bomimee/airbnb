@@ -802,6 +802,43 @@ textarea {
   cursor: pointer;
 }
 
+/* Home page: the photo with the search form on it. The form's fields go from
+   one row to two on a tablet, and the dates one under the other on a phone.
+   min-height, not height: the photo grows when the stacked form is taller. */
+.home-hero {
+  min-height: 85vh;
+  padding: 40px 24px;
+}
+
+.home-search {
+  display: grid;
+  grid-template-columns: 1fr 1fr 120px auto;
+  gap: 16px;
+  padding: 24px;
+}
+
+.home-search .form-control {
+  min-width: 0;
+}
+
+@media (max-width: 800px) {
+  .home-search {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 480px) {
+  .home-hero {
+    padding: 32px 16px;
+  }
+
+  .home-search {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+    padding: 20px;
+  }
+}
+
 /* Contact page grid & styling */
 .contact-grid {
   display: grid;

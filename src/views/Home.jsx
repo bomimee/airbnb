@@ -173,9 +173,9 @@ export default function Home() {
     >
       {/* Hero Section */}
       <section
+        className="home-hero"
         style={{
           position: "relative",
-          height: "85vh",
           width: "100%",
           // Quoted: the placeholder (an SVG data URL) has parentheses, which end
           // an unquoted url() and drop the whole declaration (#101).
@@ -185,7 +185,6 @@ export default function Home() {
           display: "flex",
           alignItems: "center",
           justifyContent: "center",
-          padding: "0 24px",
         }}
       >
         <div
@@ -193,6 +192,7 @@ export default function Home() {
             textAlign: "center",
             color: "#fff",
             maxWidth: "800px",
+            minWidth: 0,
             display: "flex",
             flexDirection: "column",
             gap: "24px",
@@ -252,13 +252,9 @@ export default function Home() {
 
           {/* Quick Search Widget */}
           <form
-            className="glass"
+            className="glass home-search"
             onSubmit={handleSearchAvailability}
             style={{
-              display: "grid",
-              gridTemplateColumns: "1fr 1fr 120px auto",
-              gap: "16px",
-              padding: "24px",
               borderRadius: "var(--border-radius-lg)",
               marginTop: "30px",
               backgroundColor: "rgba(255, 255, 255, 0.92)",
