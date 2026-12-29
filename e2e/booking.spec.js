@@ -302,9 +302,11 @@ test("the home page's search fits a phone's screen (#185)", async ({ page }) => 
   await expect(villaCard(page).getByText("Available for your dates")).toBeVisible();
 });
 
-// The villa page counted only the photos in no space ("+1 photos" for a villa
-// with 78), and the window with all of them left the host's cover out (#186).
-test("the villa page counts and shows every photo of the villa (#186)", async ({ page }) => {
+// Gives the Sunrise Villa photos (the e2e server's villas have none): a cover
+// with id 1, others in no space, and spaces, given as { name: [photo ids] }.
+// Cloudinary is answered here; returns the ids of the photos asked for so far.
+const photoIdOf = (address) => /sentilow\/(\d+)\.jpg$/.exec(address)?.[1];
+const givePhotos = async (page, { inNoSpace, inSpaces }) => {
   const photo = (id, more = {}) => ({
     id,
     image_url: `https://res.cloudinary.com/demo/image/upload/v1/sentilow/${id}.jpg`,
@@ -312,15 +314,21 @@ test("the villa page counts and shows every photo of the villa (#186)", async ({
     section_id: null,
     ...more,
   });
-  // The cover, six photos in no space, and five in two spaces.
-  const spaces = [
-    { id: 901, section_key: "pool", section_name: "Pool", photos: [21, 22, 23].map((id) => photo(id, { section_id: 901 })) },
-    { id: 902, section_key: "bath", section_name: "Bathroom", photos: [31, 32].map((id) => photo(id, { section_id: 902 })) },
-  ];
-  const photos = [photo(1, { is_cover: true }), ...[11, 12, 13, 14, 15, 16].map((id) => photo(id)), ...spaces.flatMap((space) => space.photos)];
-  await page.route("https://res.cloudinary.com/**", (route) =>
-    route.fulfill({ contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="60" height="40"><rect width="60" height="40" fill="teal"/></svg>' }),
-  );
+  const spaces = Object.entries(inSpaces).map(([name, ids], index) => ({
+    id: 900 + index,
+    section_key: name.toLowerCase(),
+    section_name: name,
+    photos: ids.map((id) => photo(id, { section_id: 900 + index })),
+  }));
+  const photos = [photo(1, { is_cover: true }), ...inNoSpace.map((id) => photo(id)), ...spaces.flatMap((space) => space.photos)];
+  const asked = new Set();
+  await page.route("https://res.cloudinary.com/**", (route) => {
+    asked.add(photoIdOf(route.request().url()));
+    return route.fulfill({
+      contentType: "image/svg+xml",
+      body: '<svg xmlns="http://www.w3.org/2000/svg" width="60" height="40"><rect width="60" height="40" fill="teal"/></svg>',
+    });
+  });
   await page.route("**/api/properties", async (route) => {
     const response = await route.fetch();
     const villas = await response.json();
@@ -331,6 +339,13 @@ test("the villa page counts and shows every photo of the villa (#186)", async ({
     const response = await route.fetch();
     await route.fulfill({ response, json: spaces });
   });
+  return asked;
+};
+
+// The villa page counted only the photos in no space ("+1 photos" for a villa
+// with 78), and the window with all of them left the host's cover out (#186).
+test("the villa page counts and shows every photo of the villa (#186)", async ({ page }) => {
+  await givePhotos(page, { inNoSpace: [11, 12, 13, 14, 15, 16], inSpaces: { Pool: [21, 22, 23], Bathroom: [31, 32] } });
 
   for (const [width, height] of [[1280, 800], [390, 844]]) {
     await page.setViewportSize({ width, height });
@@ -344,13 +359,48 @@ test("the villa page counts and shows every photo of the villa (#186)", async ({
     await page.getByText("+7 photos", { exact: true }).click();
     const all = page.getByRole("dialog");
     await expect(all.getByText("12 photos", { exact: true })).toBeVisible();
-    const sources = await all.locator("img").evaluateAll((images) => images.map((image) => /sentilow\/(\d+)\.jpg$/.exec(image.src)?.[1]));
-    expect(sources).toEqual(["1", "11", "12", "13", "14", "15", "16", "21", "22", "23", "31", "32"]);
+    const sources = await all.locator("img").evaluateAll((images) => images.map((image) => image.src));
+    expect(sources.map(photoIdOf)).toEqual(["1", "11", "12", "13", "14", "15", "16", "21", "22", "23", "31", "32"]);
     await all.getByRole("button", { name: "Close photo viewer" }).click();
     await expect(all).toBeHidden();
 
     await showAll.click();
     await expect(all).toBeVisible();
+  }
+});
+
+// Opening the villa page downloaded the photos of every space at once, about
+// 11 MB for a villa with 78 (#188). Now a photo far down the page, or far down
+// the window with all of them, comes when the guest gets near it.
+test("the villa's photos are downloaded as the guest gets to them (#188)", async ({ page }) => {
+  const spaces = Object.fromEntries(Array.from({ length: 14 }, (_, i) => [`Space ${i + 1}`, Array.from({ length: 6 }, (_, n) => 100 + i * 10 + n)]));
+  const last = "235";
+  for (const [width, height] of [[1280, 800], [390, 844]]) {
+    await page.setViewportSize({ width, height });
+    const asked = await givePhotos(page, { inNoSpace: [11, 12, 13, 14, 15], inSpaces: spaces });
+    const settled = () => page.waitForLoadState("networkidle");
+
+    await page.goto("/villas/sunrise");
+    await expect(page.getByText("Show all 90 photos", { exact: true })).toBeVisible();
+    await settled();
+    for (const id of ["11", "12", "13", "14", "15"]) expect([...asked], "the photos at the top").toContain(id);
+    expect([...asked], `the last space's at ${width}px`).not.toContain(last);
+
+    await page.getByText("Show all 90 photos", { exact: true }).click();
+    const all = page.getByRole("dialog");
+    await expect(all.getByText("90 photos", { exact: true })).toBeVisible();
+    await settled();
+    expect([...asked], `the last one of the window at ${width}px`).not.toContain(last);
+    const lastInWindow = all.locator("img").last();
+    await lastInWindow.scrollIntoViewIfNeeded();
+    await expect.poll(() => lastInWindow.evaluate((image) => image.complete && image.naturalWidth)).toBe(60);
+    expect([...asked]).toContain(last);
+
+    await all.getByRole("button", { name: "Close photo viewer" }).click();
+    const lastOnPage = page.getByRole("img", { name: "Space 14 6", exact: true });
+    await lastOnPage.scrollIntoViewIfNeeded();
+    await expect.poll(() => lastOnPage.evaluate((image) => image.complete && image.naturalWidth)).toBe(60);
+    await page.unrouteAll({ behavior: "wait" });
   }
 });
 

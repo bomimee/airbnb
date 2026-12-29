@@ -174,6 +174,12 @@ export default function VillaDetails({ onOpenAuth }) {
   const notInGallery = allPhotos.length - 1 - galleryThumbs.length;
   const photoCount = (count) => `${count} photo${count === 1 ? "" : "s"}`;
 
+  // Photos below the first ones are downloaded as the guest gets near them
+  // (loading="lazy", before src so that it holds for the first request; #188).
+  // In the window each keeps a 3:2 space until it is there, then its own
+  // shape: with no height, all of them would count as near.
+  const photoSpace = "auto 3 / 2";
+
   const photoGroups = [];
   for (let i = 0; i < allPhotos.length; i += 3) {
     photoGroups.push(allPhotos.slice(i, i + 3));
@@ -457,11 +463,13 @@ export default function VillaDetails({ onOpenAuth }) {
                 {group[0] && (
                   <div style={{ borderRadius: "12px", overflow: "hidden" }}>
                     <img
+                      loading="lazy"
                       src={group[0]}
                       alt={`${villaName} photo ${groupIndex * 3 + 1}`}
                       style={{
                         width: "100%",
                         height: "auto",
+                        aspectRatio: photoSpace,
                         objectFit: "cover",
                         display: "block",
                       }}
@@ -480,11 +488,13 @@ export default function VillaDetails({ onOpenAuth }) {
                     {group[1] && (
                       <div style={{ borderRadius: "12px", overflow: "hidden" }}>
                         <img
+                          loading="lazy"
                           src={group[1]}
                           alt={`${villaName} photo ${groupIndex * 3 + 2}`}
                           style={{
                             width: "100%",
                             height: "auto",
+                            aspectRatio: photoSpace,
                             objectFit: "cover",
                             display: "block",
                           }}
@@ -494,11 +504,13 @@ export default function VillaDetails({ onOpenAuth }) {
                     {group[2] && (
                       <div style={{ borderRadius: "12px", overflow: "hidden" }}>
                         <img
+                          loading="lazy"
                           src={group[2]}
                           alt={`${villaName} photo ${groupIndex * 3 + 3}`}
                           style={{
                             width: "100%",
                             height: "auto",
+                            aspectRatio: photoSpace,
                             objectFit: "cover",
                             display: "block",
                           }}
@@ -562,6 +574,7 @@ export default function VillaDetails({ onOpenAuth }) {
                         }}
                       >
                         <img
+                          loading="lazy"
                           src={photo}
                           alt={`${section.label} ${photoIndex + 1}`}
                           style={{
