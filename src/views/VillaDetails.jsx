@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import { createPortal } from "react-dom";
 import { useNavigate, useParams } from "react-router";
 import { useAuth, useBookings, useVillas } from "../context/contexts";
 import { bookingCalendarPath } from "../utils/paths";
@@ -173,6 +174,12 @@ export default function VillaDetails({ onOpenAuth }) {
   const galleryThumbs = gallery.slice(1, 5);
   const notInGallery = allPhotos.length - 1 - galleryThumbs.length;
   const photoCount = (count) => `${count} photo${count === 1 ? "" : "s"}`;
+
+  // Photos below the first ones are downloaded as the guest gets near them
+  // (loading="lazy", before src so that it holds for the first request; #188).
+  // In the window each keeps a 3:2 space until it is there, then its own
+  // shape: with no height, all of them would count as near.
+  const photoSpace = "auto 3 / 2";
 
   const photoGroups = [];
   for (let i = 0; i < allPhotos.length; i += 3) {
@@ -361,7 +368,9 @@ export default function VillaDetails({ onOpenAuth }) {
       </div>
 
       {/* 모달 */}
-      {showPhotoModal && (
+      {/* On the body: inside the page's container, which keeps a transform from
+          its entrance animation, it would cover the container only (#189). */}
+      {showPhotoModal && createPortal(
         <div
           className="villa-photo-modal"
           role="dialog"
@@ -377,6 +386,8 @@ export default function VillaDetails({ onOpenAuth }) {
             zIndex: 1000,
             display: "flex",
             flexDirection: "column",
+            alignItems: "stretch",
+            padding: 0,
             overflow: "hidden", // 사진 영역 스크롤을 위해 차단
           }}
         >
@@ -457,11 +468,13 @@ export default function VillaDetails({ onOpenAuth }) {
                 {group[0] && (
                   <div style={{ borderRadius: "12px", overflow: "hidden" }}>
                     <img
+                      loading="lazy"
                       src={group[0]}
                       alt={`${villaName} photo ${groupIndex * 3 + 1}`}
                       style={{
                         width: "100%",
                         height: "auto",
+                        aspectRatio: photoSpace,
                         objectFit: "cover",
                         display: "block",
                       }}
@@ -480,11 +493,13 @@ export default function VillaDetails({ onOpenAuth }) {
                     {group[1] && (
                       <div style={{ borderRadius: "12px", overflow: "hidden" }}>
                         <img
+                          loading="lazy"
                           src={group[1]}
                           alt={`${villaName} photo ${groupIndex * 3 + 2}`}
                           style={{
                             width: "100%",
                             height: "auto",
+                            aspectRatio: photoSpace,
                             objectFit: "cover",
                             display: "block",
                           }}
@@ -494,11 +509,13 @@ export default function VillaDetails({ onOpenAuth }) {
                     {group[2] && (
                       <div style={{ borderRadius: "12px", overflow: "hidden" }}>
                         <img
+                          loading="lazy"
                           src={group[2]}
                           alt={`${villaName} photo ${groupIndex * 3 + 3}`}
                           style={{
                             width: "100%",
                             height: "auto",
+                            aspectRatio: photoSpace,
                             objectFit: "cover",
                             display: "block",
                           }}
@@ -510,7 +527,8 @@ export default function VillaDetails({ onOpenAuth }) {
               </div>
             ))}
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
 
       {/* Space Sections */}
@@ -562,6 +580,7 @@ export default function VillaDetails({ onOpenAuth }) {
                         }}
                       >
                         <img
+                          loading="lazy"
                           src={photo}
                           alt={`${section.label} ${photoIndex + 1}`}
                           style={{
