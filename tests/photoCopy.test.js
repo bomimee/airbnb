@@ -16,7 +16,7 @@ let local; // dev:local's database
 let siteUrl; // the site's database, as the user who may only read photos
 let port;
 
-const DATA_URL = "data:image/png;base64,iVBORw0KGgo=";
+const COVER = "https://res.cloudinary.com/x/sentilow/cover";
 
 const addVilla = async (pool, villaId) =>
   (await pool.query("INSERT INTO properties (villa_id, title, price_per_night, capacity) VALUES ($1, $1, 100, 4) RETURNING id", [villaId]))
@@ -79,9 +79,9 @@ before(async () => {
   await addVilla(site, "sunrise"); // no photos there
   const pool = await addSection(site, sunset, "pool", "Pool", 2);
   const bedroom = await addSection(site, sunset, "bedroom", "Bedroom", 1);
-  await addPhoto(site, sunset, DATA_URL, { cover: true });
+  await addPhoto(site, sunset, COVER, { cover: true });
   await addPhoto(site, sunset, "https://res.cloudinary.com/x/sentilow/abc", { sectionId: pool, order: 2, storageKey: "sentilow/abc" });
-  await addPhoto(site, sunset, `${DATA_URL}2`, { sectionId: bedroom, order: 1, createdAt: "2026-02-01T00:00:00Z" });
+  await addPhoto(site, sunset, `${COVER}2`, { sectionId: bedroom, order: 1, createdAt: "2026-02-01T00:00:00Z" });
 
   const localSunrise = await addVilla(local, "sunrise");
   const localSunset = await addVilla(local, "sunset");
