@@ -637,6 +637,40 @@ test("the booking page's month and guest buttons have names (#195)", async ({ pa
   await expect(wordlessButtons(page)).toHaveCount(0);
 });
 
+// A day was only its number, with the days of the months around it on screen
+// too, and nothing said which were picked (#196).
+test("the booking calendar's days say their date and what they are picked for (#196)", async ({ page }) => {
+  const nameOf = (date) =>
+    new Intl.DateTimeFormat("en-US", { timeZone: "UTC", weekday: "long", month: "long", day: "numeric", year: "numeric" }).format(
+      new Date(`${date}T00:00:00Z`),
+    );
+  const day = (date, picked = "") => page.getByRole("button", { name: `${nameOf(date)}${picked}`, exact: true });
+  const checkIn = addDays(firstOfMonth(todayInVillaTz(), 7), 9);
+  const checkOut = addDays(checkIn, 2);
+
+  await page.goto(`/villas/sunrise/book?checkIn=${checkIn}&guests=2`);
+  await expect(day(checkIn, ", your check-in")).toBeVisible();
+  // The six weeks on screen, each day with a name of its own.
+  const names = await page.locator(".calendar-day-btn").evaluateAll((days) => days.map((button) => button.getAttribute("aria-label")));
+  expect(names).toHaveLength(42);
+  expect(new Set(names).size).toBe(42);
+
+  await day(checkOut).click();
+  await expect(day(checkOut, ", your check-out")).toBeVisible();
+  await expect(day(addDays(checkIn, 1), ", during your stay")).toBeVisible();
+  await expect(day(addDays(checkOut, 1))).toBeVisible();
+
+  // The month and the number of guests are read out when they change.
+  const spoken = page.locator('[aria-live="polite"]');
+  const nextMonth = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "long", year: "numeric" }).format(
+    new Date(`${firstOfMonth(checkIn, 1)}T00:00:00Z`),
+  );
+  await page.getByRole("button", { name: "Next month", exact: true }).click();
+  await expect(spoken.filter({ hasText: nextMonth })).toHaveCount(1);
+  await page.getByRole("button", { name: "More guests", exact: true }).click();
+  await expect(spoken.filter({ hasText: /^3$/ })).toHaveCount(1);
+});
+
 test("the content editor's icon buttons have names (#195)", async ({ page }) => {
   await givePhotos(page, { inNoSpace: [11, 12], inSpaces: { Pool: [21], Garden: [31, 32] } });
   await page.goto("/");

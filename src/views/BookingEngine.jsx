@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { useAuth, useBookings, useVillas } from "../context/contexts";
 import { errorOf } from "../api/client";
+import { calendarDayName, MONTH_NAMES } from "../utils/calendarDay";
 import { checkoutPath, stayQuery, villaPath } from "../utils/paths";
 import {
   Calendar as CalendarIcon,
@@ -29,21 +30,6 @@ import {
 } from "../../lib/stayPicker.js";
 import { cancellationPolicyLines, discountLabel, formatUsd, rateGroupsOf, taxPercent } from "../utils/villaHelpers";
 import { ApproxTotal } from "../components/ApproxPrice";
-
-const MONTH_NAMES = [
-  "January",
-  "February",
-  "March",
-  "April",
-  "May",
-  "June",
-  "July",
-  "August",
-  "September",
-  "October",
-  "November",
-  "December",
-];
 
 // The stay in the address (?checkIn=&checkOut=&guests=, PLAN P4-1), so a
 // reload or a shared link opens on it; otherwise the one searched for on the
@@ -438,6 +424,8 @@ export default function BookingEngine({ onOpenAuth }) {
                   <ChevronLeft size={16} />
                 </button>
                 <strong
+                  aria-live="polite"
+                  aria-atomic="true"
                   style={{
                     minWidth: "130px",
                     textAlign: "center",
@@ -527,6 +515,7 @@ export default function BookingEngine({ onOpenAuth }) {
                     key={day.date}
                     disabled={isBlocked && !isSelectedIn && !isSelectedOut}
                     onClick={() => handleDateClick(day.date)}
+                    aria-label={calendarDayName(day.date, { checkIn: activeCheckIn, checkOut: activeCheckOut })}
                     style={{
                       height: "48px",
                       display: "flex",
@@ -670,6 +659,7 @@ export default function BookingEngine({ onOpenAuth }) {
                   -
                 </button>
                 <strong
+                  aria-live="polite"
                   style={{
                     fontSize: "18px",
                     width: "30px",
