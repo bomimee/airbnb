@@ -2,6 +2,7 @@ import { useState, useEffect } from "react";
 import { createPortal } from "react-dom";
 import { useNavigate, useParams } from "react-router";
 import { useAuth, useBookings, useVillas } from "../context/contexts";
+import useDialog from "../hooks/useDialog";
 import { bookingCalendarPath } from "../utils/paths";
 import ApproxPrice from "../components/ApproxPrice";
 import {
@@ -55,6 +56,10 @@ export default function VillaDetails({ onOpenAuth }) {
   const [editRating, setEditRating] = useState(5);
   const [editComment, setEditComment] = useState("");
   const [showPhotoModal, setShowPhotoModal] = useState(false);
+  const openPhotoModal = () => setShowPhotoModal(true);
+  const closePhotoModal = () => setShowPhotoModal(false);
+  // On the photos, so the arrow and page keys scroll them.
+  const photoModal = useDialog(showPhotoModal, closePhotoModal);
 
   useEffect(() => {
     if (selectedVillaId) {
@@ -164,9 +169,6 @@ export default function VillaDetails({ onOpenAuth }) {
       setReviewError(result.message || "Failed to delete review");
     }
   };
-
-  const openPhotoModal = () => setShowPhotoModal(true);
-  const closePhotoModal = () => setShowPhotoModal(false);
 
   // The window with all of them, and how many the page says there are (#186).
   const villaPhotos = getAllPhotos(photos, rawSections);
@@ -375,6 +377,7 @@ export default function VillaDetails({ onOpenAuth }) {
           className="villa-photo-modal"
           role="dialog"
           aria-modal="true"
+          aria-label={`${villaName} photos`}
           onClick={closePhotoModal}
           style={{
             position: "fixed",
@@ -442,6 +445,8 @@ export default function VillaDetails({ onOpenAuth }) {
           {/* 모달 사진 영역 */}
           <div
             className="villa-photo-modal-content"
+            ref={photoModal}
+            tabIndex={-1}
             style={{
               flex: 1,
               overflowY: "auto",

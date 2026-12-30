@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Calendar, DollarSign, Lock, Pencil, Tag, Trash2, Unlock, X } from "lucide-react";
 import { useAuth, useBookings, useVillas } from "../context/contexts";
+import useDialog from "../hooks/useDialog";
 import BasePriceCard from "./BasePriceCard";
 import PriceSeasons, { SeasonForm } from "./PriceSeasons";
 import { newSeasonDraft, seasonBodyOf, seasonDraftOf } from "../utils/seasonForm";
@@ -217,6 +218,9 @@ export default function HostPriceCalendar({ villaId }) {
       error: "",
       saving: false,
     });
+  // Not while it is being saved.
+  const closePriceForm = priceForm?.saving ? null : () => setPriceForm(null);
+  const priceDialog = useDialog(Boolean(priceForm), closePriceForm);
   const editPriceForm = (changes) => setPriceForm((form) => form && { ...form, ...changes, error: "" });
   const savePriceForm = async () => {
     const form = priceForm;
@@ -717,11 +721,14 @@ export default function HostPriceCalendar({ villaId }) {
             justifyContent: "center",
             zIndex: 9999,
           }}
-          onClick={() => !priceForm.saving && setPriceForm(null)}
+          onClick={closePriceForm}
         >
           <div
             className="card"
+            ref={priceDialog}
+            tabIndex={-1}
             role="dialog"
+            aria-modal="true"
             aria-label={priceForm.ruleId ? "가격 수정" : "가격 설정"}
             style={{ padding: "28px", width: "420px", maxWidth: "90vw" }}
             onClick={(e) => e.stopPropagation()}

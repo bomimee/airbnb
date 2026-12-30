@@ -1,10 +1,12 @@
 import { createPortal } from "react-dom";
+import useDialog from "../hooks/useDialog";
 import { formatUsd } from "../utils/villaHelpers";
 
 // Asks a guest to confirm cancelling their booking, with the refund the server
 // says it would give (useGuestCancel's `cancelling`). On document.body: a
 // page's fade-in animation would otherwise hold position: fixed inside it.
 export default function CancelBookingDialog({ cancelling, onKeep, onConfirm }) {
+  const dialog = useDialog(Boolean(cancelling), onKeep);
   if (!cancelling) return null;
   const { preview } = cancelling;
   return createPortal(
@@ -26,6 +28,11 @@ export default function CancelBookingDialog({ cancelling, onKeep, onConfirm }) {
     >
       <div
         className="card"
+        ref={dialog}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Cancel Reservation?"
         style={{
           width: "100%",
           maxWidth: "400px",

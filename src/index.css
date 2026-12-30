@@ -353,6 +353,13 @@ textarea {
   line-height: 1.6;
 }
 
+/* A window that has just opened holds the keyboard's focus itself
+   (src/hooks/useDialog.js): no ring around all of it. */
+[role="dialog"]:focus,
+.villa-photo-modal-content:focus {
+  outline: none;
+}
+
 .villa-photo-modal {
   position: fixed;
   inset: 0;
