@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import { createPortal } from "react-dom";
 import { useNavigate } from "react-router";
 import { useAuth } from "../context/contexts";
 import useDialog from "../hooks/useDialog";
@@ -111,7 +112,7 @@ export default function AuthModal({ isOpen, onClose }) {
     }
   };
 
-  return (
+  return createPortal(
     <div
       style={{
         position: "fixed",
@@ -336,6 +337,7 @@ export default function AuthModal({ isOpen, onClose }) {
         </>
         )}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

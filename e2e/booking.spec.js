@@ -431,9 +431,32 @@ test("the window with all the villa's photos covers the screen (#189)", async ({
   }
 });
 
+// Where Tab, then Shift+Tab, take the focus with a window open: round its own
+// controls (and the browser's own bar, "none"), never to the page behind (#193).
+const tabStaysInWindow = async (page) => {
+  for (const key of ["Tab", "Shift+Tab"]) {
+    const stops = [];
+    for (let i = 0; i < 40; i += 1) {
+      await page.keyboard.press(key);
+      stops.push(
+        await page.evaluate(() => {
+          const at = document.activeElement;
+          if (!at || at === document.body) return "none";
+          const dialog = at.closest('[role="dialog"]');
+          return dialog ? `window ${[...dialog.querySelectorAll("*")].indexOf(at)}` : `page ${at.outerHTML.slice(0, 120)}`;
+        }),
+      );
+    }
+    expect(stops.filter((stop) => stop.startsWith("page")), `${key} leaves the window`).toEqual([]);
+    expect(stops.some((stop) => stop.startsWith("window")), `${key} reaches the window's controls`).toBe(true);
+    // All the way round: back at the first stop after another one.
+    expect(stops.lastIndexOf(stops[0]), `${key} comes round: ${stops}`).toBeGreaterThan(stops.findIndex((stop) => stop !== stops[0]));
+  }
+};
+
 // A window closed only by its button; with the keyboard, the focus stayed on
-// the page behind it (#192).
-test("Escape closes the villa's photos and the sign-in window (#192)", async ({ page }) => {
+// the page behind it (#192), or went back there with Tab (#193).
+test("Tab stays in the villa's photos and the sign-in window, and Escape closes them (#192, #193)", async ({ page }) => {
   await givePhotos(page, { inNoSpace: [11, 12, 13, 14, 15], inSpaces: { Pool: [21, 22, 23] } });
   await page.goto("/villas/sunrise");
   const open = page.getByRole("button", { name: "Open Sunrise Villa photos" });
@@ -446,6 +469,7 @@ test("Escape closes the villa's photos and the sign-in window (#192)", async ({ 
   await page.keyboard.press("PageDown");
   await expect.poll(() => all.locator(".villa-photo-modal-content").evaluate((photos) => photos.scrollTop)).toBeGreaterThan(100);
   expect(await page.evaluate(() => window.scrollY)).toBe(behind);
+  await tabStaysInWindow(page);
   await page.keyboard.press("Escape");
   await expect(all).toBeHidden();
   await expect(open).toBeFocused();
@@ -454,12 +478,37 @@ test("Escape closes the villa's photos and the sign-in window (#192)", async ({ 
   await signInButton.click();
   const signIn = page.getByRole("dialog", { name: "Sign in or create an account" });
   await signIn.getByLabel("Email", { exact: true }).fill(GUEST.email);
+  await tabStaysInWindow(page);
   await page.keyboard.press("Escape");
   await expect(signIn).toBeHidden();
   await expect(signInButton).toBeFocused();
 });
 
-test("Escape closes the host's price, season and cancel windows (#192)", async ({ page }) => {
+// A new account's window stays open to say so while the page behind it gains
+// a bar with a button (EmailConfirmBanner).
+test("Tab stays in the sign-in window when the page behind it changes (#193)", async ({ page }) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Sign In", exact: true }).first().click();
+  const signIn = page.getByRole("dialog", { name: "Sign in or create an account" });
+  await signIn.getByRole("button", { name: "Create an account" }).click();
+  await signIn.getByLabel("Name", { exact: true }).fill("E2E New Guest");
+  await signIn.getByLabel("Email", { exact: true }).fill(`tab-${Date.now()}@example.test`);
+  await signIn.getByLabel("Password", { exact: true }).fill(GUEST.password);
+  await signIn.getByRole("button", { name: "Register" }).click();
+  const registered = page.getByRole("dialog", { name: "Confirm your email" });
+  await expect(registered).toBeVisible();
+  const sendLink = page.locator('[role="status"] button');
+  await expect(sendLink).toBeVisible();
+  await tabStaysInWindow(page);
+
+  // Closed, the page can be used again.
+  await registered.getByRole("button", { name: "OK" }).click();
+  await expect(registered).toBeHidden();
+  await sendLink.focus();
+  await expect(sendLink).toBeFocused();
+});
+
+test("Tab stays in the host's price, season and cancel windows, and Escape closes them (#192, #193)", async ({ page }) => {
   // One confirmed booking, and what cancelling it would refund.
   await page.route("**/api/bookings", async (route) => {
     if (route.request().method() !== "GET") return route.fallback();
@@ -504,6 +553,7 @@ test("Escape closes the host's price, season and cancel windows (#192)", async (
     input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, isComposing: true })),
   );
   await expect(season).toBeVisible();
+  await tabStaysInWindow(page);
   await page.keyboard.press("Escape");
   await expect(season).toBeHidden();
   await expect(addSeason).toBeFocused();
@@ -515,6 +565,7 @@ test("Escape closes the host's price, season and cancel windows (#192)", async (
   await setPrice.click();
   const price = page.getByRole("dialog", { name: "가격 설정" });
   await price.getByPlaceholder("예: 250").fill("250");
+  await tabStaysInWindow(page);
   await page.keyboard.press("Escape");
   await expect(price).toBeHidden();
   await expect(setPrice).toBeFocused();
@@ -524,6 +575,7 @@ test("Escape closes the host's price, season and cancel windows (#192)", async (
   await cancel.click();
   const asked = page.getByRole("dialog", { name: "예약 BK-ESCAPE 취소" });
   await expect(asked).toBeVisible();
+  await tabStaysInWindow(page);
   await page.keyboard.press("Escape");
   await expect(asked).toBeHidden();
   await expect(cancel).toBeFocused();
@@ -935,6 +987,7 @@ test("a guest cancels a paid stay from My bookings for a full refund (#136)", as
     await cancel.click();
     const asked = page.getByRole("dialog", { name: "Cancel Reservation?" });
     await expect(asked.getByRole("button", { name: "Yes, Cancel Booking" })).toBeVisible();
+    await tabStaysInWindow(page);
     // Escape keeps the booking (#192).
     await page.keyboard.press("Escape");
     await expect(asked).toBeHidden();
