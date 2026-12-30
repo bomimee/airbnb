@@ -581,6 +581,7 @@ export default function AdminContent() {
                   {amenity}
                   <button
                     onClick={() => removeAmenity(i)}
+                    aria-label={`${amenity} 삭제`}
                     style={{ color: "var(--accent)", display: "flex" }}
                   >
                     <X size={14} />
@@ -604,6 +605,7 @@ export default function AdminContent() {
               <button
                 className="btn btn-secondary"
                 onClick={addAmenity}
+                aria-label="편의시설 추가"
                 style={{ padding: "0 16px" }}
               >
                 <Plus size={16} />
@@ -692,6 +694,7 @@ export default function AdminContent() {
                 type="button"
                 className="btn btn-secondary"
                 onClick={addCustomSpaceSection}
+                aria-label="공간 추가"
                 style={{ padding: "0 16px" }}
               >
                 <Plus size={16} />
@@ -732,6 +735,7 @@ export default function AdminContent() {
                           type="button"
                           className="btn btn-secondary"
                           onClick={() => moveSpaceSection(index, -1)}
+                          aria-label={`${section.section_name} 위로 이동`}
                           style={{ padding: "4px 8px" }}
                         >
                           <ArrowUp size={14} />
@@ -740,6 +744,7 @@ export default function AdminContent() {
                           type="button"
                           className="btn btn-secondary"
                           onClick={() => moveSpaceSection(index, 1)}
+                          aria-label={`${section.section_name} 아래로 이동`}
                           style={{ padding: "4px 8px" }}
                         >
                           <ArrowDown size={14} />
@@ -815,6 +820,7 @@ export default function AdminContent() {
                               onClick={() =>
                                 removeSpacePhoto(section.id, photo.id)
                               }
+                              aria-label={`${section.section_name} 사진 ${photoIndex + 1} 삭제`}
                               style={{
                                 position: "absolute",
                                 top: "4px",
@@ -1060,6 +1066,7 @@ export default function AdminContent() {
                           event.stopPropagation();
                           removeGalleryImage(photo.id);
                         }}
+                        aria-label={`사진 ${i + 1} 삭제`}
                         style={{
                           position: "absolute",
                           top: "4px",

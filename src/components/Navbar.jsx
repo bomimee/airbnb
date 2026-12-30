@@ -151,6 +151,7 @@ export default function Navbar({ onOpenAuth }) {
               <button
                 className="btn btn-primary"
                 onClick={() => setDropdownOpen(!dropdownOpen)}
+                aria-expanded={dropdownOpen}
                 style={{
                   padding: "10px 18px",
                   fontSize: "14px",
@@ -259,6 +260,8 @@ export default function Navbar({ onOpenAuth }) {
         <button
           style={{ display: "none" }} // Checked in media query later, style inline for responsiveness
           className="mobile-menu-btn"
+          aria-label="Menu"
+          aria-expanded={mobileMenuOpen}
           onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
         >
           {mobileMenuOpen ? <X size={24} /> : <Menu size={24} />}
