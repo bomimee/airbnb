@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { Link, useLocation, useNavigate } from "react-router";
 import { useAuth, useBookings, useVillas } from "../context/contexts";
+import useDialog from "../hooks/useDialog";
 import AdminContent from "./AdminContent";
 import ChannelCalendars, { ChannelConflictBanner } from "../components/ChannelCalendars";
 import PaymentAttention from "../components/PaymentAttention";
@@ -46,6 +47,7 @@ export default function HostDashboard() {
   // refund to PayPal right away; one it could not send stays in
   // PaymentAttention for a retry.
   const [hostCancel, setHostCancel] = useState(null); // { booking, preview, changed }
+  const cancelDialog = useDialog(Boolean(hostCancel), () => setHostCancel(null));
   const [cancelNotice, setCancelNotice] = useState(null); // { kind: "ok" | "error", text }
   const [attentionReload, setAttentionReload] = useState(0);
 
@@ -798,7 +800,15 @@ export default function HostDashboard() {
             padding: "20px",
           }}
         >
-          <div className="card" role="dialog" aria-modal="true" style={{ width: "100%", maxWidth: "460px", padding: "28px" }}>
+          <div
+            className="card"
+            ref={cancelDialog}
+            tabIndex={-1}
+            role="dialog"
+            aria-modal="true"
+            aria-label={`예약 ${hostCancel.booking.bookingNumber} 취소`}
+            style={{ width: "100%", maxWidth: "460px", padding: "28px" }}
+          >
             <h4 style={{ fontSize: "19px", color: "var(--primary)", marginBottom: "12px" }}>
               예약 {hostCancel.booking.bookingNumber} 취소
             </h4>

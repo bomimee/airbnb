@@ -1,4 +1,5 @@
 import { Pencil, Plus, Tag, Trash2 } from "lucide-react";
+import useDialog from "../hooks/useDialog";
 import { seasonDatesLabel, seasonMinNightsLabel, seasonPriceLabel } from "../utils/seasonForm";
 
 // A villa's seasons (PLAN P2-5) on the host's price calendar (P2-4): the list
@@ -93,6 +94,7 @@ export default function PriceSeasons({ seasons, today, villaMinNights, onAdd, on
 
 // The add/edit form, in a dialog. `onChange(changes)` edits the draft.
 export function SeasonForm({ draft, villaMinNights, villaMaxNights, onChange, onSave, onCancel }) {
+  const dialog = useDialog(true, draft.saving ? null : onCancel);
   const field = (key) => ({
     id: `season-${key}`,
     value: draft[key],
@@ -113,7 +115,10 @@ export function SeasonForm({ draft, villaMinNights, villaMaxNights, onChange, on
     >
       <div
         className="card"
+        ref={dialog}
+        tabIndex={-1}
         role="dialog"
+        aria-modal="true"
         aria-label={draft.id ? "시즌 수정" : "시즌 추가"}
         style={{ padding: "28px", width: "440px", maxWidth: "92vw", maxHeight: "90vh", overflowY: "auto" }}
         onClick={(e) => e.stopPropagation()}

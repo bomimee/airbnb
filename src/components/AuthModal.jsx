@@ -1,6 +1,8 @@
 import { useState, useEffect } from "react";
+import { createPortal } from "react-dom";
 import { useNavigate } from "react-router";
 import { useAuth } from "../context/contexts";
+import useDialog from "../hooks/useDialog";
 import { googleSignInUrl } from "../utils/googleSignIn";
 import { resetPasswordPath } from "../utils/paths";
 import { X } from "lucide-react";
@@ -37,6 +39,8 @@ export default function AuthModal({ isOpen, onClose }) {
     clearGoogleError();
     onClose();
   };
+
+  const dialog = useDialog(isOpen, close);
 
   // A forgotten password is reset on its own page (PLAN P5-3).
   const forgotPassword = () => {
@@ -108,7 +112,7 @@ export default function AuthModal({ isOpen, onClose }) {
     }
   };
 
-  return (
+  return createPortal(
     <div
       style={{
         position: "fixed",
@@ -127,6 +131,11 @@ export default function AuthModal({ isOpen, onClose }) {
     >
       <div
         className="card animate-fade-in"
+        ref={dialog}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-label={registeredAs ? "Confirm your email" : "Sign in or create an account"}
         style={{
           width: "100%",
           maxWidth: "420px",
@@ -138,6 +147,7 @@ export default function AuthModal({ isOpen, onClose }) {
       >
         <button
           onClick={close}
+          aria-label="Close"
           style={{
             position: "absolute",
             top: 16,
@@ -327,6 +337,7 @@ export default function AuthModal({ isOpen, onClose }) {
         </>
         )}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

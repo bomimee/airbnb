@@ -11,9 +11,7 @@
 // `env` sets more variables before the server is imported, after the defaults
 // below (e.g. Google sign-in's keys for its tests, which mock Google's answers).
 import net from "node:net";
-import os from "node:os";
-import path from "node:path";
-import { mkdtemp, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import EmbeddedPostgres from "embedded-postgres";
 import pkg from "pg";
@@ -22,6 +20,7 @@ import { PAYMENT_KEY_NAMES } from "../../lib/payments/config.js";
 import { PRICE_ADVISOR_KEY_NAMES } from "../../lib/priceAdvisor/claude.js";
 import { MAIL_KEY_NAMES } from "../../lib/mailer/config.js";
 import { PHOTO_STORAGE_KEY_NAMES } from "../../lib/photoStorage/config.js";
+import { databaseDir } from "./tempDirs.js";
 
 const getFreePort = () =>
   new Promise((resolve, reject) => {
@@ -59,7 +58,7 @@ const waitForConnectionsToClose = async (connectionString, { timeoutMs = 5000 } 
 };
 
 export const startTestEnv = async ({ env: settings = {} } = {}) => {
-  const dataDir = await mkdtemp(path.join(os.tmpdir(), "sentilow-pg-"));
+  const dataDir = databaseDir();
   const port = await getFreePort();
   const postgres = new EmbeddedPostgres({
     databaseDir: dataDir,
@@ -76,12 +75,30 @@ export const startTestEnv = async ({ env: settings = {} } = {}) => {
     onLog: () => {},
     onError: () => {},
   });
-  await postgres.initialise();
-  await postgres.start();
-  await postgres.createDatabase("sentilow_test");
+  // Retried while Windows releases the files; a temp directory left behind
+  // must not fail the run.
+  const removeDataDir = () =>
+    rm(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(() => {});
 
-  const databaseUrl = `postgresql://postgres:postgres@127.0.0.1:${port}/sentilow_test`;
+  try {
+    await postgres.initialise();
+    await postgres.start();
+    await postgres.createDatabase("sentilow_test");
+    return await startApp(`postgresql://postgres:postgres@127.0.0.1:${port}/sentilow_test`, settings, async () => {
+      await postgres.stop();
+      await removeDataDir();
+    });
+  } catch (error) {
+    // The test file has no env to stop (PLAN #191). stop() never answers for a
+    // PostgreSQL that has already ended by itself.
+    await Promise.race([postgres.stop(), new Promise((resolve) => setTimeout(resolve, 5000))]).catch(() => {});
+    await removeDataDir();
+    throw error;
+  }
+};
 
+// The app on that database. `removeDatabase` stops PostgreSQL and deletes its files.
+const startApp = async (databaseUrl, settings, removeDatabase) => {
   // Must be set BEFORE importing db.js/server.js. dotenv never overrides
   // variables that already exist, so the real `.env` values are ignored.
   process.env.DATABASE_URL = databaseUrl;
@@ -217,10 +234,7 @@ export const startTestEnv = async ({ env: settings = {} } = {}) => {
     await pool.end();
     await db.closePool();
     await waitForConnectionsToClose(databaseUrl);
-    await postgres.stop();
-    // Retried while Windows releases the files; a temp directory left behind
-    // must not fail the run.
-    await rm(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(() => {});
+    await removeDatabase();
   };
 
   return { api, pool, baseUrl, databaseUrl, createDatabase, createUser, newClientAddress, seedVilla, seedBooking, stop };

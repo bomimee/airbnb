@@ -6,11 +6,12 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
-import { mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
+import { readFile, readdir, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import pkg from "pg";
+import { migrationFilesDir } from "./helpers/tempDirs.js";
 import { startTestEnv } from "./helpers/testEnv.js";
 import {
   MIGRATIONS_DIR,
@@ -42,7 +43,7 @@ const withDatabase = async (work) => {
 };
 
 const migrationDir = async (files) => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "sentilow-mig-"));
+  const dir = migrationFilesDir();
   for (const [name, sql] of Object.entries(files)) await writeFile(path.join(dir, name), sql);
   return dir;
 };
