@@ -431,6 +431,7 @@ export default function BookingEngine({ onOpenAuth }) {
               <div className="flex align-center gap-2">
                 <button
                   onClick={handlePrevMonth}
+                  aria-label="Previous month"
                   className="btn btn-secondary"
                   style={{ padding: "6px 10px", borderRadius: "8px" }}
                 >
@@ -447,6 +448,7 @@ export default function BookingEngine({ onOpenAuth }) {
                 </strong>
                 <button
                   onClick={handleNextMonth}
+                  aria-label="Next month"
                   className="btn btn-secondary"
                   style={{ padding: "6px 10px", borderRadius: "8px" }}
                 >
@@ -655,6 +657,7 @@ export default function BookingEngine({ onOpenAuth }) {
                 <button
                   onClick={() => setGuests(Math.max(1, activeGuests - 1))}
                   disabled={activeGuests <= 1}
+                  aria-label="Fewer guests"
                   className="btn btn-secondary"
                   style={{
                     width: "38px",
@@ -678,6 +681,7 @@ export default function BookingEngine({ onOpenAuth }) {
                 <button
                   onClick={() => setGuests(Math.min(maxGuests ?? activeGuests, activeGuests + 1))}
                   disabled={!maxGuests || activeGuests >= maxGuests}
+                  aria-label="More guests"
                   className="btn btn-secondary"
                   style={{
                     width: "38px",

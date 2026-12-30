@@ -151,6 +151,7 @@ export default function Navbar({ onOpenAuth }) {
               <button
                 className="btn btn-primary"
                 onClick={() => setDropdownOpen(!dropdownOpen)}
+                aria-expanded={dropdownOpen}
                 style={{
                   padding: "10px 18px",
                   fontSize: "14px",

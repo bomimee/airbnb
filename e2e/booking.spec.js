@@ -339,6 +339,11 @@ const givePhotos = async (page, { inNoSpace, inSpaces }) => {
     const response = await route.fetch();
     await route.fulfill({ response, json: spaces });
   });
+  // The host's content editor asks for the photos on their own too.
+  await page.route("**/api/properties/sunrise/photos", async (route) => {
+    if (route.request().method() !== "GET") return route.fallback();
+    return route.fulfill({ response: await route.fetch(), json: photos });
+  });
   return asked;
 };
 
@@ -603,6 +608,69 @@ test("the phone menu's button has a name and says whether the menu is open (#194
   await menu.click();
   await villas.click();
   await expect(menu).toHaveAttribute("aria-expanded", "false");
+});
+
+// The buttons on the page that a screen reader has no words for: no name, or a
+// bare sign (#195).
+const wordlessButtons = (page) => page.getByRole("button", { name: /^[^\p{L}\p{N}]*$/u });
+
+test("the booking page's month and guest buttons have names (#195)", async ({ page }) => {
+  await page.goto("/villas/sunrise/book");
+  const month = page.locator("strong").filter({ hasText: /^[A-Z][a-z]+ \d{4}$/ });
+  const opened = await month.innerText();
+  const next = page.getByRole("button", { name: "Next month", exact: true });
+  await expect(next).toBeVisible();
+  await next.click();
+  await expect(month).not.toHaveText(opened);
+  await page.getByRole("button", { name: "Previous month", exact: true }).click();
+  await expect(month).toHaveText(opened);
+
+  const more = page.getByRole("button", { name: "More guests", exact: true });
+  const fewer = page.getByRole("button", { name: "Fewer guests", exact: true });
+  const count = fewer.locator("xpath=following-sibling::strong");
+  await expect(page.getByText(/^This villa sleeps up to \d+ guests\.$/)).toBeVisible();
+  const before = Number(await count.innerText());
+  await more.click();
+  await expect(count).toHaveText(String(before + 1));
+  await fewer.click();
+  await expect(count).toHaveText(String(before));
+  await expect(wordlessButtons(page)).toHaveCount(0);
+});
+
+test("the content editor's icon buttons have names (#195)", async ({ page }) => {
+  await givePhotos(page, { inNoSpace: [11, 12], inSpaces: { Pool: [21], Garden: [31, 32] } });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Sign In", exact: true }).first().click();
+  const signIn = page.getByRole("dialog", { name: "Sign in or create an account" });
+  await signIn.getByLabel("Email", { exact: true }).fill(HOST.email);
+  await signIn.getByLabel("Password", { exact: true }).fill(HOST.password);
+  await signIn.getByRole("button", { name: "Sign In", exact: true }).click();
+  await expect(signIn).toBeHidden();
+  await page.goto("/host/content");
+
+  // Each says what it is for: one of several alike says which.
+  for (const name of [
+    "공간 추가",
+    "Pool 위로 이동",
+    "Pool 아래로 이동",
+    "Garden 위로 이동",
+    "Garden 아래로 이동",
+    "Pool 사진 1 삭제",
+    "Garden 사진 1 삭제",
+    "Garden 사진 2 삭제",
+    "사진 1 삭제",
+    "사진 2 삭제",
+  ]) {
+    await expect(page.getByRole("button", { name, exact: true }), name).toHaveCount(1);
+  }
+  // An amenity put in the list and taken out again (nothing is saved).
+  await page.getByPlaceholder("편의시설 추가...").fill("E2E Sauna");
+  await page.getByRole("button", { name: "편의시설 추가", exact: true }).click();
+  const remove = page.getByRole("button", { name: "E2E Sauna 삭제", exact: true });
+  await expect(remove).toHaveCount(1);
+  await expect(wordlessButtons(page)).toHaveCount(0);
+  await remove.click();
+  await expect(remove).toHaveCount(0);
 });
 
 // The footer's phone number and Instagram and Facebook links come from the
@@ -1003,7 +1071,11 @@ test("a guest cancels a paid stay from My bookings for a full refund (#136)", as
       .last();
 
   await test.step("cancel it from My bookings", async () => {
-    await page.getByRole("button", { name: GUEST.name }).click();
+    const account = page.getByRole("button", { name: GUEST.name });
+    // The account's menu says whether it is open (#195).
+    await expect(account).toHaveAttribute("aria-expanded", "false");
+    await account.click();
+    await expect(account).toHaveAttribute("aria-expanded", "true");
     await page.getByRole("button", { name: "My Reservations" }).click();
     await expect(page).toHaveURL(/\/account$/);
     const cancel = card("Confirmed").getByRole("button", { name: "Cancel Reservation" });
