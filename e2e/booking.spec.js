@@ -460,7 +460,9 @@ test("Tab stays in the villa's photos and the sign-in window, and Escape closes 
   await givePhotos(page, { inNoSpace: [11, 12, 13, 14, 15], inSpaces: { Pool: [21, 22, 23] } });
   await page.goto("/villas/sunrise");
   const open = page.getByRole("button", { name: "Open Sunrise Villa photos" });
-  await open.focus();
+  // Not open.focus(): the page would glide to the button (scroll-behavior), and
+  // on a slow computer still be moving when its place is read below.
+  await open.evaluate((button) => button.focus({ preventScroll: true }));
   await page.keyboard.press("Enter");
   const all = page.getByRole("dialog", { name: "Sunrise Villa photos" });
   await expect(all.getByText("9 photos", { exact: true })).toBeVisible();
