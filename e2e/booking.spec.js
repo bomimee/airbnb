@@ -584,6 +584,27 @@ test("Tab stays in the host's price, season and cancel windows, and Escape close
   expect(cancelled).toEqual([]);
 });
 
+// On a phone the bar's menu opens with a button that is only an icon: a screen
+// reader had no name for it, nor whether the menu was open (#194).
+test("the phone menu's button has a name and says whether the menu is open (#194)", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/");
+  const menu = page.getByRole("button", { name: "Menu", exact: true });
+  const villas = page.getByRole("navigation").getByRole("button", { name: "Villas", exact: true });
+  await expect(menu).toHaveAttribute("aria-expanded", "false");
+  await expect(villas).toBeHidden();
+  await menu.click();
+  await expect(menu).toHaveAttribute("aria-expanded", "true");
+  await expect(villas).toBeVisible();
+  await menu.click();
+  await expect(menu).toHaveAttribute("aria-expanded", "false");
+  await expect(villas).toBeHidden();
+  // An entry chosen closes the menu too.
+  await menu.click();
+  await villas.click();
+  await expect(menu).toHaveAttribute("aria-expanded", "false");
+});
+
 // The footer's phone number and Instagram and Facebook links come from the
 // host's settings (#128): none until the host gives them, then on every page,
 // and none again once emptied.
